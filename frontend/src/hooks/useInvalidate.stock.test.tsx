@@ -32,3 +32,19 @@ it('改变库存或预占的业务事件都失效商品查找器，纯单据事�
   expect(invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ['products', 'finder'] })
   await act(async () => root.unmount())
 })
+
+it('校正刷新可用量、补货、报表和仪表盘，保留实物流水及在库条码缓存', async () => {
+  const host = document.createElement('div'); document.body.append(host); hosts.push(host)
+  const root = createRoot(host)
+  await act(async () => root.render(<Harness />))
+  try {
+    invoke('inventory_reconcile')
+    const keys = invalidateQueries.mock.calls.map(([{ queryKey }]) => queryKey.join('/')).sort()
+    expect(keys).toEqual([
+      'inventory-overview', 'inventory-stock', 'dashboard-summary', 'products/finder', 'replenishment',
+      'dash-inventory-stats', 'report-inv',
+    ].sort())
+  } finally {
+    await act(async () => root.unmount())
+  }
+})

@@ -34,19 +34,20 @@ router.use(authMiddleware)
 
 router.get('/products/template', requirePermission(PERMISSIONS.IMPORT_PRODUCT_EXECUTE), controller.downloadProductTemplate)
 router.post('/products', requirePermission(PERMISSIONS.IMPORT_PRODUCT_EXECUTE), importAdmission, upload.single('file'), controller.importProducts)
-router.get('/stock/template', requirePermission(PERMISSIONS.IMPORT_STOCK_EXECUTE), controller.downloadStockTemplate)
-router.get('/stock/status', requirePermission(PERMISSIONS.IMPORT_STOCK_EXECUTE), controller.stockImportStatus)
-router.post('/stock', requirePermission(PERMISSIONS.IMPORT_STOCK_EXECUTE), importAdmission, upload.single('file'), controller.importStock)
-router.get('/stock-batches', requireAnyPermission([PERMISSIONS.IMPORT_STOCK_EXECUTE, PERMISSIONS.STOCK_INIT_APPROVE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.STOCKCHECK_VIEW]), controller.listErpInitBatches)
+router.get('/stock/template', pdaSessionOptional(), requirePermission(PERMISSIONS.IMPORT_STOCK_EXECUTE), controller.downloadStockTemplate)
+router.get('/stock/status', pdaSessionOptional(), requirePermission(PERMISSIONS.IMPORT_STOCK_EXECUTE), controller.stockImportStatus)
+router.post('/stock', pdaSessionOptional(), requirePermission(PERMISSIONS.IMPORT_STOCK_EXECUTE), importAdmission, upload.single('file'), controller.importStock)
+router.get('/stock-batches', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.IMPORT_STOCK_EXECUTE, PERMISSIONS.STOCK_INIT_APPROVE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.STOCKCHECK_VIEW]), controller.listErpInitBatches)
 router.get('/stock-batches/pending', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.STOCK_INIT_EXECUTE, PERMISSIONS.IMPORT_STOCK_EXECUTE, PERMISSIONS.STOCK_INIT_APPROVE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.STOCKCHECK_VIEW]), controller.listPendingInitBatches)
 router.get('/stock-batches/:id', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.STOCK_INIT_EXECUTE, PERMISSIONS.IMPORT_STOCK_EXECUTE, PERMISSIONS.STOCK_INIT_APPROVE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.STOCKCHECK_VIEW]), validatePositiveIntParam('id', '批次编号'), controller.getInitBatch)
 router.post('/stock-batches/:id/cancel', requireAnyPermission([PERMISSIONS.IMPORT_STOCK_EXECUTE, PERMISSIONS.STOCK_INIT_APPROVE]), erpOnly, validatePositiveIntParam('id', '批次编号'), controller.cancelInitBatch)
 router.post('/stock-batches/:id/approve', requirePermission(PERMISSIONS.STOCK_INIT_APPROVE), erpOnly, validatePositiveIntParam('id', '批次编号'), controller.approveInitBatch)
-router.post('/stock-batches/:id/reject', requirePermission(PERMISSIONS.STOCK_INIT_APPROVE), erpOnly, validatePositiveIntParam('id', '批次编号'), validateBody(z.object({ reason: z.string().trim().min(1, '请填写驳回重核原因').max(500) })), controller.rejectInitBatch)
-router.post('/stock-batches/:id/revoke-approval', requirePermission(PERMISSIONS.STOCK_INIT_APPROVE), erpOnly, validatePositiveIntParam('id', '批次编号'), validateBody(z.object({ reason: z.string().trim().max(500).optional().nullable() }).optional().default({})), controller.revokeInitBatchApproval)
+router.post('/stock-batches/:id/reject', requirePermission(PERMISSIONS.STOCK_INIT_APPROVE), erpOnly, validatePositiveIntParam('id', '批次编号'), validateBody(z.object({ expectedReviewVersion: z.string().max(128).optional(), reason: z.string().trim().min(1, '请填写驳回重核原因').max(500) })), controller.rejectInitBatch)
+router.post('/stock-batches/:id/revoke-approval', requirePermission(PERMISSIONS.STOCK_INIT_APPROVE), erpOnly, validatePositiveIntParam('id', '批次编号'), validateBody(z.object({ expectedReviewVersion: z.string().max(128).optional(), reason: z.string().trim().max(500).optional().nullable() }).optional().default({})), controller.revokeInitBatchApproval)
 router.post('/stock-batches/:id/items/:itemId/verify', requirePdaExecution(PERMISSIONS.STOCK_INIT_EXECUTE), pdaOnly, pdaSessionRequired(), validatePositiveIntParam('id', '批次编号'), validatePositiveIntParam('itemId', '明细编号'), validateBody(z.object({
   // 旧请求仍可查同键回执；新写入在批次锁内强制校验版本。
   expectedFormalVersion: z.string().trim().max(128).nullish(),
+  receiptVersion: z.literal(1).optional(),
   existingScans: z.array(z.object({ containerId: z.number().int().positive(), qty: z.number().nonnegative(), reverified: z.boolean().optional() })).max(500).optional().default([]),
   missingScans: z.array(z.object({ containerId: z.number().int().positive(), reason: z.string().trim().min(1, '请填写缺失原因').max(300), reverified: z.boolean().optional() })).max(500).optional().default([]),
   newContainers: z.array(z.object({ locationId: z.number().int().positive(), qty: z.number().positive() })).max(200).optional().default([]),

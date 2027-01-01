@@ -22,6 +22,7 @@
  */
 
 const path = require('path')
+const { isDeepStrictEqual } = require('node:util')
 const {
   createLogger,
   prepareSmokeContext,
@@ -91,7 +92,6 @@ const consistencyCounts = consistencyEndpoint + '?resultFormat=counts'
 async function scenarioFundCreation({ http, pool, warehouseToken, warehouseUser }, log, token, userId, secondToken) {
   log.section('资金开户、内部互转和其他收支的原请求与账实')
   const { creationFingerprint } = require('../backend/src/utils/operationRequest')
-  const { isDeepStrictEqual } = require('node:util')
   const key = randomRef('fund')
   const [before] = await dbQuery(pool, 'SELECT COALESCE(MAX(id),0) AS lastId FROM operation_logs WHERE user_id=?', [userId])
   const listed = await http.get('/api/finance/accounts', { token })
@@ -444,6 +444,34 @@ async function seedGuardedReceiptTargets(ctx, settlementType, totals) {
   return targets
 }
 
+async function scenarioConflictingReceiptParty(ctx, log, token, accountId) {
+  log.section('原单归属冲突不能向其他客户登记并核销')
+  const { http, pool, customer } = ctx
+  const [other] = await pool.query('INSERT INTO sale_customers(code,name) VALUES(LEFT(UUID(),30),?)', [customer.name])
+  const [{ recordId }] = await seedGuardedReceiptTargets(ctx, 1, [12])
+  const before = money((await getAccount(pool, accountId)).current_balance)
+  const create = () => http.post('/api/payments/receipts', options)
+  const options = { token, headers: { 'X-Request-Key': randomRef('KEY') },
+    json: { type: 2, partyName: customer.name, amount: 4.02, paymentDate: today(), accountId, allocations: [{ recordId, amount: 4.02 }] } }
+  await pool.query('UPDATE payment_records SET party_id=? WHERE id=?', [other.insertId, recordId])
+  try {
+    const blocked = await create()
+    const [[entries]] = await pool.query('SELECT COUNT(*) n FROM payment_entries WHERE record_id=?', [recordId])
+    log.assert('同名客户与销售来源编号冲突时整次拒绝，账户和原账款不动',
+      blocked.status === 409 && blocked.data?.code === 'PAYMENT_PARTY_CONFLICT' && Number(entries.n) === 0
+      && money((await getRecord(pool, recordId)).balance) === 12
+      && money((await getAccount(pool, accountId)).current_balance) === before, 'status=' + blocked.status)
+  } finally { await pool.query('UPDATE payment_records SET party_id=NULL WHERE id=?', [recordId]) }
+  const accepted = await create()
+  const replayed = await create()
+  const [rows] = await pool.query(
+    'SELECT r.party_id FROM payment_receipts r JOIN payment_entries e ON e.receipt_id=r.id WHERE e.record_id=?', [recordId])
+  log.assert('恢复来源后原请求可重试，重放只核销一笔到正确客户',
+    accepted.ok && replayed.ok && rows.length === 1 && Number(rows[0].party_id) === Number(customer.id)
+    && money((await getRecord(pool, recordId)).balance) === 7.98
+    && money((await getAccount(pool, accountId)).current_balance) === money(before + 4.02))
+}
+
 async function scenarioGuardedReceiptAllocation(ctx, log, token, accountId) {
   log.section('原收款单核销预览：锁内验证目标与回执重放')
   const { http, pool, customer } = ctx
@@ -585,7 +613,6 @@ async function scenarioAllocationGuards(ctx, log, token, accountId) {
 // 两个汇款入口共用核销事务。故意让现结行的主键较小，验证后续月结拒绝会回滚前一行和资金流水。
 async function scenarioMonthlyReceiptRoute(ctx, log, token, accountId, userId) {
   const { http, pool } = ctx
-  const { isDeepStrictEqual } = require('node:util')
   const { creationFingerprint } = require('../backend/src/utils/operationRequest')
   const post = (path, json, key = randomRef('KEY')) =>
     http.post('/api/payments/' + path, { token, headers: { 'X-Request-Key': key }, json })
@@ -788,6 +815,21 @@ async function scenarioIdempotency(ctx, log, token, accountId) {
     token, headers: { 'X-Request-Key': settleKey }, json: settleBody,
   })
   log.assert('核销重放返回成功', settleReplay.ok, `status=${settleReplay.status}`)
+  const settleAgain = json => http.post(`/api/payments/receipts/${receiptId}/settle`, {
+    token, headers: { 'X-Request-Key': settleKey }, json,
+  })
+  for (const [change, payload] of [
+    ['金额', { allocations: [{ recordId: r2, amount: 49.99 }] }],
+    ['账款', { allocations: [{ recordId, amount: 50 }] }],
+    ['日期', { ...settleBody, settleDate: '2025-01-01' }],
+    ['核销方式', { allocations: [{ statementId: r2, amount: 50 }] }],
+  ]) {
+    const mismatch = await settleAgain(payload)
+    log.assert('继续核销同键变更' + change + '不能误报成功',
+      mismatch.status === 409 && mismatch.data?.code === 'REQUEST_BODY_CONFLICT', `status=${mismatch.status}`)
+  }
+  const same = await settleAgain({ allocations: [{ amount: 50, recordId: r2 }] })
+  log.assert('冲突后核销原键且字段顺序不同仍回放原回执', same.ok && isDeepStrictEqual(same.data.data, settleReplay.data.data))
   const rec2 = await getRecord(pool, r2)
   log.assert('★ 核销重放没有重复扣（paid=50）', money(rec2.paid_amount) === 50, `paid=${rec2.paid_amount}`)
 }
@@ -965,7 +1007,6 @@ async function scenarioStatementProjection(ctx, log, token) {
 }
 
 async function checkStatementStatusFilters({ http, pool }, log, token, party, firstNo) {
-  const { isDeepStrictEqual } = require('node:util')
   const { Workbook } = require('../backend/node_modules/exceljs')
   // 上一张 800/0 的已确认单实时已结清。其余均为本轮独占的滞后快照，直接模拟历史数据，不执行资金动作。
   const expected = [[firstNo, 3]]
@@ -1250,11 +1291,50 @@ async function scenarioRecordPayment(ctx, log, token, accountId) {
   const f2 = await http.post(`/api/payments/${rec2}/pay`, { token, headers: { 'X-Request-Key': key }, json: body })
   log.assert('首次登记成功', f1.ok, `status=${f1.status}`)
   log.assert('重放请求返回成功（原响应）', f2.ok, `status=${f2.status}`)
+  const payAgain = (change, requestKey = key) => http.post(`/api/payments/${rec2}/pay`, {
+    token, headers: { 'X-Request-Key': requestKey }, json: { ...body, ...change },
+  })
+  for (const change of [{ amount: 199.99 }, { accountId: accountId + 1 }, { paymentDate: '2025-01-01' }, { method: '另一个方式' }, { remark: '另外一笔' }]) {
+    const mismatch = await payAgain(change)
+    log.assert('按单登记同键变更 ' + Object.keys(change)[0] + ' 不能冒充本次成功',
+      mismatch.status === 409 && mismatch.data?.code === 'REQUEST_BODY_CONFLICT', `status=${mismatch.status}`)
+  }
+  const replay = await payAgain({ accountId: String(accountId), method: '', remark: '' })
+  log.assert('变更被拒后原内容可重放，空值与账户数字串等价', replay.ok && isDeepStrictEqual(replay.data?.data, f1.data?.data))
   const r1 = await getRecord(pool, rec2)
   log.assert('★ 幂等：连发两次只登记一次（paid=200 而非 400）',
     money(r1.paid_amount) === 200 && money(r1.balance) === 300, `paid=${r1.paid_amount} balance=${r1.balance}`)
   const entries = await dbQuery(pool, 'SELECT COUNT(*) AS n FROM payment_entries WHERE record_id=?', [rec2])
   log.assert('★ 只落一条付款流水', Number(entries[0].n) === 1, `entries=${entries[0].n}`)
+
+  // 在本套件专属库复制本次确定结果，分别覆盖上线前未保存摘要的裸动作和资源动作。
+  for (const action of ['payment.record.pay', 'payment.record.pay.' + rec2]) {
+    const legacy = randomRef('KEY')
+    const [saved] = await pool.query(
+      `INSERT INTO operation_requests(request_key,action,user_id,status,response_json,resource_type,resource_id)
+       SELECT ?,?,user_id,status,response_json,resource_type,resource_id FROM operation_requests
+        WHERE request_key=? AND action=? AND request_fingerprint IS NOT NULL`,
+      [legacy, action, key, 'payment.record.pay.' + rec2],
+    )
+    const previous = await payAgain({}, legacy)
+    const changed = await payAgain({ amount: 200.01 }, legacy)
+    log.assert('历史登记按分录核验同键重试 ' + action, saved.affectedRows === 1 && previous.ok
+      && isDeepStrictEqual(previous.data.data, f1.data.data)
+      && changed.status === 409 && changed.data?.code === 'REQUEST_BODY_CONFLICT')
+  }
+  // 两个有效金额同时占同一个请求键，只能有一笔成功。另一笔必须显示冲突，不能收到第一笔的成功。
+  const raceKey = randomRef('KEY')
+  const race = await Promise.all([payAgain({ amount: 0.11 }, raceKey), payAgain({ amount: 0.22 }, raceKey)])
+  const winner = race.findIndex(r => r.ok)
+  const paid = winner === 0 ? 200.11 : 200.22
+  const raceRecord = await getRecord(pool, rec2)
+  log.assert('不同金额同键并发只有一个成功、另一个必须明确冲突',
+    winner >= 0 && race[1 - winner].status === 409 && race[1 - winner].data?.code === 'REQUEST_BODY_CONFLICT'
+    && money(raceRecord.paid_amount) === paid && money(raceRecord.balance) === money(500 - paid))
+  const exactReplay = await Promise.all([payAgain({ amount: paid === 200.11 ? 0.11 : 0.22 }, raceKey), payAgain({ amount: paid === 200.11 ? 0.11 : 0.22 }, raceKey)])
+  log.assert('并发同键同内容核对两次都返回该笔流水', winner >= 0
+    && exactReplay.every(r => r.ok && isDeepStrictEqual(r.data.data, race[winner].data.data))
+    && money((await getRecord(pool, rec2)).paid_amount) === paid)
 
   // ★ 业务决策1(2026-07-29)：按单登记付款/收款传 accountId 时必须写资金账户流水，
   //   否则账户余额静默少记（此前 recordPayment 只写 payment_entries、不碰 finance_account_transactions）。
@@ -1356,6 +1436,41 @@ async function scenarioReturnCredit(ctx, log, userId, approverId) {
       type: 1, partyId: supplier.id, partyName: supplier.name, amount: 12, accountId, paymentDate: day, allocations: [{ recordId, amount: 12 }],
     }, operator, randomUUID())
     const [allocation] = await dbQuery(pool, 'SELECT id FROM payment_entries WHERE record_id=? AND receipt_id=?', [recordId, payment.id])
+    await conn.beginTransaction()
+    const { peekPurchaseReturn, lockPurchaseReturn } = require('../backend/src/modules/returns/returns.purchase-lock')
+    const { syncPurchaseReturnShipped } = require('../backend/src/modules/returns/returns.shipment-command')
+    const lockedPurchaseReturn = await lockPurchaseReturn(conn, await peekPurchaseReturn(conn, purchaseReturnId), null, { cashProof: true })
+    await conn.query('UPDATE payment_records SET party_id=? WHERE id=?', [Number(supplier.id) + 100, recordId])
+    let conflict
+    try {
+      await syncPurchaseReturnShipped(conn, purchaseReturnId, { operator: actor, lockedPurchaseReturn })
+    } catch (error) { conflict = error }
+    const [[beforeRollback]] = await conn.query(
+      'SELECT pr.status,r.total_amount FROM purchase_returns pr JOIN payment_records r ON r.type=1 AND r.order_id=pr.purchase_order_id WHERE pr.id=?',
+      [purchaseReturnId],
+    )
+    await conn.rollback()
+    log.assert('采购退货核对原供应商，错配时不冲减应付且不推进退货状态',
+      conflict?.statusCode === 409 && conflict.code === 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED'
+        && Number(beforeRollback.status) === 2 && Number(beforeRollback.total_amount) === 30, conflict?.code)
+    // 退货已获批后旧账才出现差异，不能在仓库执行时直接覆盖。
+    await conn.beginTransaction()
+    try {
+      const source = await lockPurchaseReturn(conn, await peekPurchaseReturn(conn, purchaseReturnId), null, { cashProof: true })
+      await conn.query('UPDATE payment_records SET balance=0.01 WHERE id=?', [recordId])
+      let rejected
+      try {
+        await syncPurchaseReturnShipped(conn, purchaseReturnId, { operator: actor, lockedPurchaseReturn: source })
+      } catch (error) { rejected = error }
+      const [[after]] = await conn.query(
+        'SELECT pr.status,r.total_amount,r.balance,r.paid_amount FROM purchase_returns pr JOIN payment_records r ON r.type=1 AND r.order_id=pr.purchase_order_id WHERE pr.id=?',
+        [purchaseReturnId],
+      )
+      log.assert('付款 30 元后原应付余额多一分，采购退货不冲账且不推进状态',
+        rejected?.statusCode === 409 && rejected.code === 'PAYMENT_BALANCE_REVIEW_REQUIRED'
+          && +after.status === 2 && +after.total_amount === 30 && +after.paid_amount === 30 && +after.balance === 0.01,
+        '拦截=' + rejected?.code + ' 原账=' + after.total_amount + ' 余额=' + after.balance)
+    } finally { await conn.rollback() }
     await conn.beginTransaction()
     await conn.query('UPDATE purchase_returns SET status=3 WHERE id=? AND status=2', [purchaseReturnId])
     const projected = await adjustPaymentRecordForReturn(conn, {
@@ -1486,6 +1601,72 @@ async function scenarioReturnCredit(ctx, log, userId, approverId) {
   }
 }
 
+async function scenarioFreightMembership(ctx, log, userId) {
+  const { pool } = ctx
+  const { interleave } = require('./helpers/interleaved-read')
+  const freight = require('../backend/src/modules/logistics/logistics.freight')
+  const statements = require('../backend/src/modules/payments/reconciliation-statements.service')
+  const partyName = randomRef('月结承运商')
+  const [sale] = await seedGuardedReceiptTargets(ctx, 2, [20])
+  const [carrier] = await pool.query("INSERT INTO carriers (code,name,type) VALUES (?,?,'express')", [randomRef('CAR'), partyName])
+  const carrierId = carrier.insertId, billPeriod = '2099-03'
+  const numbers = [randomRef('REP'), randomRef('SUB'), randomRef('EXT')]
+  await pool.query(
+    `INSERT INTO logistics_waybills (waybill_no,sale_order_id,carrier_id,tracking_no,tracking_numbers,status,freight_type)
+      VALUES (?,?,?,?,?,3,1)`, [randomRef('WB'), sale.orderId, carrierId, numbers[0], JSON.stringify(numbers)],
+  )
+  const generate = () => freight.generateSettlement({ carrierId, billPeriod })
+  await freight.createFreightBill({ carrierId, billPeriod, trackingNo: numbers[0], actualFreight: 0.10 })
+  const original = await generate()
+  await freight.createFreightBill({ carrierId, billPeriod, trackingNo: numbers[1], actualFreight: 0.20 })
+  let draft
+  const collision = await interleave(
+    /SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = \?/i,
+    () => generate().then(() => null, e => e),
+    async () => {
+      draft = await statements.create({ type: 1, partyName, recordIds: [original.paymentRecordId] },
+        { operatorId: userId, operatorName: '运费月结回归' })
+    },
+  )
+  const snapshot = async () => {
+    const [[row]] = await pool.query(
+      `SELECT f.total_freight, f.bill_count, p.total_amount AS payable, s.total_amount, s.balance,
+          (SELECT COUNT(*) FROM logistics_freight_bills WHERE settlement_id=f.id AND reconciled=1) AS included
+        FROM logistics_freight_settlements f JOIN payment_records p ON p.id=f.payment_record_id
+        JOIN reconciliation_statements s ON s.id=? WHERE f.payment_record_id=?`, [draft.id, original.paymentRecordId],
+    )
+    return [row.total_freight, row.bill_count, row.payable, row.total_amount, row.balance, row.included].map(Number)
+  }
+  const before = await snapshot()
+  log.assert('运费重算期间应付加入月结，原汇总、应付与账单关联全部保留',
+    collision?.code === 'PAYMENT_STATEMENT_CHANGED' && collision.statusCode === 409
+      && before.join() === '0.1,1,0.1,0.1,0.1,1', `facts=${before.join()}`)
+  const result = await generate()
+  const after = await snapshot()
+  log.assert('核对后重算两张运费账单，原应付和月结单一起变更为三角',
+    result.paymentRecordId === original.paymentRecordId && after.join() === '0.3,2,0.3,0.3,0.3,2',
+    `facts=${after.join()}`)
+
+  const payments = require('../backend/src/modules/payments/payments.service')
+  const operator = { operatorId: userId, operatorName: '运费月结回归' }
+  for (const amount of [0.01, 0.02]) {
+    await payments.createAdjustment(original.paymentRecordId, { amount, reason: '运费折让' }, operator, randomRef('ADJ'))
+  }
+  await payments.confirmRecord(original.paymentRecordId, operator)
+  const confirmation = async () => (await pool.query('SELECT confirm_status FROM payment_records WHERE id=?', [original.paymentRecordId]))[0][0]
+  await generate()
+  const confirmed = await confirmation(), repeated = await snapshot()
+  log.assert('原月结运费重算不加回两笔折让，保留财务确认',
+    repeated.join() === '0.3,2,0.27,0.27,0.27,2' && Number(confirmed.confirm_status) === 1,
+    `facts=${repeated.join()} confirmed=${confirmed.confirm_status}`)
+  await freight.createFreightBill({ carrierId, billPeriod, trackingNo: numbers[2], actualFreight: 0.40 })
+  await generate()
+  const increased = await snapshot()
+  log.assert('新添四角运费按实增额，月结应付扣原折让一次并重新待确认',
+    increased.join() === '0.7,3,0.67,0.67,0.67,3' && Number((await confirmation()).confirm_status) === 0,
+    `facts=${increased.join()}`)
+}
+
 async function scenarioFinalConsistency(ctx, log, token) {
   log.section('收尾：全部账户余额与流水一致')
   const { http } = ctx
@@ -1507,7 +1688,21 @@ async function main() {
     if (!approverToken) throw new Error('审批人登录失败')
 
     const { accountId } = await scenarioAccountProjection(ctx, log, token)
+    for (const [path, filter] of [
+      ['payments/receipts', 'type=2&partyId=1&partyId=2'],
+      ['export/payment-receipts', 'type=1&partyId=bad'],
+      ['payments/receipts', 'partyId=1'],
+      ['payments', 'type=2&partyId=1e2'],
+      ['export/payments', 'type=2&partyId=1.0'],
+      ['payments/statements', 'type=1&partyId=9007199254740992'],
+      ['export/statements', 'type=1&recordId=0x10'],
+      ['payments/party-ledger', 'type=2&partyId=1.0'],
+    ]) {
+      const response = await ctx.http.get('/api/' + path + '?' + filter, { token })
+      log.assert('编号或方向不明确时不得放宽查询 ' + path, response.status === 400, response.status)
+    }
     await scenarioReceiptAllocation(ctx, log, token, accountId)
+    await scenarioConflictingReceiptParty(ctx, log, token, accountId)
     await scenarioGuardedReceiptAllocation(ctx, log, token, accountId)
     await scenarioGuardedMonthlyAllocation(ctx, log, token, accountId)
     await scenarioAllocationGuards(ctx, log, token, accountId)
@@ -1521,8 +1716,10 @@ async function main() {
     await scenarioExpenseClaim(ctx, log, token, approverToken, accountId, Number(user?.id))
     await scenarioRecordPayment(ctx, log, token, accountId)
     await scenarioAging(ctx, log, token)
+    await require('./helpers/finance-snapshot').checkFinanceSnapshot(ctx, log, token, accountId)
     await scenarioFundCreation(ctx, log, token, Number(user.id), approverToken)
     await scenarioReturnCredit(ctx, log, Number(user.id), approverId)
+    await scenarioFreightMembership(ctx, log, Number(user.id))
     await scenarioFinalConsistency(ctx, log, token)
   } finally {
     await ctx.close()

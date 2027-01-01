@@ -1,5 +1,5 @@
 import { PERMISSIONS as P, type PermissionCode } from '@/lib/permission-codes'
-import { money } from '@/lib/format'
+import { creditAmount, money, unitPrice } from '@/lib/format'
 import type { PendingApproval } from '@/types/approval'
 
 export const PENDING_APPROVAL_PERMISSIONS = [P.APPROVAL_TASK_VIEW, P.PURCHASE_ORDER_APPROVE, P.INVENTORY_DISPOSAL_APPROVE, P.FINANCE_EXPENSE_APPROVE, P.SUPPLIER_REFUND_CONFIRM] as const
@@ -16,7 +16,12 @@ export function pendingApprovalAmountLabel(row: PendingApproval) {
 }
 
 /** 静态业务身份与既有原单入口；不能从标题或服务端URL猜测业务类型。 */
-export function pendingApprovalAmount(row: Pick<PendingApproval, 'bizType'|'amount'>) { return row.bizType === 'supplier_refund' ? Number.isFinite(row.amount) ? `¥${row.amount.toFixed(4)}` : '—' : money(row.amount) }
+export function pendingApprovalAmount(row: Pick<PendingApproval, 'bizType'|'amount'>) {
+  if (row.bizType === 'supplier_refund') return Number.isFinite(row.amount) ? `¥${row.amount.toFixed(4)}` : '—'
+  if (row.bizType === 'sale_credit_override') return creditAmount(row.amount)
+  if (row.bizType === 'product_price') return unitPrice(row.amount)
+  return money(row.amount)
+}
 
 export const APPROVAL_BUSINESS: Record<string, { label: string; permission: PermissionCode; path: (id: number) => string }> = {
   supplier_refund: { label: '供应商退款', permission: P.SUPPLIER_REFUND_VIEW, path: id => `/supplier-refunds?detailId=${id}` },

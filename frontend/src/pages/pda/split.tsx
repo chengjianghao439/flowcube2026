@@ -42,7 +42,8 @@ import PdaSplitRecoveryPanel from '@/components/pda/PdaSplitRecoveryPanel'
 import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { plasticReadContext, usePdaPlasticReadGuard } from '@/hooks/usePdaPlasticReadGuard'
+import { plasticReadContext, usePdaPlasticReadGuard, usePlasticReadContext } from '@/hooks/usePdaPlasticReadGuard'
+import { usePlasticResetNotice } from '@/hooks/usePlasticResetNotice'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { formatPdaActionError, formatPdaInventoryError, PDA_TRANSFER_IN_TRANSIT } from '@/utils/displayFormatters'
 import { isComposingKey, pdaQuantityInput } from '@/lib/pdaInput'
@@ -51,9 +52,19 @@ import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 type Mode = 'repack' | 'split' | 'cases'
 const LEGACY_PAGE_TITLE = '拆箱与散件盒作业'
 
-export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkStateChange }: {
+interface SplitPageProps {
   fixedMode?: Mode; active?: boolean; onBack?: () => void; onWorkStateChange?: (state: { hasInput: boolean; pending: boolean }) => void
-} = {}) {
+}
+
+export default function PdaSplitPage(props: SplitPageProps = {}) {
+  const context = usePlasticReadContext()
+  const reset = usePlasticResetNotice(context)
+  return <SplitWorkspace key={context} {...props} {...reset} />
+}
+
+function SplitWorkspace({
+  fixedMode, active = true, onBack, onWorkStateChange, notice, onDraft,
+}: SplitPageProps & ReturnType<typeof usePlasticResetNotice>) {
   const fieldId = useId()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
@@ -98,13 +109,14 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
           containerId: c.containerId,
           barcode: c.barcode,
           qty: c.qty,
+          productId: res.productId,
           label: c.isRemainder ? '原箱余量新码' : '新散件盒',
           isRemainder: c.isRemainder,
         }))
       : [
-          { containerId: res.newContainerId, barcode: res.newBarcode, qty: Number(qtyStr) || 0, label: '新散件盒' },
+          { productId: res.productId, containerId: res.newContainerId, barcode: res.newBarcode, qty: Number(qtyStr) || 0, label: '新散件盒' },
           ...(res.remainderContainerId && res.remainderBarcode
-            ? [{ containerId: res.remainderContainerId, barcode: res.remainderBarcode, qty: Number(res.remainderQty || 0), label: '原箱余量新码', isRemainder: true }]
+            ? [{ productId: res.productId, containerId: res.remainderContainerId, barcode: res.remainderBarcode, qty: Number(res.remainderQty || 0), label: '原箱余量新码', isRemainder: true }]
             : []),
         ]
     const oldBarcodes = res.sourceRemainingAfter === 0 && res.sourceBarcode && !/^B/i.test(res.sourceBarcode)
@@ -150,6 +162,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
           containerId: c.containerId,
           barcode: c.barcode,
           qty: c.qty,
+          productId: res.productId,
           label: c.isRemainder ? '原箱余量新码' : '新小箱',
           isRemainder: c.isRemainder,
         })),
@@ -494,7 +507,11 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       : fixedMode === 'split'
         ? splitAction.blocked
         : splitAction.blocked || repackLocked || casesLocked
-  useEffect(() => { onWorkStateChange?.({ hasInput: step !== 'scan', pending }) }, [step, pending, onWorkStateChange])
+  useEffect(() => {
+    const hasInput = step !== 'scan'
+    onDraft(hasInput && !pending)
+    onWorkStateChange?.({ hasInput, pending })
+  }, [step, pending, onDraft, onWorkStateChange])
   const perNum = Number(perBoxQty)
   const cntNum = Number(boxCount)
   const estTotal = Number.isFinite(perNum) && Number.isInteger(cntNum) && perNum > 0 && cntNum > 0 ? Math.round(perNum * cntNum * 100) / 100 : 0
@@ -528,7 +545,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   const barcodeConfirm = useNewBarcodeConfirm({
     items: confirmItems,
     oldBarcodes: confirmOldBarcodes,
-    active: active && showConfirm,
+    active: active && canExecute && showConfirm,
   })
 
   return (
@@ -537,7 +554,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
         title={fixedMode === 'cases' ? '整件拆成多小箱' : fixedMode === 'split' ? '拆出散件盒' : fixedMode === 'repack' ? '盒还原整件' : LEGACY_PAGE_TITLE}
         onBack={onBack ?? (() => navigate('/pda'))}
       />
-      <PdaFlash flash={contextCurrent ? flash : null} />
+      <PdaFlash flash={contextCurrent ? flash ?? notice : null} />
       {!canExecute && <p className="px-4 py-2 text-sm text-warning-ink">当前无拆分执行权限，仍可核对本人原拆分结果。</p>}
       {fixedMode !== 'split' && fixedMode !== 'cases' && <PdaCriticalActionNotice {...repackAction}
         onConfirm={() => void repackAction.confirmPending()}
@@ -570,7 +587,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
           />
         )}
 
-        {!contextCurrent && <div role="alert" className="space-y-2 rounded border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><p>账号、服务器或权限已变，原输入已保留但不能用于当前作业；请核对原结果或重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={resetToScan}>重新扫码</Button></div>}
+        {!contextCurrent && <div role="alert" className="space-y-2 rounded border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><p>账号、服务器或权限已变。请先核对原作业，再重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={resetToScan}>重新扫码</Button></div>}
         {step === 'form' && boxId && contextCurrent && (
           <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4 space-y-3">
             <div className="flex items-start justify-between gap-3">

@@ -4,7 +4,7 @@ const AppError = require('../../utils/AppError')
 const { syncStockFromContainers, lockStockDimension, CONTAINER_STATUS, SOURCE_TYPE } = require('../../engine/containerEngine')
 const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { appendInboundEvent, assertPurchaseOrdersOpen } = require('./inbound-tasks.helpers')
-const { assertTaskCanPutaway } = require('./inbound-tasks.status')
+const { assertTaskCanPutaway, assertPutawayOwnership } = require('./inbound-tasks.status')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
@@ -86,17 +86,6 @@ async function tryFinishTask(conn, taskId) {
     { auditStatus: auditRule.to },
   )
   await settlePurchaseOnAudit(conn, taskId)
-}
-
-function assertPutawayOwnership(container, taskId, warehouseId, scopeWarehouseIds) {
-  if (Number(container.inbound_task_id) !== Number(taskId)) throw new AppError('库存条码不属于该入库任务', 400)
-  assertInScope(scopeWarehouseIds, container.warehouse_id, '收货容器')
-  if (container.transfer_order_id != null) {
-    throw new AppError('库存条码正在调拨中，无法收货上架', 409, 'INBOUND_TASK_CONTAINER_IN_TRANSIT')
-  }
-  if (Number(container.warehouse_id) !== Number(warehouseId)) {
-    throw new AppError('库存条码已不在该收货订单所属仓库', 409, 'INBOUND_TASK_CONTAINER_MOVED_AWAY')
-  }
 }
 
 async function putaway(taskId, { containerId, locationId, deviatedFromSuggestion, suggestedLocationCode }, operator, { requestKey, pdaWarehouseId, scopeWarehouseIds = null } = {}) {

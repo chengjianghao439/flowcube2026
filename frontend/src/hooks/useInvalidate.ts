@@ -257,6 +257,16 @@ const INVALIDATION_MAP = {
 
   // ── 库存手动操作 ─────────────────────────────────────────────────────────
 
+  /** 只重算账面库存与预占，不生成实物流水或更改条码。 */
+  inventory_reconcile: [
+    ['inventory-stock'],
+    ['inventory-overview'],
+    ['dashboard-summary'],
+    ['dash-inventory-stats'],
+    ['report-inv'],
+    ['replenishment'],
+  ],
+
   /** 手动入库 / 出库 / 调整：库存数据全维度刷新 */
   inventory_change: [
     ['inventory-stock'],
@@ -363,7 +373,7 @@ export type InvalidationEvent = keyof typeof INVALIDATION_MAP
 const FINDER_STOCK_EVENTS = new Set<InvalidationEvent>([
   'sale_reserve', 'sale_cancel', 'sale_delete', 'sale_adjust', 'sale_ship', 'task_ship',
   'inbound_putaway', 'inbound_void_receipt', 'stockcheck_submit', 'transfer_complete',
-  'return_complete', 'disposal_execute', 'inventory_change',
+  'return_complete', 'disposal_execute', 'inventory_change', 'inventory_reconcile',
 ])
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────

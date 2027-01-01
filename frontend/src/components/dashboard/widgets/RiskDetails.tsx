@@ -14,7 +14,7 @@ import { getLowStockPageApi, getCreditRiskPageApi } from '@/api/dashboard'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { money } from '../chartTheme'
+import { creditAmount } from '@/lib/format'
 
 export default function RiskDetails({
   kind,
@@ -52,8 +52,8 @@ export default function RiskDetails({
     >
       <DialogContent className="fc-form-dialog max-w-3xl">
         <DialogHeader description={kind === 'stock'
-            ? '按商品和仓库合计实物库存，筛选数量 ≤ 10；不是可承诺库存判断。'
-            : '仅列出当前占用额度超过授信限额的客户；展示全部符合条件的结果。'}>
+            ? '按商品和仓库计项，列出实物库存不超过 10 的记录。可承诺量请查看销售占库。'
+            : '仅列出当前占用额度超过授信限额的客户。'}>
           <DialogTitle>
             {kind === 'stock' ? '低库存明细' : '授信超限客户'}
           </DialogTitle>
@@ -111,11 +111,11 @@ export default function RiskDetails({
                           {row.customerName}
                         </p>
                         <p className="mt-1 text-xs text-muted-foreground">
-                          额度 {money(row.creditLimit)} · 已用 {money(row.used)}
+                          额度 {creditAmount(row.creditLimit)} · 已用 {creditAmount(row.used)}
                         </p>
                       </div>
                       <strong className="text-sm text-destructive-ink">
-                        超出 {money(row.used - row.creditLimit)}
+                        超出 {creditAmount(row.overAmount ?? row.used - row.creditLimit)}
                       </strong>
                       {can(PERMISSIONS.SALE_ORDER_VIEW) && (
                         <Button
@@ -142,7 +142,7 @@ export default function RiskDetails({
           )}
         </div>
         <DialogFooter className="sm:justify-between">
-          {query.data && !query.isError && <ListSummary total={total} unit={kind === 'stock' ? '项' : '家'} />}
+          {query.data && !query.isError && <ListSummary total={total} unit={kind === 'stock' ? '项' : '家'} loaded={query.data.list.length} truncated={query.data.truncated} />}
           <Button type="button" className="ml-auto" variant="outline" onClick={onClose}>关闭</Button>
         </DialogFooter>
       </DialogContent>

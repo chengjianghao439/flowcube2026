@@ -72,6 +72,15 @@ test('R2-06 creation rejects both warehouses outside scope without inserting',as
  const result=await http('outside-create','POST','/api/transfer',payload(2,3,[item(1)]));assert.equal(result.status,403)
  const [[after]]=await q('SELECT COUNT(*) n FROM transfer_orders'); assert.equal(after.n,before.n)
 })
+test('盘点下发权限不包含本仓商品分档读取及重算权限', async () => {
+  const { http, wh } = ctx
+  const warehouseId = wh[0]
+  const basis = await http('abc-basis-denied', 'GET', '/api/stockcheck/abc/basis?warehouseId=' + warehouseId)
+  assert.equal(basis.status, 403)
+  assert.equal(basis.response.data?.version, undefined)
+  const compute = await http('abc-change-denied', 'POST', '/api/stockcheck/abc/recompute', { warehouseId, metricType: 'stock_value' })
+  assert.equal(compute.status, 403)
+})
 test('调拨和盘点并发创建后，同键返回同一单号并可按原 action 查询', async () => {
   const { http, receipt, item, payload, suffix, wh } = ctx
   const cases = [
@@ -96,6 +105,9 @@ test('调拨和盘点并发创建后，同键返回同一单号并可按原 acti
     const [saved] = await q(read, [draft.remark, wh[0]])
     assert.deepEqual(saved.map(row => Number(row.id)), [result.resourceId])
   }
+})
+test('盘点创建的当前与历史回执绑定同一操作、原始内容和仓库', async t => {
+  await require('./helpers/stockcheckCreateReplay')(t, ctx, q)
 })
 test('R2-01 partial arrival keeps plan open until second batch is received',async()=>{
  const {order,item,next,scan,state,wh}=ctx,id=await order([item(10)]),a=next(),b=next()

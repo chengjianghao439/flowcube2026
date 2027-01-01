@@ -2,8 +2,8 @@ import { payloadClient as apiClient } from './client'
 import type { PaginatedData, QueryParams } from '@/types'
 import type { Warehouse, WarehouseOption, CreateWarehouseParams, UpdateWarehouseParams } from '@/types/warehouses'
 
-export async function getWarehousesApi(params: QueryParams): Promise<PaginatedData<Warehouse>> {
-  const res = await apiClient.get<PaginatedData<Warehouse>>('/warehouses', { params })
+export async function getWarehousesApi(params: QueryParams, config?: Parameters<typeof apiClient.get>[1]): Promise<PaginatedData<Warehouse>> {
+  const res = await apiClient.get<PaginatedData<Warehouse>>('/warehouses', { ...config, params })
   return res
 }
 

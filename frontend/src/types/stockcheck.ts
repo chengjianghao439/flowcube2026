@@ -64,12 +64,27 @@ export interface CreateCheckParams {
   warehouseId: number; warehouseName: string; remark?: string
   checkType?: 1 | 2; scopeType?: 'abc' | 'zone' | 'manual' | 'location' | null; scopeValue?: string | null; productIds?: number[]; locationIds?: number[]
 }
+export interface CreatedStockcheck {
+  id: number
+  checkNo: string
+  status: 1
+  warehouseId: number
+  requestFingerprint: string
+}
 export interface AbcClassRow {
+  id?: number
   warehouseId: number; warehouseName: string; productId: number; productCode: string; productName: string
   articleNumber: string | null; spec: string | null; color: string | null
   abcClass: 'A' | 'B' | 'C'; metricType: string; metricValue: number; cumulativePct: number; windowDays: number; computedAt: string
 }
-export interface CycleCandidate { productIds: number[]; scopeType: string; scopeValue: string }
+export interface AbcBasis {
+  warehouseId: number
+  metricType: 'sold_value' | 'stock_value' | null
+  windowDays: number | null
+  mixed: boolean
+  version: string
+}
+export interface CycleCandidate { productIds: number[]; scopeType: string; scopeValue: string; enabled?: boolean }
 export interface CycleRule {
   abcClass: 'A' | 'B' | 'C'
   intervalDays: number
@@ -77,7 +92,7 @@ export interface CycleRule {
   enabled: boolean
   isOverride: boolean   // 该行是本仓覆盖(true)还是继承全局默认(false)
 }
-export interface CycleRulesResult { warehouseId: number; rules: CycleRule[] }
+export interface CycleRulesResult { warehouseId: number; rules: CycleRule[]; version?: string }
 
 /** 按期盘点率（文档08）：各仓各 档位的应盘/到期未盘/按期盘点率 */
 export interface CoverageRow {
@@ -85,6 +100,8 @@ export interface CoverageRow {
   warehouseId: number
   warehouseName: string
   abcClass: string
+  enabled?: boolean
+  intervalDays?: number
   totalItems: number
   dueItems: number
   coverageRate: number

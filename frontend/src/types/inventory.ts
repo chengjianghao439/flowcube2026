@@ -1,6 +1,6 @@
 export interface InventoryLog {
   id: number; type: number; typeName: string
-  productId: number; productCode: string; productName: string; unit: string
+  productId: number; productCode: string; productName: string; unit: string | null
   warehouseId: number; warehouseName: string
   supplierId: number | null; supplierName: string | null
   quantity: number; beforeQty: number; afterQty: number

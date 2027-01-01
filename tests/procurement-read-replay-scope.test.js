@@ -22,11 +22,11 @@ const printStatus = load('modules/print-jobs/print-jobs.status.js', {
   '../../utils/inboundThresholds': { DEFAULT_INBOUND_THRESHOLDS: { printTimeoutMinutes: 5 } },
   '../../engine/containerEngine': { CONTAINER_STATUS: {} },
 })
-const status = load('modules/inbound-tasks/inbound-tasks.status.js', { '../../utils/AppError': AppError, '../print-jobs/print-jobs.status': printStatus, '../../utils/inboundThresholds': {}, '../../constants/documentStatusRules': {}, './inbound-tasks.cost': require('../backend/src/modules/inbound-tasks/inbound-tasks.cost'), '../../utils/warehouseScope': scope })
+const status = load('modules/inbound-tasks/inbound-tasks.status.js', { '../../utils/AppError': AppError, '../print-jobs/print-jobs.status': printStatus, '../../utils/inboundThresholds': {}, '../../constants/documentStatusRules': require('../backend/src/constants/documentStatusRules'), './inbound-tasks.cost': require('../backend/src/modules/inbound-tasks/inbound-tasks.cost'), '../../utils/warehouseScope': scope })
 function inbound({ taskWarehouse = 8, containerWarehouse = 8, taskExists = true, ownContainer = true } = {}) {
   const calls = [], pool = { async query(sql, params) {
     calls.push(sql)
-    if (sql.includes('FROM inbound_tasks')) return [taskExists ? [{ id: 21, warehouse_id: taskWarehouse }] : []]
+    if (sql.includes('FROM inbound_tasks')) return [taskExists ? [{ id: 21, warehouse_id: taskWarehouse, status: 3 }] : []]
     if (sql.includes('FROM inventory_containers WHERE id')) return [[{ id: 11, inbound_task_id: ownContainer ? 21 : 22, product_id: 3, warehouse_id: containerWarehouse, status: 4 }]]
     if (sql.includes('SELECT c.*')) return [[{ id: 11, barcode: 'SYNTHETIC-I11', warehouse_id: containerWarehouse, status: sql.includes('location_id IS NOT NULL') ? 1 : 4 }]]
     if (sql.includes('FROM product_rack_bindings')) {
@@ -34,7 +34,10 @@ function inbound({ taskWarehouse = 8, containerWarehouse = 8, taskExists = true,
       assert.deepEqual(Array.from(params), [containerWarehouse, 3])
       return [[]] // 无绑定货架时，继续按同商品库位推荐
     }
-    if (sql.includes('GROUP BY l.id')) return [[{ locationId: 91, locationCode: 'SYNTHETIC-L91', containerCount: 1 }]]
+    if (sql.includes('GROUP BY l.id')) {
+      assert.match(sql, /l\.warehouse_id = c\.warehouse_id/)
+      return [[{ locationId: 91, locationCode: 'SYNTHETIC-L91', containerCount: 1 }]]
+    }
     throw Error(`Unstubbed SQL ${sql}`)
   } }
   const query = load('modules/inbound-tasks/inbound-tasks.query.js', {
@@ -43,7 +46,12 @@ function inbound({ taskWarehouse = 8, containerWarehouse = 8, taskExists = true,
     '../../utils/inboundThresholds': {}, '../../utils/warehouseScope': scope, '../../utils/pagination': {},
     './inbound-tasks.short-receipt': shortReceipt, './inbound-tasks.helpers': { fmtContainer: row => ({ id: row.id, barcode: row.barcode, warehouseId: row.warehouse_id }) }, './inbound-tasks.status': status, '../print-jobs/print-jobs.status': printStatus,
   })
-  const suggestion = load('modules/inbound-tasks/inbound-tasks.suggestion.js', { '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/response': { successResponse: (_res, d) => d }, '../../engine/containerEngine': { CONTAINER_STATUS: { ACTIVE: 1 } }, '../../utils/warehouseScope': scope, './inbound-tasks.status': status })
+  const suggestion = load('modules/inbound-tasks/inbound-tasks.suggestion.js', {
+    '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/response': { successResponse: (_res, d) => d },
+    '../../engine/containerEngine': { CONTAINER_STATUS: { ACTIVE: 1, PENDING_PUTAWAY: 4 } }, '../../utils/warehouseScope': scope,
+    '../../utils/readSnapshot': { withReadSnapshot(db, read) { assert.equal(db, pool); return read(db) } },
+    './inbound-tasks.status': status, '../racks/rack-binding-target': require('../backend/src/modules/racks/rack-binding-target'),
+  })
   return { query, suggestion, pool, calls }
 }
 test('containers真实controller传当前用户scope，不把正文/query冒充范围', async () => {

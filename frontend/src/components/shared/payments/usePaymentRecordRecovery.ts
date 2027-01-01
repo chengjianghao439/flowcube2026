@@ -20,7 +20,7 @@ type Kind = 'adjust' | 'convert'
 type Form = { amount: string; note: string; adjustType: 'bad_debt' | 'discount' | 'rounding' }
 type Target = { slot: string; id: number; kind: Kind; raw: string | null }
 type Editor = Target & { form: Form; row: PaymentRecord; epoch: number; opened: number; checkedMissing?: boolean }
-type Pending = { slot: string; requestKey: string; createdAt: number; fingerprint: string }
+type Pending = { slot: string; requestKey: string; createdAt: number; fingerprint: string; conflict?: true }
 
 const prefix = 'flowcube-payment-record-v1:'
 const validId = (id: number) => Number.isSafeInteger(id) && id > 0
@@ -71,6 +71,7 @@ function parse(target: Target): Pending | null | 'damaged' {
     const p: Pending = JSON.parse(target.raw)
     if (p.slot === target.slot && typeof p.requestKey === 'string' && p.requestKey.startsWith(keyPrefix(target.kind) + '-')
       && /^(pay-adjust|convert-excess)-\d+-[a-z0-9]+$/.test(p.requestKey)
+      && (p.conflict === undefined || p.conflict === true)
       && validId(p.createdAt) && typeof p.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(p.fingerprint)) return p
   } catch { /* 无法还原的记录不能以新请求覆盖。 */ }
   return 'damaged'
@@ -146,7 +147,8 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
   // 未命中不等于未执行。新增退货使可转余额增加时，也只能复用原键和原确认额。
   const originalFits = changed && frozen && editor.checkedMissing && Number(editor.form.amount) <= (editor.row.excessPaidAmount ?? 0)
   const blockedChange = changed && !originalFits
-  const locked = busy || frozen
+  const conflict = pending && pending !== 'damaged' && pending.conflict
+  const locked = busy || frozen || !!conflict
   function open(kind: Kind, row: PaymentRecord) {
     if (!current() || !validId(row.id) || row.type !== type || !allowed(kind)) return
     if (!scope) return toast.error('无法安全核对原请求，请检查登录状态和安全连接')
@@ -171,6 +173,7 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
     if (!active() || !scope || slot !== scope + action(kind, id) || running.has(slot)
       || record === 'damaged' || (submit ? !allowed(kind) || blockedChange : !canCheck(kind) || !record)) return
     const previous = record
+    if (submit && previous?.conflict) return
     let expected = target.raw
     const key = previous?.requestKey ?? createRequestKey(keyPrefix(kind))
     const lock = financeWindowLock(slot, '另一窗口正在处理这笔账款，请稍后再试')
@@ -209,6 +212,13 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
             && cashCents((receipt.data as { amount: number }).amount) !== cashCents(saved.form.amount))) {
             throw Error('查询结果与原账款不符，请核对原单')
           }
+          if (previous?.conflict) {
+            write(createRequestKey('done'), true)
+            forms.delete(slot)
+            invalidate()
+            toast.warning('上次操作已成功，本次内容未提交。请先核对原单')
+            return
+          }
           finish(true, kind === 'adjust' ? '上次账款调整已生效，无需重复调整' : '上次余额转换已完成，无需重复转换')
         } else {
           finish(false, '已确认上次提交失败，请核对后重新提交')
@@ -232,7 +242,12 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
       guard()
       // 立即执行本次确认，不让离线队列在复联、离开页面或换人后自动发送。
       const result = await (kind === 'adjust' ? createPaymentAdjustmentApi(id, adjustment, key)
-        : convertExcessToAdvanceApi(id, conversion, key))
+        : convertExcessToAdvanceApi(id, conversion, key)).catch((error: unknown) => {
+        if (error instanceof ApiClientError && error.code === 'REQUEST_BODY_CONFLICT') {
+          write(JSON.stringify({ slot, requestKey: key, createdAt, fingerprint, conflict: true }))
+        }
+        throw error
+      })
       guard()
       if (!validResult(target, result) || cashCents(result.amount) !== units) throw Error('结果与原账款不符，请核对原单')
       finish(true, 'adjustNo' in result ? '账款调整单 ' + result.adjustNo + ' 已生效'
@@ -265,7 +280,8 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
     const p = parse(target)
     if (!p || p === 'damaged' || !canCheck(target.kind)) return []
     const kind = target.kind === 'adjust' ? '账款调整' : '余额转换'
-    const hint = unsafe(p.createdAt) ? '已超出安全重试期限，请联系财务核对。'
+    const hint = p.conflict ? '本次内容与原操作不一致，请查询上次结果，勿重复提交。'
+      : unsafe(p.createdAt) ? '已超出安全重试期限，请联系财务核对。'
       : originalFits ? '可转余额已变化，重试只转换原确认金额。'
         : changed ? '可转余额已变化，请先核对上次结果。'
         : '请先查询上次结果，确认前不要重新录入。'
@@ -274,7 +290,7 @@ export function usePaymentRecordRecovery(type: 1 | 2, invalidate: () => void) {
   })
   return {
     editor, open, edit, locked, busy, notices,
-    disabled: busy || blockedChange || pending === 'damaged' || !!(pending && unsafe(pending.createdAt)),
+    disabled: busy || !!conflict || blockedChange || pending === 'damaged' || !!(pending && unsafe(pending.createdAt)),
     close: () => { if (!busy) setSelection(null) },
     submit: () => { if (editor) void run(editor, editor) },
   }

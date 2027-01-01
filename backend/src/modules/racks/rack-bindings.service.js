@@ -1,6 +1,9 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
+const { BINDING_TARGET_JOINS } = require('./rack-binding-target')
+const { runTransactionOnConnection } = require('../../utils/tx')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { findProductForScan } = require('../products/products.scan')
 
 function fmtBindingRow(r) {
@@ -41,10 +44,9 @@ const BINDING_SELECT_SQL = `
          r.code AS rack_code, r.name AS rack_name, r.barcode AS rack_barcode, r.zone AS rack_zone,
          l.code AS location_code, l.barcode AS location_barcode
     FROM product_rack_bindings b
-    JOIN inventory_warehouses w ON w.id = b.warehouse_id
+    JOIN inventory_warehouses w ON w.id = b.warehouse_id AND w.deleted_at IS NULL
     JOIN product_items p ON p.id = b.product_id AND p.deleted_at IS NULL
-    JOIN warehouse_racks r ON r.id = b.rack_id AND r.deleted_at IS NULL
-    LEFT JOIN warehouse_locations l ON l.id = b.location_id AND l.deleted_at IS NULL
+    ${BINDING_TARGET_JOINS}
 `
 
 function normalizeEffectiveScope(scopeWarehouseIds, pdaWarehouseId) {
@@ -88,14 +90,14 @@ async function loadProductBindingsMap(db, productIds, effectiveScopeWarehouseIds
   return map
 }
 
-async function queryBindingsByTarget({ warehouseId, rackId, locationId = null }) {
+async function queryBindingsByTarget({ warehouseId, rackId, locationId = null }, db = pool) {
   const conds = ['b.deleted_at IS NULL', 'b.warehouse_id = ?', 'b.rack_id = ?']
   const params = [Number(warehouseId), Number(rackId)]
   if (locationId != null) {
     conds.push('(b.location_id = ? OR b.location_id IS NULL)')
     params.push(Number(locationId))
   }
-  const [rows] = await pool.query(
+  const [rows] = await db.query(
     `${BINDING_SELECT_SQL}
      WHERE ${conds.join(' AND ')}
      ORDER BY (b.location_id IS NULL) ASC, b.is_primary DESC, p.code ASC, b.id ASC`,
@@ -108,10 +110,15 @@ async function queryBindingsByTarget({ warehouseId, rackId, locationId = null })
  * 解析 PDA 扫描的货架码（H…/RCK…/编码）或库位码（R…/LOC…/编码），
  * 返回标准化目标（货架 + 可选库位）及该位置当前已绑定的商品列表。
  */
-async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}, db = null) {
   const code = String(rawCode || '').trim()
   if (!code) throw new AppError('请扫描货架码或库位码', 400)
   const effectiveScope = normalizeEffectiveScope(scopeWarehouseIds, pdaWarehouseId)
+  const read = conn => readTarget(conn, code, effectiveScope, scopeWarehouseIds, pdaWarehouseId)
+  return db ? read(db) : withReadSnapshot(pool, read)
+}
+
+async function readTarget(conn, code, effectiveScope, scopeWarehouseIds, pdaWarehouseId) {
   const up = code.toUpperCase()
 
   const isExplicitRackBarcode = /^(?:H|RCK)\d+$/i.test(code)
@@ -122,10 +129,10 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
 
   if (!isExplicitLocationBarcode) {
     const rScope = scopeFilter(effectiveScope, 'r.warehouse_id')
-    const [rackRows] = await pool.query(
+    const [rackRows] = await conn.query(
       `SELECT r.*, w.name AS warehouse_name
          FROM warehouse_racks r
-         JOIN inventory_warehouses w ON w.id = r.warehouse_id
+         JOIN inventory_warehouses w ON w.id = r.warehouse_id AND w.deleted_at IS NULL
         WHERE r.deleted_at IS NULL
           AND (UPPER(r.barcode) = ? OR UPPER(r.code) = ?)
           ${rScope.sql}
@@ -143,10 +150,10 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
 
   if (!rackRow && !isExplicitRackBarcode) {
     const lScope = scopeFilter(effectiveScope, 'wl.warehouse_id')
-    const [locRows] = await pool.query(
+    const [locRows] = await conn.query(
       `SELECT wl.*, w.name AS warehouse_name
          FROM warehouse_locations wl
-         JOIN inventory_warehouses w ON w.id = wl.warehouse_id
+         JOIN inventory_warehouses w ON w.id = wl.warehouse_id AND w.deleted_at IS NULL
         WHERE wl.deleted_at IS NULL
           AND (UPPER(wl.barcode) = ? OR UPPER(wl.code) = ?)
           ${lScope.sql}
@@ -178,10 +185,10 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
     if (!locRackCode) {
       throw new AppError(`库位 ${locRow.code} 未设置所属货架编码，请先在库位管理中维护货架归属`, 400, 'RACK_NOT_FOUND_FOR_LOCATION')
     }
-    const [[matchedRack]] = await pool.query(
+    const [[matchedRack]] = await conn.query(
       `SELECT r.*, w.name AS warehouse_name
          FROM warehouse_racks r
-         JOIN inventory_warehouses w ON w.id = r.warehouse_id
+         JOIN inventory_warehouses w ON w.id = r.warehouse_id AND w.deleted_at IS NULL
         WHERE r.warehouse_id = ? AND TRIM(r.code) = ? AND r.deleted_at IS NULL
         LIMIT 1`,
       [locRow.warehouse_id, locRackCode],
@@ -203,7 +210,7 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
     }
   }
 
-  const [[locCntRow]] = await pool.query(
+  const [[locCntRow]] = await conn.query(
     `SELECT COUNT(*) AS c
        FROM warehouse_locations
       WHERE warehouse_id = ? AND TRIM(rack) = ? AND status = 1 AND deleted_at IS NULL`,
@@ -214,7 +221,7 @@ async function resolveTarget(rawCode, { scopeWarehouseIds = null, pdaWarehouseId
     warehouseId: rackRow.warehouse_id,
     rackId: rackRow.id,
     locationId: locRow ? locRow.id : null,
-  })
+  }, conn)
 
   return {
     targetType: locRow ? 'location' : 'rack',
@@ -259,57 +266,77 @@ async function listBindings({ productId = null, rackId = null, locationId = null
   return rows.map(fmtBindingRow)
 }
 
-async function resolveProductForBinding(conn, { productId = null, scanCode = null, warehouseId }) {
-  if (productId != null) {
-    const pid = Number(productId)
-    const [[row]] = await conn.query(
-      'SELECT id, code, name, barcode, article_number, spec, color, unit, is_active FROM product_items WHERE id = ? AND deleted_at IS NULL LIMIT 1',
-      [pid],
-    )
-    if (!row) throw new AppError('商品不存在', 404, 'PRODUCT_NOT_FOUND')
-    if (Number(row.is_active) === 0) throw new AppError(`商品「${row.name}」已停用，无法绑定`, 400, 'PRODUCT_DISABLED')
-    return row
-  }
+const CONTAINER_CODE = /^(?:I|CNT|B)\d+$/i
 
-  const raw = String(scanCode || '').trim()
-  if (!raw) throw new AppError('请扫描商品条码或库存箱码', 400)
+function assertBindingProduct(row) {
+  if (!row) throw new AppError('商品不存在', 404, 'PRODUCT_NOT_FOUND')
+  if (Number(row.is_active) !== 1) throw new AppError(`商品「${row.name}」已停用，无法绑定`, 400, 'PRODUCT_DISABLED')
+  return row
+}
 
-  // 1) 库存条码 / 散件盒条码（I… / CNT… / B…）：反查同仓有效或待上架容器对应商品
-  if (/^(?:I|CNT|B)\d+$/i.test(raw)) {
-    const [[c]] = await conn.query(
+async function lockBindingProduct(conn, id) {
+  // 包含首次绑定的空集合。与停用、删除、设主和解绑共用商品行锁。
+  const [[row]] = await conn.query(
+    'SELECT id, name, is_active FROM product_items WHERE id = ? AND deleted_at IS NULL FOR UPDATE',
+    [Number(id)],
+  )
+  return assertBindingProduct(row)
+}
+
+async function containerProductId(conn, raw, warehouseId) {
+  // 迁移 016 的条码唯一索引不区分大小写。绑定不移动实物，箱码正在被作业改写时要求重扫。
+  let c
+  try {
+    const [[container]] = await conn.query(
       `SELECT c.id, c.barcode, c.warehouse_id, c.status, c.container_type, c.product_id
-         FROM inventory_containers c
-        WHERE UPPER(c.barcode) = ? AND c.deleted_at IS NULL
-        LIMIT 1`,
+         FROM inventory_containers c WHERE c.barcode = ? AND c.deleted_at IS NULL FOR SHARE NOWAIT`,
       [raw.toUpperCase()],
     )
-    if (!c) throw new AppError(`未找到库存条码「${raw}」`, 404, 'CONTAINER_NOT_FOUND')
-    if (Number(c.warehouse_id) !== Number(warehouseId)) {
-      throw new AppError(`库存条码「${c.barcode}」不属于当前仓库`, 403, 'PDA_WAREHOUSE_MISMATCH')
-    }
-    const isPlasticBox = Number(c.container_type) === 2 || /^B/i.test(String(c.barcode || ''))
-    if (![1, 4].includes(Number(c.status)) && !(isPlasticBox && Number(c.status) === 2 && c.product_id)) {
-      throw new AppError(`库存条码「${c.barcode}」已失效，请扫有效箱码或商品条码`, 404, 'BARCODE_UNRECOGNIZED')
-    }
-    if (!c.product_id) throw new AppError(`条码「${c.barcode}」当前未关联商品`, 400, 'PRODUCT_NOT_FOUND')
-    return resolveProductForBinding(conn, { productId: c.product_id, warehouseId })
+    c = container
+  } catch (error) {
+    if (error.code === 'ER_LOCK_NOWAIT') throw new AppError('箱码正在作业中，请稍后重新扫描', 409, 'BINDING_CONTAINER_BUSY')
+    throw error
+  }
+  if (!c) throw new AppError(`未找到库存条码「${raw}」`, 404, 'CONTAINER_NOT_FOUND')
+  if (Number(c.warehouse_id) !== Number(warehouseId)) {
+    throw new AppError(`库存条码「${c.barcode}」不属于当前仓库`, 403, 'PDA_WAREHOUSE_MISMATCH')
+  }
+  const isPlasticBox = Number(c.container_type) === 2 || /^B/i.test(String(c.barcode || ''))
+  if (![1, 4].includes(Number(c.status)) && !(isPlasticBox && Number(c.status) === 2 && c.product_id)) {
+    throw new AppError(`库存条码「${c.barcode}」已失效，请扫有效箱码或商品条码`, 404, 'BARCODE_UNRECOGNIZED')
+  }
+  if (!c.product_id) throw new AppError(`条码「${c.barcode}」当前未关联商品`, 400, 'PRODUCT_NOT_FOUND')
+  return c.product_id
+}
+
+async function scanBindingProduct(conn, raw) {
+  // 与移库共用编码、条码和旧编号解析。货号可能跨颜色或规格，停用商品也参与歧义判断。
+  const exact = await findProductForScan(conn, raw)
+  if (exact) return assertBindingProduct(exact)
+  const [rows] = await conn.query(
+    'SELECT id, name, is_active FROM product_items WHERE deleted_at IS NULL AND article_number = ? LIMIT 2', [raw],
+  )
+  if (rows.length > 1) throw new AppError('该货号对应多个商品，请扫描具体商品条码', 409, 'PRODUCT_ARTICLE_AMBIGUOUS')
+  if (!rows.length) throw new AppError(`未找到条码或编码为「${raw}」的商品`, 404, 'PRODUCT_NOT_FOUND')
+  return assertBindingProduct(rows[0])
+}
+
+async function resolveProductForBinding(conn, { productId, raw, warehouseId }) {
+  if (!raw) {
+    if (productId == null) throw new AppError('请扫描商品条码或库存箱码', 400)
+    return lockBindingProduct(conn, productId)
   }
 
-  // 2) 与移库共用编码、商品条码和旧编号解析。货架绑定另保留按货号查询。
-  let row = await findProductForScan(conn, raw)
-  if (!row) {
-    const [[article]] = await conn.query(
-      `SELECT id, code, name, barcode, article_number, spec, color, unit, is_active
-         FROM product_items
-        WHERE deleted_at IS NULL AND article_number = ?
-        ORDER BY id ASC LIMIT 1`,
-      [raw],
-    )
-    row = article
+  const isContainer = CONTAINER_CODE.test(raw)
+  const id = isContainer ? await containerProductId(conn, raw, warehouseId) : (await scanBindingProduct(conn, raw)).id
+  if (productId != null && Number(productId) !== Number(id)) {
+    throw new AppError('商品与所扫条码不一致，请重新扫描', 409, 'RACK_PRODUCT_MISMATCH')
   }
-  if (!row) throw new AppError(`未找到条码或编码为「${raw}」的商品`, 404, 'PRODUCT_NOT_FOUND')
-  if (Number(row.is_active) === 0) throw new AppError(`商品「${row.name}」已停用，无法绑定`, 400, 'PRODUCT_DISABLED')
-  return row
+  const product = await lockBindingProduct(conn, id)
+  if (!isContainer && Number((await scanBindingProduct(conn, raw)).id) !== Number(product.id)) {
+    throw new AppError('条码对应的商品已变更，请重新扫描', 409, 'RACK_PRODUCT_MISMATCH')
+  }
+  return product
 }
 
 async function fetchBindingById(db, id) {
@@ -340,6 +367,9 @@ async function bindProductToRack(
 
   const conn = await pool.getConnection()
   try {
+    const raw = String(scanCode ?? '').trim()
+    // 商品码或货号须先定位，再锁主档。避免等锁前的查询冻结快照，漏掉并发绑定或条码变化。
+    if (raw && !CONTAINER_CODE.test(raw)) await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
 
     const [[rack]] = await conn.query(
@@ -369,9 +399,7 @@ async function bindProductToRack(
       normalizedLocationId = Number(loc.id)
     }
 
-    const product = await resolveProductForBinding(conn, { productId, scanCode, warehouseId: whId })
-    // 先锁商品行，防止该商品首次并发插入时出现空集合幻读导致两个事务同时设 is_primary=1
-    await conn.query('SELECT id FROM product_items WHERE id = ? FOR UPDATE', [product.id])
+    const product = await resolveProductForBinding(conn, { productId, raw, warehouseId: whId })
     const [existingRows] = await conn.query(
       `SELECT id, rack_id, location_id, is_primary
          FROM product_rack_bindings
@@ -392,34 +420,18 @@ async function bindProductToRack(
     let alreadyBound = false
     let promotedToPrimary = false
 
+    const hasPrimary = existingRows.some(r => Number(r.is_primary) === 1)
+    const shouldBePrimary = !hasPrimary || setAsPrimary === true
     if (matched) {
       alreadyBound = true
       bindingId = Number(matched.id)
-      if (setAsPrimary === true && Number(matched.is_primary) !== 1) {
-        await conn.query(
-          `UPDATE product_rack_bindings
-              SET is_primary = 0, updated_by = ?, updated_by_name = ?
-            WHERE warehouse_id = ? AND product_id = ? AND is_primary = 1 AND deleted_at IS NULL`,
-          [opUserId, opUserName, whId, product.id],
-        )
-        await conn.query(
-          `UPDATE product_rack_bindings
-              SET is_primary = 1, updated_by = ?, updated_by_name = ?
-            WHERE id = ? AND deleted_at IS NULL`,
-          [opUserId, opUserName, bindingId],
-        )
+      if (shouldBePrimary && Number(matched.is_primary) !== 1) {
+        if (hasPrimary) await clearPrimary(conn, whId, product.id, opUserId, opUserName)
+        await promoteBinding(conn, bindingId, opUserId, opUserName)
         promotedToPrimary = true
       }
     } else {
-      const shouldBePrimary = existingRows.length === 0 || setAsPrimary === true
-      if (shouldBePrimary && existingRows.some(r => Number(r.is_primary) === 1)) {
-        await conn.query(
-          `UPDATE product_rack_bindings
-              SET is_primary = 0, updated_by = ?, updated_by_name = ?
-            WHERE warehouse_id = ? AND product_id = ? AND is_primary = 1 AND deleted_at IS NULL`,
-          [opUserId, opUserName, whId, product.id],
-        )
-      }
+      if (shouldBePrimary && hasPrimary) await clearPrimary(conn, whId, product.id, opUserId, opUserName)
       const [insertRes] = await conn.query(
         `INSERT INTO product_rack_bindings
            (warehouse_id, product_id, rack_id, location_id, is_primary, created_by, created_by_name, updated_by, updated_by_name)
@@ -430,13 +442,15 @@ async function bindProductToRack(
       promotedToPrimary = shouldBePrimary
     }
 
-    const binding = await fetchBindingById(conn, bindingId)
-    await conn.commit()
+    // 回执与页面清单来自一次查询，同连接提交前读完，避免先提交后借第二条连接。
     const targetBindings = await queryBindingsByTarget({
       warehouseId: whId,
       rackId: rack.id,
       locationId: normalizedLocationId,
-    })
+    }, conn)
+    const binding = targetBindings.find(b => b.id === bindingId && b.productId === Number(product.id) && b.locationId === normalizedLocationId)
+    if (!binding) throw new AppError('货架绑定结果不完整，请重新核对', 409, 'RACK_BINDING_INCOMPLETE')
+    await conn.commit()
     return {
       binding,
       alreadyBound,
@@ -451,130 +465,114 @@ async function bindProductToRack(
   }
 }
 
-async function setPrimaryBinding(bindingId, operator = null, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
-  if (!Number.isSafeInteger(Number(pdaWarehouseId)) || Number(pdaWarehouseId) <= 0) {
-    throw new AppError('该 PDA 设备未绑定具体仓库，无法设置主货架', 403, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
-  }
-  const whId = Number(pdaWarehouseId)
-  assertInScope(scopeWarehouseIds, whId, '货架绑定')
+async function clearPrimary(conn, whId, productId, opUserId, opUserName) {
+  await conn.query(
+    `UPDATE product_rack_bindings
+        SET is_primary = 0, updated_by = ?, updated_by_name = ?
+      WHERE warehouse_id = ? AND product_id = ? AND is_primary = 1 AND deleted_at IS NULL`,
+    [opUserId, opUserName, whId, productId],
+  )
+}
 
+async function promoteBinding(conn, bindingId, opUserId, opUserName) {
+  const [result] = await conn.query(
+    `UPDATE product_rack_bindings
+        SET is_primary = 1, updated_by = ?, updated_by_name = ?
+      WHERE id = ? AND deleted_at IS NULL`,
+    [opUserId, opUserName, bindingId],
+  )
+  if (result.affectedRows !== 1) throw new AppError('绑定记录已变化，请重新扫描', 409, 'RACK_BINDING_INCOMPLETE')
+}
+
+// 此时已锁商品与本仓该商品的全部绑定。补查货架和库位不能反向等待，
+// 遇到其他作业在改备选位置时整体重试，不能越过暂时被锁的最早备选。
+async function eligiblePrimary(conn, whId, productId, requestedId = null) {
+  try {
+    const [[row]] = await conn.query(
+      `SELECT b.id FROM product_rack_bindings b
+        ${BINDING_TARGET_JOINS}
+        WHERE b.warehouse_id = ? AND b.product_id = ? AND b.deleted_at IS NULL
+          AND (? IS NULL OR b.id = ?)
+          AND r.status = 1 AND (b.location_id IS NULL OR l.status = 1)
+        ORDER BY b.id ASC LIMIT 1 FOR SHARE OF r, l NOWAIT`,
+      [whId, productId, requestedId, requestedId],
+    )
+    return row ? Number(row.id) : null
+  } catch (error) {
+    if (error.code === 'ER_LOCK_NOWAIT') throw new AppError('备选货架或库位正在变更，请重新扫描后再试', 409, 'RACK_PRIMARY_BUSY')
+    throw error
+  }
+}
+
+async function editExistingBinding(bindingId, operator, { scopeWarehouseIds = null, pdaWarehouseId = null }, apply) {
+  const whId = Number(pdaWarehouseId)
+  if (!Number.isSafeInteger(whId) || whId <= 0) {
+    throw new AppError('该 PDA 设备未绑定具体仓库，无法修改商品货架绑定', 403, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
+  }
+  assertInScope(scopeWarehouseIds, whId, '货架绑定')
   const conn = await pool.getConnection()
   try {
-    await conn.beginTransaction()
+    // 在同一连接事务外定位，避免锁前的一致性读遮住已完成的设主或解绑。
     const [[ref]] = await conn.query(
-      'SELECT id, warehouse_id, product_id, rack_id, location_id FROM product_rack_bindings WHERE id = ? AND deleted_at IS NULL',
+      'SELECT id, warehouse_id, product_id FROM product_rack_bindings WHERE id = ? AND deleted_at IS NULL',
       [Number(bindingId)],
     )
     if (!ref) throw new AppError('绑定记录不存在或已解绑', 404)
-    if (Number(ref.warehouse_id) !== whId) {
-      throw new AppError('该绑定记录不属于当前 PDA 绑定仓库', 403, 'PDA_WAREHOUSE_MISMATCH')
-    }
-    assertInScope(scopeWarehouseIds, ref.warehouse_id, '货架绑定')
+    if (Number(ref.warehouse_id) !== whId) throw new AppError('该绑定记录不属于当前 PDA 绑定仓库', 403, 'PDA_WAREHOUSE_MISMATCH')
 
-    await conn.query('SELECT id FROM product_items WHERE id = ? FOR UPDATE', [ref.product_id])
-    const [rows] = await conn.query(
-      `SELECT id, is_primary FROM product_rack_bindings
-        WHERE warehouse_id = ? AND product_id = ? AND deleted_at IS NULL
-        ORDER BY id ASC
-        FOR UPDATE`,
-      [whId, ref.product_id],
-    )
-    const target = rows.find(r => Number(r.id) === Number(bindingId))
-    if (!target) throw new AppError('绑定记录不存在或已解绑', 404)
-
-    const opUserId = operator?.userId ?? null
-    const opUserName = operator?.realName || operator?.username || null
-    if (Number(target.is_primary) !== 1) {
-      await conn.query(
-        `UPDATE product_rack_bindings
-            SET is_primary = 0, updated_by = ?, updated_by_name = ?
-          WHERE warehouse_id = ? AND product_id = ? AND is_primary = 1 AND deleted_at IS NULL`,
-        [opUserId, opUserName, whId, ref.product_id],
+    return await runTransactionOnConnection(conn, async () => {
+      const productId = Number(ref.product_id)
+      await conn.query('SELECT id FROM product_items WHERE id = ? FOR UPDATE', [productId])
+      const [rows] = await conn.query(
+        `SELECT id, is_primary FROM product_rack_bindings
+          WHERE warehouse_id = ? AND product_id = ? AND deleted_at IS NULL
+          ORDER BY id ASC FOR UPDATE`,
+        [whId, productId],
       )
-      await conn.query(
-        `UPDATE product_rack_bindings
-            SET is_primary = 1, updated_by = ?, updated_by_name = ?
-          WHERE id = ? AND deleted_at IS NULL`,
-        [opUserId, opUserName, Number(bindingId)],
-      )
-    }
-
-    const binding = await fetchBindingById(conn, Number(bindingId))
-    await conn.commit()
-    return binding
-  } catch (e) {
-    await conn.rollback()
-    throw e
+      const target = rows.find(r => Number(r.id) === Number(bindingId))
+      if (!target) throw new AppError('绑定记录不存在或已解绑', 404)
+      return apply({
+        conn, whId, productId, target, count: rows.length,
+        userId: operator?.userId ?? null, userName: operator?.realName || operator?.username || null,
+      })
+    })
   } finally {
     conn.release()
   }
 }
 
-async function unbindProduct(bindingId, operator = null, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
-  if (!Number.isSafeInteger(Number(pdaWarehouseId)) || Number(pdaWarehouseId) <= 0) {
-    throw new AppError('该 PDA 设备未绑定具体仓库，无法解除货架绑定', 403, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
-  }
-  const whId = Number(pdaWarehouseId)
-  assertInScope(scopeWarehouseIds, whId, '货架绑定')
-
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    const [[ref]] = await conn.query(
-      'SELECT id, warehouse_id, product_id, is_primary FROM product_rack_bindings WHERE id = ? AND deleted_at IS NULL',
-      [Number(bindingId)],
-    )
-    if (!ref) throw new AppError('绑定记录不存在或已解绑', 404)
-    if (Number(ref.warehouse_id) !== whId) {
-      throw new AppError('该绑定记录不属于当前 PDA 绑定仓库', 403, 'PDA_WAREHOUSE_MISMATCH')
+async function setPrimaryBinding(bindingId, operator = null, scope = {}) {
+  return editExistingBinding(bindingId, operator, scope, async ({ conn, whId, productId, target, userId, userName }) => {
+    const id = await eligiblePrimary(conn, whId, productId, Number(target.id))
+    if (id == null) throw new AppError('该货架或库位已不可用，请重新选择主位', 409, 'RACK_PRIMARY_UNAVAILABLE')
+    if (Number(target.is_primary) !== 1) {
+      await clearPrimary(conn, whId, productId, userId, userName)
+      await promoteBinding(conn, id, userId, userName)
     }
-    assertInScope(scopeWarehouseIds, ref.warehouse_id, '货架绑定')
+    const binding = await fetchBindingById(conn, id)
+    if (!binding?.isPrimary || binding.warehouseId !== whId || binding.productId !== productId) {
+      throw new AppError('主位信息已变化，请重新扫描', 409, 'RACK_BINDING_INCOMPLETE')
+    }
+    return binding
+  })
+}
 
-    await conn.query('SELECT id FROM product_items WHERE id = ? FOR UPDATE', [ref.product_id])
-    const [rows] = await conn.query(
-      `SELECT id, is_primary FROM product_rack_bindings
-        WHERE warehouse_id = ? AND product_id = ? AND deleted_at IS NULL
-        ORDER BY id ASC
-        FOR UPDATE`,
-      [whId, ref.product_id],
-    )
-    const target = rows.find(r => Number(r.id) === Number(bindingId))
-    if (!target) throw new AppError('绑定记录不存在或已解绑', 404)
-
-    const opUserId = operator?.userId ?? null
-    const opUserName = operator?.realName || operator?.username || null
-    await conn.query(
+async function unbindProduct(bindingId, operator = null, scope = {}) {
+  return editExistingBinding(bindingId, operator, scope, async ({ conn, whId, productId, target, count, userId, userName }) => {
+    const [result] = await conn.query(
       `UPDATE product_rack_bindings
           SET deleted_at = NOW(), is_primary = 0, updated_by = ?, updated_by_name = ?
         WHERE id = ? AND deleted_at IS NULL`,
-      [opUserId, opUserName, Number(bindingId)],
+      [userId, userName, Number(target.id)],
     )
-
+    if (result.affectedRows !== 1) throw new AppError('绑定记录不存在或已解绑', 404)
     let promotedBindingId = null
-    if (Number(target.is_primary) === 1) {
-      const nextPrimary = rows.find(r => Number(r.id) !== Number(bindingId))
-      if (nextPrimary) {
-        await conn.query(
-          `UPDATE product_rack_bindings
-              SET is_primary = 1, updated_by = ?, updated_by_name = ?
-            WHERE id = ? AND deleted_at IS NULL`,
-          [opUserId, opUserName, Number(nextPrimary.id)],
-        )
-        promotedBindingId = Number(nextPrimary.id)
-      }
+    if (Number(target.is_primary) === 1 && count > 1) {
+      promotedBindingId = await eligiblePrimary(conn, whId, productId)
+      if (promotedBindingId != null) await promoteBinding(conn, promotedBindingId, userId, userName)
     }
-
-    await conn.commit()
-    return {
-      unboundId: Number(bindingId),
-      promotedBindingId,
-    }
-  } catch (e) {
-    await conn.rollback()
-    throw e
-  } finally {
-    conn.release()
-  }
+    return { unboundId: Number(target.id), promotedBindingId }
+  })
 }
 
 module.exports = {

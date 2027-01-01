@@ -7,6 +7,9 @@ configureTestEnvironment()
 validateTestEnvironment()
 const { pool } = require('../backend/src/config/db')
 const payments = require('../backend/src/modules/payments/payments.service')
+const statements = require('../backend/src/modules/payments/reconciliation-statements.service')
+const receipts = require('../backend/src/modules/payments/payment-receipts.service')
+const { interleave } = require('./helpers/interleaved-read')
 const exportsService = require('../backend/src/modules/export/export.service')
 
 test('按单登记未结清查询：历史未付、部分付款、结清切换及导出口径一致', async t => {
@@ -69,6 +72,34 @@ test('按单登记未结清查询：历史未付、部分付款、结清切换�
       assert.equal(statement.totalAmount,200.2468); assert.equal(statement.settledAmount,60.0246); assert.equal(statement.balance,140.2222); assert.equal(statement.balance.toFixed(4),'140.2222')
       assert.equal(receipt.settlements[0].orderBalance,70.1111)
     })
+    await t.test('同名同编号的供应商与客户必须按方向筛选，编号不合法时列表和导出都拒绝', async () => {
+      const partyId = 811000000 + Math.floor(Math.random() * 1000000)
+      await pool.query('UPDATE payment_receipts SET party_id=? WHERE id IN (?)', [partyId,receiptIds])
+      for (const type of [1,2]) {
+        const q = { type, partyId: String(partyId), partyName: name }
+        const result = await receipts.findAll(q)
+        assert.equal(result.pagination.total, 1)
+        assert.equal(result.list[0].type, type)
+        assert.equal((await exportsService.getPaymentReceiptsExportPayload(q)).rows.length, 1)
+      }
+      assert.equal((await receipts.findAll({ partyName: name, partyId: '' })).pagination.total, 2)
+      const isRejected = e => e.statusCode === 400 && /往来单位|方向|编号/.test(e.message)
+      for (const [service, method] of [
+        [receipts, 'getPaymentReceiptsExportPayload'], [payments, 'getPaymentsExportPayload'], [statements, 'getStatementsExportPayload'],
+      ]) {
+        const malformed = [
+          { partyId }, { partyId: 0, type: 1 }, { type: 1, partyId: -1 }, { type: 2, partyId: 'invalid' },
+          { type: 1, partyId: [String(partyId)] }, { type: 2, partyId: '1e2' }, { type: '2', partyId: '9007199254740992' },
+          { type: ['2'], partyId }, { type: '3', partyId }, { type: '0' }, { type: true }, { type: '  ' },
+        ]
+        if (service === statements) malformed.push({ customerId: [partyId] }, { recordId: '1.5' })
+        for (const input of malformed) {
+          const q = { partyName: name, ...input }
+          await assert.rejects(service.findAll(q), isRejected, method + ' 列表 ' + JSON.stringify(input))
+          await assert.rejects(exportsService[method](q), isRejected, method + ' 导出 ' + JSON.stringify(input))
+        }
+      }
+    })
     await pool.query('UPDATE payment_records SET confirm_status=IF(order_no=?,0,1) WHERE id IN (?)', [`${name}-1-PART`, ids])
     for (const [method, key, titles, directions, amountHeaders] of [
       ['getPaymentsExportPayload', 'orderNo', ['应收应付账款', '应付账款', '应收账款'], ['应付', '应收'], ['已收付金额', '已付金额', '已收金额']],
@@ -107,6 +138,147 @@ test('按单登记未结清查询：历史未付、部分付款、结清切换�
         assert.equal(empty.sheetName, titles[0])
         assert.equal(empty.columns.at(-1).header, '方向')
         assert.deepEqual(empty.rows, [])
+      })
+    }
+    const receiptPage = /FROM payment_receipts r[\s\S]*ORDER BY r\.created_at DESC, r\.id DESC LIMIT/
+    const recordPage = /FROM payment_records pr[\s\S]*ORDER BY pr\.created_at DESC, pr\.id DESC LIMIT/
+    for (const [label, service, gate, expected] of [
+      ['账款', payments, recordPage, { totalAmount: 12.34, paidAmount: 0, balance: 12.34 }],
+      ['收款单', receipts, receiptPage, { amount: 12.34, settledAmount: 0, balance: 12.34 }],
+      ['收款单追溯', null, /FROM payment_receipts r[\s\S]*WHERE r\.id=\?/],
+    ]) {
+      await t.test(`${label}：取回第一页或单头后新发生核销，行、合计与明细不跨时点`, async () => {
+        const party = `S-${randomUUID().slice(0, 8)}`
+        const [record] = await pool.query(
+          'INSERT INTO payment_records(type,order_no,party_name,total_amount,paid_amount,balance,status,settlement_type) VALUES(2,?,?,12.34,0,12.34,1,1)',
+          [party, party],
+        )
+        ids.push(record.insertId)
+        const [slip] = await pool.query(
+          'INSERT INTO payment_receipts(receipt_no,type,party_name,amount,settled_amount,balance,status,payment_date) VALUES(?,2,?,12.34,0,12.34,1,?)',
+          [party, party, '2026-10-03'],
+        )
+        receiptIds.push(slip.insertId)
+        const write = async () => {
+          const writer = await pool.getConnection()
+          try {
+            await writer.beginTransaction()
+            await writer.query('UPDATE payment_receipts SET settled_amount=amount,balance=0,status=3 WHERE id=?', [slip.insertId])
+            await writer.query('UPDATE payment_records SET paid_amount=total_amount,balance=0,status=3 WHERE id=?', [record.insertId])
+            await writer.query('INSERT INTO payment_entries(record_id,receipt_id,amount,payment_date) VALUES(?,?,12.34,?)', [record.insertId, slip.insertId, '2026-10-03'])
+            await writer.commit()
+          } catch (e) {
+            await writer.rollback()
+            throw e
+          } finally { writer.release() }
+        }
+        if (service) {
+          const filters = { type: 2, partyName: party, status: 1, pageSize: 1 }
+          const beyond = await service.findAll({ ...filters, page: 2 })
+          assert.deepEqual(beyond.list, [])
+          assert.equal(beyond.pagination.total, 1)
+          assert.deepEqual(beyond.summary, expected)
+          const read = () => service.findAll(filters)
+          const page = await interleave(gate, read, write)
+          assert.deepEqual(page.list.map(x => x.balance), [12.34])
+          assert.equal(page.pagination.total, 1)
+          assert.deepEqual(page.summary, expected)
+          const next = await read()
+          assert.equal(next.pagination.total, 0)
+          assert.deepEqual(next.list, [])
+          assert.deepEqual(Object.values(next.summary), [0, 0, 0])
+        } else {
+          const read = () => receipts.findById(slip.insertId, { trace: true })
+          const detail = await interleave(gate, read, write)
+          assert.equal(detail.balance, 12.34)
+          assert.deepEqual(detail.settlements, [])
+          const next = await read()
+          assert.equal(next.balance, 0)
+          assert.deepEqual(next.settlements.map(x => [x.recordId, x.amount, x.orderBalance]), [[record.insertId, 12.34, 0]])
+        }
+      })
+    }
+    await t.test('按单账款最大合法结束日不应加一天溢出而清空列表', async () => {
+      const q = { type: 2, partyName: name }
+      const page = await payments.findAll(q)
+      assert.equal(page.pagination.total, 7)
+      assert.deepEqual(await payments.findAll({ ...q, endDate: '9999-12-31' }), page)
+    })
+    await t.test('收付款单导出超过一页时最后一笔与第一页同一时点，刷新可见最新核销', async () => {
+      const label = `RS-${randomUUID().slice(0,8)}`
+      const rows = Array.from({ length: 501 }, (_, i) => [`${label}-${i}`, 2, label, 100, 0, 100, 1, '2025-07-01'])
+      await pool.query('INSERT INTO payment_receipts(receipt_no,type,party_name,amount,settled_amount,balance,status,payment_date) VALUES ?', [rows])
+      const [inserted] = await pool.query('SELECT id,receipt_no FROM payment_receipts WHERE party_name=? ORDER BY id', [label])
+      receiptIds.push(...inserted.map(x => x.id))
+      const read = () => exportsService.getPaymentReceiptsExportPayload({ partyName: label, type: 2 })
+      const file = await interleave(receiptPage, read, () => pool.query(
+        'UPDATE payment_receipts SET settled_amount=28.89,balance=71.11,status=2 WHERE id=?', [inserted[0].id],
+      ))
+      assert.equal(file.rows.length, 501)
+      assert.deepEqual(file.rows.map(x => x.receiptNo), inserted.map(x => x.receipt_no).reverse())
+      assert.equal(file.rows.at(-1).balance, 100)
+      assert.equal((await read()).rows.at(-1).balance, 71.11)
+    })
+    for (const view of ['普通列表', '已确认筛选', '详情', '最大结束日']) {
+      await t.test(`月结对账单：${view}按同一时点核对单头和有效明细`, async () => {
+        const party = `ST-${randomUUID().slice(0,8)}`
+        const create = async suffix => {
+          const no = party + suffix
+          const [record] = await pool.query(
+            'INSERT INTO payment_records(type,order_no,party_name,total_amount,paid_amount,balance,status,settlement_type) VALUES(2,?,?,12.3456,0,12.3456,1,2)',
+            [no, party],
+          )
+          ids.push(record.insertId)
+          const [statement] = await pool.query(
+            'INSERT INTO reconciliation_statements(statement_no,type,party_name,total_amount,settled_amount,balance,status) VALUES(?,2,?,12.3456,0,12.3456,2)',
+            [no, party],
+          )
+          statementIds.push(statement.insertId)
+          await pool.query(
+            'INSERT INTO reconciliation_statement_items(statement_id,record_id,order_no,total_amount) VALUES(?,?,?,12.3456)',
+            [statement.insertId, record.insertId, no],
+          )
+          return { record: record.insertId, statement: statement.insertId }
+        }
+        const original = await create('-1')
+        const returned = () => pool.query(
+          `UPDATE reconciliation_statements s JOIN reconciliation_statement_items i ON i.statement_id=s.id
+             JOIN payment_records r ON r.id=i.record_id
+              SET s.total_amount=0,s.balance=0,s.status=3,r.total_amount=0,r.balance=0,r.status=3
+            WHERE s.id=?`, [original.statement],
+        )
+        if (view === '详情') {
+          const read = () => statements.findById(original.statement)
+          const first = await interleave(/FROM reconciliation_statements WHERE id=\?/, read, returned)
+          assert.deepEqual([first.status, first.balance, first.items[0].balance], [2, 12.3456, 12.3456])
+          const after = await read()
+          assert.deepEqual([after.status, after.balance, after.items[0].balance], [3, 0, 0])
+          return
+        }
+        const filters = { type: 2, partyName: party, pageSize: 1 }
+        if (view === '最大结束日') {
+          const page = await statements.findAll(filters)
+          assert.equal(page.pagination.total, 1)
+          assert.deepEqual(await statements.findAll({ ...filters, endDate: '9999-12-31' }), page)
+          return
+        }
+        const live = view === '已确认筛选'
+        if (live) filters.status = 2
+        const beyond = await statements.findAll({ ...filters, page: 2 })
+        assert.deepEqual(beyond.list, [])
+        assert.equal(beyond.pagination.total, 1)
+        const read = () => statements.findAll(filters)
+        const first = await interleave(/FROM reconciliation_statements s\b/, read, live ? returned : () => create('-2'))
+        assert.deepEqual(first.list.map(x => [x.id, x.status, x.balance]), [[original.statement, 2, 12.3456]])
+        assert.equal(first.pagination.total, 1)
+        const next = await read()
+        assert.equal(next.pagination.total, live ? 0 : 2)
+        assert.equal(next.list.length, live ? 0 : 1)
+        if (live) {
+          const cleared = await statements.findAll({ ...filters, status: 3, recordId: original.record })
+          assert.deepEqual(cleared.list.map(x => [x.status, x.itemCount, x.balance]), [[3, 1, 0]])
+          assert.equal(cleared.pagination.total, 1)
+        }
       })
     }
     await t.test('账款及对账导出分页均使用开始时的成员及余额', async () => {

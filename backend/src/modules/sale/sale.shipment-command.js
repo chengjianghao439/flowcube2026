@@ -5,16 +5,16 @@ const { cashNumber, storedCashCents } = require('../../utils/cashMoney')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { buildDueDateSql, normalizeSettlementType } = require('../../constants/settlementType')
-const { calculateDiscountApplied } = require('./sale.contracts')
+const { activeAdjustmentCents, netAfterAdjustments } = require('../payments/record-adjustments')
 const { appendSaleEvent } = require('./sale.events')
 const commercialMoney = require('./sale.commercial-money')
 const ordinaryReturnMoney = require('./sale.ordinary-return-money')
 
 // Invoked on the caller's transaction under the original sale/task/source locks.
-// 应收全量重算：应收 = SUM(shipped_qty × unit_price)，每次出库后重算 upsert。
+// 应收全量重算采用冻结的实发成交净额，扣除已执行退货和原账款生效调整。
 // 复用采购应付的幂等模式（见 inbound-tasks.settle.recomputePurchasePayable）——分批出库、
 // 退货冲减任意顺序都不会重复计账。应收视为已确认（确认闸门只针对采购自动结算的应付）。
-async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=null) {
+async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext = null, taskId = null) {
   // 先按 statement → record 锁序锁住包含该应收的对账单（若有），以便在应收金额重算后同事务刷新对账单汇总投影
   const [linkedStmts] = await conn.query(
     `SELECT DISTINCT rsi.statement_id
@@ -24,69 +24,46 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=
       ORDER BY rsi.statement_id`,
     [saleOrderId],
   )
+  const statementSvc = require('../payments/reconciliation-statements.service')
   for (const s of linkedStmts) {
-    await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [s.statement_id])
-  }
-  const [[{ amount:legacyAmount }]] = await conn.query(
-    'SELECT COALESCE(SUM(shipped_qty * unit_price), 0) AS amount FROM sale_order_items WHERE order_id = ?',
-    [saleOrderId],
-  )
-  const amount=ordinaryReturnContext
-    ? await ordinaryReturnMoney.currentShippedGross(conn,ordinaryReturnContext) : legacyAmount
-  const [[model]] = await conn.query('SELECT commercial_model FROM sale_orders WHERE id=?',[saleOrderId])
-  if(model?.commercial_model!=='kit-v1'&&!ordinaryReturnContext)throw new AppError('普通销售缺少库存动作前的分位成交依据，请核对原单',409,'SALE_RETURN_NET_BASIS_REQUIRED')
-  if(model?.commercial_model === 'kit-v1'){const [[ar]]=await conn.query('SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE',[saleOrderId]);if(ar)for(const field of ['total_amount','paid_amount','balance'])storedCashCents(ar[field],`原套单应收${field}`)}
-  const money = model?.commercial_model === 'kit-v1' ? await commercialMoney.orderMoney(conn,saleOrderId) : null
-  let ordinaryMoney=null
-  if(model?.commercial_model!=='kit-v1'&&ordinaryReturnContext){
-    const [[currentAR]]=await conn.query('SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE',[saleOrderId])
-    ordinaryReturnMoney.assertReceivableRow(ordinaryReturnContext,currentAR)
-    ordinaryMoney=await ordinaryReturnMoney.orderMoney(conn,saleOrderId,ordinaryReturnContext)
-  }
-  const grossTotal = money ? money.shippedGross : Number(amount) || 0
-  // 整单折扣（P2-4）：按发货比例分摊折扣到已发部分。总折扣 × (已发原值 / 订单原值)，
-  // 分批发货时只扣已发那部分的折扣，未发部分留到后续批次。
-  const [[{ orderTotal, discount }]] = await conn.query(
-    `SELECT COALESCE(so.total_amount, 0) AS orderTotal,
-            COALESCE(so.discount_amount, 0) AS discount
-     FROM sale_orders so
-     WHERE so.id = ?`,
-    [saleOrderId],
-  )
-  const discountApplied = calculateDiscountApplied({
-    discount:ordinaryMoney ? ordinaryMoney.basis.discount_basis : discount,
-    shippedGross: grossTotal,
-    orderGross: ordinaryMoney ? ordinaryMoney.basis.gross_basis : orderTotal,
-  })
-  // 扣除该销售单下所有「已执行(3)」的销售退货金额（与采购应付 recomputePurchasePayable 对称）。
-  // 否则分批/分仓发货时，中途完成的销售退货冲减（syncSaleReturnCompleted 增量减）会被下一批
-  // 出库的全量重算覆盖回全额，客户被静默多计应收——这正是采购侧 P0-1 的销售镜像。
-  // 口径：按实际质检合格入库量（checked_qty − rejected_qty）× 退货单价，与 syncSaleReturnCompleted
-  // 严格一致（质检不合格部分不退客户，业务决策 2026-07-28）；全量覆盖不与增量叠加，故不双重扣。
-  const [[{ returnedAmount }]] = await conn.query(
-    `SELECT COALESCE(SUM((rti.checked_qty - rti.rejected_qty) * sri.unit_price), 0) AS returnedAmount
-       FROM sale_returns sr
-       JOIN return_tasks rt ON rt.return_id = sr.id AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
-       JOIN return_task_items rti ON rti.task_id = rt.id
-       JOIN sale_return_items sri ON sri.id = rti.return_item_id
-      WHERE sr.sale_order_id = ? AND sr.deleted_at IS NULL AND sr.status = 3`,
-    [saleOrderId],
-  )
-  const total = ordinaryMoney
-    ? ordinaryReturnMoney.receivableTotal(ordinaryMoney.basis,amount,ordinaryMoney.returnedFinancial)
-    : money?cashNumber(storedCashCents(money.netEarned)-storedCashCents(money.returnedFinancial)):Math.max(0,grossTotal-(Number(returnedAmount)||0)-discountApplied)
-  if (total <= 0) {
-    const [[existing]] = await conn.query('SELECT id FROM payment_records WHERE type = 2 AND order_id = ?', [saleOrderId])
-    if (!existing) return
+    const [[header]] = await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? AND deleted_at IS NULL FOR UPDATE', [s.statement_id])
+    if (!header) throw statementSvc.membershipChanged()
   }
   const [[row]] = await conn.query(
-    `SELECT so.order_no, so.customer_name, so.created_at,
+    `SELECT so.order_no, so.customer_name, so.created_at, so.commercial_model, so.customer_id,
             COALESCE(c.settlement_type, 2) AS settlement_type,
             COALESCE(c.payment_terms_days, 30) AS terms
      FROM sale_orders so LEFT JOIN sale_customers c ON c.id = so.customer_id WHERE so.id = ?`,
     [saleOrderId],
   )
-  if (!row) return
+  if (!row) throw new AppError('销售单不存在，无法核对应收', 409, 'SALE_RECEIVABLE_SOURCE_MISSING')
+  const isKit = row.commercial_model === 'kit-v1'
+  if (!isKit && !ordinaryReturnContext) {
+    throw new AppError('普通销售缺少库存动作前的分位成交依据，请核对原单', 409, 'SALE_RETURN_NET_BASIS_REQUIRED')
+  }
+  const shipped = isKit ? null : await ordinaryReturnMoney.currentShippedGross(conn, ordinaryReturnContext)
+  // 首次发货尚无应收。后续分批的应收被锁定后，检查等锁期间财务是否已建单或移单。
+  const [[currentAR]] = await conn.query(
+    'SELECT id,party_id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE',
+    [saleOrderId],
+  )
+  if (currentAR) await statementSvc.assertRecordMembership(conn, currentAR.id, linkedStmts)
+  else if (linkedStmts.length) throw statementSvc.membershipChanged()
+  const adjusted = currentAR ? await activeAdjustmentCents(conn, currentAR, 2, row.customer_id) : 0n
+
+  // 两类销售各用已冻结的成交依据和实际退货凭据，对应已发的折扣已包含在净额中。
+  let sourceCents
+  if (isKit) {
+    const money = await commercialMoney.orderMoney(conn, saleOrderId, taskId)
+    commercialMoney.assertReceivableRow(money, currentAR, adjusted)
+    sourceCents = storedCashCents(money.netEarned) - storedCashCents(money.returnedFinancial)
+  } else {
+    ordinaryReturnMoney.assertReceivableRow(ordinaryReturnContext, currentAR, adjusted)
+    const money = await ordinaryReturnMoney.orderMoney(conn, saleOrderId, ordinaryReturnContext)
+    sourceCents = storedCashCents(ordinaryReturnMoney.receivableTotal(money.basis, shipped, money.returnedFinancial))
+  }
+  const total = cashNumber(netAfterAdjustments(sourceCents, adjusted))
+  if (total <= 0 && !currentAR) return
   // 到期日按客户主数据的结算方式 + 账期天数计算：现结从销售单创建日起算，
   // 月结从本次出库结算时刻起算（见 constants/settlementType.js 的对照表）。
   //
@@ -105,11 +82,8 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=
                      WHEN paid_amount > 0 THEN 2 ELSE 1 END`,
     [saleOrderId, row.order_no, row.customer_name, total, total, settlementSnapshot, ...due.params],
   )
-  if (linkedStmts.length) {
-    const statementSvc = require('../payments/reconciliation-statements.service')
-    for (const s of linkedStmts) {
-      await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
-    }
+  for (const s of linkedStmts) {
+    await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
   }
 }
 
@@ -144,7 +118,7 @@ async function recordShippedWarehouseTask(conn, id, { taskId = null, taskNo = nu
   }
 
   // 2. 应收全量重算（按实发汇总）
-  await recomputeSaleReceivable(conn, id,ordinaryReturnContext)
+  await recomputeSaleReceivable(conn, id, ordinaryReturnContext, taskId)
 
   // 3. 判断整单是否全部发完
   const [[{ pending }]] = await conn.query(

@@ -343,6 +343,7 @@ async function getScopedOperationRequestStatus({ requestKey, action, userId, rec
       return Boolean(rowScoped && rowScoped[1] === baseAction && Number(rowScoped[2]) === requestedId)
     })
   // 同键对应多单时保持「待核实」，不任选一单（与迁移前 transfer 的语义一致）
+  if (matched.length > 1 && receiptContext) receiptContext.ambiguous = true
   if (matched.length !== 1) return exact
   return getOperationRequestStatus({ requestKey, action: matched[0].action, userId, receiptContext })
 }

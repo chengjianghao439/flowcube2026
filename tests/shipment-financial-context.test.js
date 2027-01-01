@@ -23,13 +23,14 @@ for (const reverse of [false, true]) test('锁后按最新数量和单价出库 
       saleColumns = q.columns
       return {id:1,status:2,warehouse_id:4,commercial_model:null,total_amount:45}
     }},
-    '../../utils/qtyPrecision': {assertQtyPrecision:async()=>{}},
+    '../../utils/qtyPrecision': {...require('../backend/src/utils/qtyPrecision'),assertQtyPrecision:async()=>{}},
     '../../engine/inventoryEngine': {MOVE_TYPE:{TASK_OUT:1},moveStock:async(_conn, row)=>{moved=row;throw Error('stock boundary')}},
     '../../constants/warehouseTaskStatus':{assertWarehouseTaskAction:()=>({toStatus:7}),isValidTransition:()=>true},
     '../../utils/operationRequest':{beginResourceOperationRequest:async()=>({})},
     './warehouse-tasks.helpers': {
       ...require('./helpers/offlineWarehouseChecks'),
-      ...Object.fromEntries(['assertTaskPickScanClosure','assertSaleReturnReverseClosure','assertTaskCheckScanClosure','assertTaskPackagingClosure','assertTaskPackagePrintClosure'].map(k=>[k,()=>{}])),
+      assertTaskPickScanClosure: async () => [22,23].map((cid,i) => ({cid,item_id:12,product_id:5,barcode:'I'+cid,qty:2+i})),
+      ...Object.fromEntries(['assertSaleReturnReverseClosure','assertTaskCheckScanClosure','assertTaskPackagingClosure','assertTaskPackagePrintClosure'].map(k=>[k,()=>{}])),
     },
     '../logistics/logistics.direct-closure': { assertTaskDirectWaybillClosure: async () => ({ ready: true }) },
     '../sale/sale.ordinary-return-money': {prepareShipment:async()=>({})},
@@ -68,6 +69,7 @@ for (const reverse of [false, true]) test('锁后按最新数量和单价出库 
   photographed = true
   await assert.rejects(send(), /stock boundary/)
   assert.deepEqual([moved.quantity ?? moved.qty,moved.unitPrice],[5,9])
+  assert.deepEqual([...moved.pickedContainers].map(([id,p]) => [id,p.units,p.lines.get(12).unitPrice]),[[22,200,9],[23,300,9]])
   if (!reverse) assert.match(saleColumns,/\bcash_policy\b/)
 })
 
@@ -107,4 +109,37 @@ test('套单关闭余量，已发折扣写回按分的实际投影', async () =>
   }}
   await service(conn,{id:1,commercial_revision:1,total_amount:300,discount_amount:10,cash_policy:'cash-cents-v1'})
   assert.equal(Number(discount),3.33)
+})
+
+test('套单复核本次实发前的应收，支持零额首发、末批尾分、合法溢收及关余量', async () => {
+  const service = load('sale/sale.commercial-money.js', {})
+  const batches = [
+    { id: 1, task_id: 10, confirmed_gross: '0.01' },
+    { id: 2, task_id: 11, confirmed_gross: '0.01' },
+    { id: 3, task_id: 11, confirmed_gross: '0.01' },
+  ].map(d => ({ ...d, order_gross_basis: '0.03', discount_basis: '0.01', basis_origin: 'real_confirmation' }))
+  let shipped = batches
+  const conn = { query: async (sql, params) => {
+    assert.equal(params[0], 5)
+    if (sql.includes('FROM sale_dispatch_groups')) return [shipped]
+    if (sql.includes('FROM sale_commercial_refund_receipts')) return [[]]
+    throw new Error(sql)
+  } }
+  const previous = await service.orderMoney(conn, 5, 11)
+  const full = await service.orderMoney(conn, 5)
+  assert.deepEqual([previous.previousReceivable, previous.netEarned, full.previousReceivable], [0.01, 0.02, 0.02])
+  const record = { total_amount: 0.01, paid_amount: 0.02, balance: 0 }
+  service.assertReceivableRow(previous, record)
+  service.assertReceivableRow(full, record, 1n)
+  for (const bad of [null, { ...record, total_amount: 0.02 }, { ...record, balance: 0.01 },
+    { ...record, paid_amount: -0.01, balance: 0.02 }]) {
+    assert.throws(() => service.assertReceivableRow(previous, bad), { code: 'SALE_COMMERCIAL_SOURCE_INVALID' })
+  }
+  assert.throws(() => service.assertReceivableRow(previous, record, 1n), { code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+  assert.throws(() => service.assertReceivableRow(previous, { ...record, paid_amount: '0.0010' }),
+    { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+  shipped = batches.slice(0, 1)
+  const first = await service.orderMoney(conn, 5, 10)
+  assert.equal(first.previousReceivable, 0)
+  service.assertReceivableRow(first, null)
 })

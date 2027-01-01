@@ -10,6 +10,8 @@
 
 ## 删除主档与并发开单
 
+删除商品时保护既有业务单据、库存、流水、价格和预测记录。活跃预占、未释放的在途供给绑定、未解绑的货架定位、未删除套件的当前版本组件（含停用套件）和未删除价目表的行也要保留商品。未结束的其他出库、调拨、处置、期初批次和未处理的有效采购计划明细引用期间不能删除。仍在引用时返回 409 `PRODUCT_REFERENCED`，不返回他仓信息。已解除的定位与在途绑定、历史套件版本、已删除价目表、已退役请购记录本身不阻止删除。
+
 供应商名下有应付账款或付款单时须保留供应商档案，包含已结清、已核销和已退款的记录。按供应商编号和往来类型识别，不因同名客户的往来而禁止删除。未删除的套件（含已停用）绑定供应商时同样保留档案。可停用供应商，也可按现有流程解除当前套件引用后再检查其他限制。历史套件版本及原账不变。回归见 `tests/party-profile.test.js`。
 
 删除客户、供应商、仓库时，在同一事务先锁定未删除的主档，再从同一连接检查引用。销售单头和销售明细都可能指定发货仓，两处都要检查。既有引用的处理条件与仓库范围继续生效。
@@ -17,6 +19,14 @@
 当采购或销售草稿已取得该档案的共享锁，删除须等保存完成后再查引用，不能沿用等待前的读快照。若删除先完成，后续开单拒绝引用已删除的档案。旧业务记录保持原样。回归见 `tests/party-profile.test.js`、`tests/warehouse-masterdata.smoke.test.js`。
 
 商品新选供应商、货架和分拣格新选仓库、调拨新建或改换仓库时，写入前也须在同一事务以共享锁确认新引用的档案未删除。调拨按仓库编号升序锁定，分拣格批量新增只在首个实际写入前锁仓一次。档案已删除时返回 404，旧表单须重新选取。未改变的历史引用、停用策略、权限、版本冲突、原键重放及整批重号时的空结果均保留。
+
+## 仪表盘库存数量与估值
+
+首页按用户可见仓库读取展示库存，保留现有库存投影用途。实物作业和占库仍按容器事实判断。库存、待处理采购与整单可见的销售状态在同一条查询中读取，页面其他卡片各自刷新。
+
+库存数量按商品基本单位分别汇总，跨仓同一商品只计一次 SKU。单位保留大小写差异，未知单位、数量异常或汇总不齐提示核对。多种单位或长文本可在卡片上查看数量明细。原接口 `totalQty` 仅作兼容和校验，不能把混合单位当成一种商品数量。估值按不含税均价计算，缺失或为零时使用成本价，合计后显示到分。回归见 `smoke:dashboard-sales-v2` 和 `KpiWidgets.stock.test.tsx`。
+
+低库存以可见仓库内的商品与仓库组合计项，同一商品在两仓不足计两项。阈值按各商品的基本单位比较，不把预警等同于可承诺库存。桌面通知、预警卡和风险计数共用前 20 项与完整计数，页内列表和总数在同一条查询中读取。旧版未分页请求仍最多返回 20 行。打开明细后另按当时的可见范围读取，超过加载上限时明示已加载数。系统通知等授权期间切换账号或离开页面，不再投递旧通知。
 
 ## 采购计划的可见范围
 
@@ -106,13 +116,26 @@
 
 - **分拣格按仓排队**。销售派发、单任务或波次拣齐、打包释放、直接取消、销售取消、取消后最后一箱归还或拆箱确认，以及新建或批量建格，均在业务提交并释放连接后尝试补分。待分拣先于拣货中，同阶段按加急程度、创建时间、任务 ID 排序。每批最多 100 个格，先锁任务再锁格，双向绑定和任务事件同事务写入。补分失败记录错误，保留已提交的业务结果。扫码查询不改变任务和格位。
 - **商品与货架/库位绑定表（`product_rack_bindings`，迁移 `341_product_rack_bindings.sql`）**：按仓库隔离，必填关联货架（`warehouse_racks.id`），可选细化到该货架下的具体库位（`warehouse_locations.id`，`NULL` 表示整架通用）。支持同一商品在同一仓库绑定多个货架/库位，通过生成列 `active_unique_guard` 与 `primary_unique_guard` 在数据库层保证同组合活跃唯一、且同仓同商品最多 1 条 `is_primary = 1` 主位。
-- **绑定维护边界与删除保护**：`backend/src/modules/racks/rack-bindings.service.js` 提供目标解析（`GET /api/racks/bindings/resolve-target`）、查询（`GET /api/racks/bindings`）以及受 `pdaOnly` + `pdaSessionRequired()` + `requireAnyPdaExecution([rack.update, location.update, inventory.container.move])` 保护的绑定/设主/解绑写接口。首次绑定自动置为主位，同组合重复扫幂等返回，解绑主位时若仍有备选自动递补最早备选为主位；`racks.service.js` 与 `locations.service.js` 软删前拦截仍有活跃商品绑定的货架与库位。
+- **绑定维护边界与删除保护**：`backend/src/modules/racks/rack-bindings.service.js` 提供目标解析（`GET /api/racks/bindings/resolve-target`）、查询（`GET /api/racks/bindings`）以及受 `pdaOnly` + `pdaSessionRequired()` + `requireAnyPdaExecution([rack.update, location.update, inventory.container.move])` 保护的绑定/设主/解绑写接口。首次绑定自动置为主位，同组合重复扫幂等返回，解绑主位时自动递补最早仍在同仓、同架且启用的备选，手工设主也须核实目标可用性。没有可用位置时不强行递补，下次有效绑定补足主位；`racks.service.js` 与 `locations.service.js` 软删前拦截仍有活跃商品绑定的货架与库位。
+- 货架、库位的资料维护、区域设置、扫码提示、标签请求和导出与详情使用同一作业仓范围。标记为 PDA 或携带设备会话的请求经 `pdaSessionOptional()` 验证后按账号与设备交集处理。区域变更在核对幂等回执之前检查目标仓，账号范围收窄后不能继续使用旧范围。普通 ERP 请求保持原账号范围。两仓同码和设备会话测试见 `tests/helpers/warehouseMasterDevices.js`。
+- 按码找库位在范围内无匹配且未触发越仓拒绝时返回 404 `LOCATION_NOT_FOUND`。货架和库位均未命中时，货架接口返回 404 `RACK_OR_LOCATION_NOT_FOUND`。只有这两类业务缺失可继续识别未知编码，歧义、停用、权限拒绝及服务异常必须保留原提示。回归见 `smoke:warehouse-masterdata`。
+- 货架和库位的详情、修改、删除、打印、按仓下拉先查权限，再按完整十进制安全正整数识别路径编号。列表、按码查询、绑定筛选及对应的货架、库位导出只接受单值条件。缺省仓库表示按当前可见范围，显式空值、非法编号或重复参数返回 400。启停筛选只接受 1 和 2，保存时兼容旧端传入的十进制仓库编号字符串。回归用 `npm run dev:test-db -- smoke:warehouse-masterdata`，同时验证 Excel 编码和原记录没有被错误修改。
+- 货架编码按迁移 302 在同仓未删除货架内唯一。库位按货架文本关联，已挂库位时可编辑货架名称，但须先调整库位才能改货架编码。整架商品绑定按货架编号跟随。无对应主档的旧式货架文本仍可使用。办理库位期间匹配到的货架被删除、替换或改码时，须重新核对。
+- 按库位抽盘用 `status=1`、单仓 `warehouseId` 和可选的 `codeOrZone` 分页选位。编码或库区按字面子串查询，忽略大小写及条件两端空白，`%`、`_` 不扩大范围。该条件在库位列表与导出共用，与原有名称或编码关键词、库区、权限等条件取交集。建单仍对每个库位加锁复核所属仓和启用状态。
+- 库位列表和对应导出按需接受 `includeContainerCount=1`。还须具有 `inventory.view` 才返回在库条码数。只计本仓本库位、未删除、ACTIVE 且余量大于零的容器，每箱计一条，不指代件数或剩余容量。无权限时不返回此字段及导出列。历史引用仍保护删除和换仓。库位和货架列表的总数与数据在一次只读快照中查询，跨页 Excel 复用同一连接，生成文件前释放。回归见 `tests/helpers/warehouseMasterCounts.js`。
+- 库位容量沿用迁移 022 的无符号整数字段，0 表示不设上限。资料维护只保存配置，不推导库存数量或改变上架规则。编辑省略容量、名称、备注或启停状态时保留原值。显式空文本可清名称和备注。五段先去两端空格，除库区外不足两位的段左补零，生成的编码最多 20 字符。历史手写编码可在原仓、原地址、原编码下单独改资料，改址须补齐五段。列表和详情提供 `editVersion`，客户端更新传 `expectedVersion` 时在库位行锁下比对，冲突返回 `409 LOCATION_CHANGED`。旧客户端可省略版本。回归见 `tests/helpers/locationDetails.js`。
+- 库位编码按迁移 248 的 `(code, active_unique_guard)` 全库判重。冲突不返回其他仓库资料。软删后可以使用原编码重建，新库位生成新条码。有库存条码引用时不得删库位或换仓。已有商品定向绑定时允许改名，库位换仓或调整所属货架前须在 PDA 解除相应的库位绑定。
+- 查货、扫码解析、绑定清单和上架推荐按绑定记录的仓库核实货架、可选库位。具体库位失效、异仓或改挂其他货架时排除该绑定，不能解释成整架绑定。同商品聚集推荐只使用与容器同仓且启用的库位。上架推荐只面向可上架任务和仍属任务仓的待上架箱码，调拨中和已调走的箱码不能继续推荐。
 - **上架推荐三层优先级（`inbound-tasks.suggestion.js`）**：`getPutawaySuggestion` 升级为「① 本仓商品绑定货架/库位（主位优先，细化库位直推、整架绑定展开该货架下启用库位且优先同品聚集→空库位）→ ② 同商品已有在库库位（`same_product`）→ ③ 本仓空库位（`empty_location`）」；哪怕商品当前零库存，首次入库或断货补货上架仍能精准指路，扫码偏离仍走既有「连扫两次确认 + `deviatedFromSuggestion` 留痕」软引导。
+- **PDA 找货数量与容器明细**。 `GET /api/inventory/query-by-product` 指定 `keyword` 或 `productId` 中的一种。按名称、货号、编码和条码搜索字面值，优先精确匹配。关键词最多返回 20 种，以 `hasMoreProducts` 提示缩小范围。每种商品先对可见仓内所有在库、余量为正、非历史兼容、未删除的容器按基本单位汇总。已锁定取任务锁非空的余量，可拣为未锁余量，不代表排除销售预占后的可承诺数量。无现货的商品仍能查到绑定。
+  - 商品资料、汇总、按库位排序的容器与绑定共用只读快照。明细按 `containerPage: { page, pageSize, total }` 翻页。关键词仅取第一页，各组分配的条码数相同，一次响应的明细合计不超过 200 条。后续指定 `productId` 与原组的实际页长查指定页，返回该商品的最新汇总和该页，不能用某页明细代算总量。可选仓库、编号、页码与页长只接受单值正整数，页长最多 200。回归见 `tests/helpers/productLookupTotals.js`、`tests/warehouse-masterdata.smoke.test.js`。
+- **按货架和库位查货**。当前仓的标识解析、货架绑定、汇总和可见来源明细须在同一只读快照内完成。库位的条码与编码同时命中不同记录时返回 `409 LOCATION_CODE_AMBIGUOUS`，不能把歧义交给自动选位。货架汇总排除历史兼容条码，按库位扫描保留历史条码。两种入口都只计余量大于零的未删除在库容器。
+  - 按商品基本单位精确分组，大小写不同的单位分开。返回完整条码数、SKU 数和 `summary.unitTotals`。多单位、单位缺失时 `summary.totalQty` 为 `null`，缺单位的组只提供箱数和商品数。空位置为零。可按 `page`、`pageSize` 逐页读取，`containerPage` 返回本页范围与完整箱数，每页最多 200 条。见 `tests/helpers/placeLookupTotals.js`。
 - **按商品找货与货架反查（`inventory.service.js`）**：`queryByProductKeyword` 改为以 `product_items` 为主体检索（支持 `P…`/商品条码/编码/货号/名称，零库存商品亦可查到本仓绑定货架/库位），返回 `bindings`、`totalQty`、`availableQty`、`lockedQty` 与在库容器明细；新增 `GET /api/inventory/query-by-rack` 支持扫货架码（`H…`/`RCK…`/编码）查看已绑商品与该货架全部在库容器；`queryByBarcode` 同步附带 `productBindings`。
 
 ### 商品标签识别
 
-货架绑定与库内移库复用 `findProductForScan`。库存箱、散件盒仍先走各自的容器校验。商品标签先查未删除的商品编码和商品条码，即使两个字段都命中同一商品也只计一次。匹配多个商品时返回 `409 PRODUCT_BARCODE_AMBIGUOUS` 并提示核对，不根据启用状态或数字后缀猜测。均未匹配时才尝试旧 P/PRD 数字编号，货架绑定另保留货号兜底。停用商品仍不能新绑定。保留既有绑定和已有库存。
+货架绑定与库内移库复用 `findProductForScan`。库存箱、散件盒仍先走各自的容器校验。商品标签先查未删除的商品编码和商品条码，即使两个字段都命中同一商品也只计一次。匹配多个商品时返回 `409 PRODUCT_BARCODE_AMBIGUOUS` 并提示核对，不根据启用状态或数字后缀猜测。均未匹配时才尝试旧 P/PRD 数字编号，货架绑定另保留货号兜底。货号匹配多个未删除的规格时返回 409 `PRODUCT_ARTICLE_AMBIGUOUS`，停用档案仍参与判定。若同时提供商品编号和扫码内容，两者必须一致。箱码正在作业时提示稍后重扫。停用商品仍不能新绑定。保留既有绑定和已有库存。
 
 ## 销售历史价
 
@@ -130,6 +153,8 @@
 
 普通销售单分批或多仓派发后，通过 `POST /api/sale/:id/adjustment-requests` 指定 `targetTaskId` 申请调整单个任务。PDA 只核查现场能否截停，ERP 依据可截停回报确认，执行期直调 `PUT /api/sale/:id/adjust` 仍被拒绝。以下规则也适用于旧客户端的单任务申请。
 
+- 原始输入先按商品精度校验，允许小数的商品也只收两位。占库期的保留与释放、执行期的增减、未拣量抵扣和拆包归还均按百分位计算差量。例如 1.01 米减到 1 米只释放 0.01 米，反向增加时只补占 0.01 米。用 `smoke:sale-adjustment` 同时核对实物、任务、流水、订单预占和成交金额。
+- 已拣商品整行移除后，待归还数量仍按仓库存放的实物与原任务核对。两批任务各需归还 2 件时，处理第一批只释放 2 件，第二批仍占 2 件。同一批有两箱时，第一箱放回后仍保留该项完整预占，第二箱和本项拆箱全部办完才释放。其他任务允许按原权限调整，不能借用这部分待还预占。
 - 差异数量以目标任务的实需数量为准。整单数量加上该任务的变化量后，仍须覆盖已出库数量。折扣和授信按调整后的整单金额校验，其他仓和未涉及的商品金额保留。例如原单 10 件，每件 10 元，分两批 4 件、6 件。尚未发货时，第一批调为 5 件，任务增加 1 件，整单合计 11 件、110 元。
 - 首次实际出库已冻结[原成交依据](cash-cents-policy.md)时，申请和 ERP 确认都核对原行身份、商品、仓库、单价和数量上限。已发 6 件后余 4 件减为 3 件或再恢复为 4 件均可依原流程办理。超过原行数量、换价或新增行会在原出库规则下失败，因此申请时即返回 `409 SALE_ADJUSTMENT_FROZEN_SOURCE_CONFLICT`，不挂起任务。若申请后另一任务先发货，再确认遇冲突则回滚，保留原申请供 ERP 撤回。增量另开销售单。此核对不生成、重写冻结依据或重算已发应收。
 - 确认前重新计算差异。旧申请的商品、数量、价格、方向或整单金额与当前执行结果不一致时返回 `SALE_ADJUSTMENT_SNAPSHOT_CHANGED`，申请和任务继续挂起。由 ERP 撤回，重新申请并交 PDA 核查。已完成的同键回执通过当前范围校验后仍可回放。
@@ -176,6 +201,7 @@
 ## 2026-12-08 推荐库位整零搭配、彻底移除大箱散拣与一大箱拆多小箱（`codex/fix-pda-webview-color-mix-fallback`）
 
 - **彻底移除拣货环节大箱散拣**：`pick-strategies.js` 与 `scan-logs.service.js` 在全部非返货拣货场景（销售出库 `sale_out` 与采购退货 `purchase_return`）下均严格禁止普通大箱（`container_type = 1`）部分拣货（`qty < remaining_qty` 一律 `400 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN`），仅允许整箱拿走（`qty === remaining_qty`）或塑料盒（`container_type = 2`）拆零取货；PDA 拣货页（`pda/task.tsx`、`pda/picking-sku.tsx`）扫码前同步拦截超大普通箱，不再提交非法散拣请求。
+- **任务出库的箱号与单价**。销售、套件、关联处置、采购退货和返货出库用任务明细编号匹配 PICK。扫码记录指向实际拿走的库存条码或从散件盒取出的独立取货码。出库前逐行核满数量，锁定实物后再核每个条码和数量。多行同品的价格跟随扫码对应的原行，禁止按入库顺序重新分配单价。例如两箱分别退 2 件 × 11 元和 1 件 × 7 元，扫码顺序与入库顺序相反也须保留各自的箱号和价格。返货仍另查预锁整批、逐箱核验及留证照片。
 - **推荐库位整箱优先凑整 + 零头配塑料盒**：新增 `backend/src/modules/warehouse-tasks/pick-suggestions.js`，在 `getPickSuggestions`、`getPickRoute` 与 `getMySkuPickDetail` 中统一按「普通箱余量 ≤ 待拣量由大到小凑整（同余量按库位与 FIFO）→ 零头优先匹配塑料盒（单盒够取优先）」规划组合并返回 `recommended` / `suggestedPickQty` 与 `pickPlanSummary`；余量大于待拣量的超大普通箱不再混入可扫推荐，存在未凑齐零头缺口时直接展示拆箱/补塑料盒快捷引导。
 - **拆箱支持一大箱拆多个小/中箱（I → 多 I，不依赖塑料盒）**：`containerEngine.js` 新增 `splitContainerToCases`、`inventory.split.js` 新增 `splitContainerToCasesOp` 与接口 `POST /api/inventory/containers/:id/split-cases`，支持等量（如 100 拆 4×25）或逐箱清单拆分生成多个普通整件 `I` 码（支持全量拆完清空原箱或保留余量，同事务锁序 `lockStockDimension → 容器 FOR UPDATE`、幂等回执与批量打标）；PDA `/pda/plastic-box` 新增「整件拆成多小箱」入口，`/pda/split` 支持在「拆出散件盒」与「拆成多个小箱」间切换。回归接入 `npm run test:inventory-lock-order`（`tests/pick-suggestions-and-no-whole-case-partial.test.js`）。
 
@@ -208,24 +234,28 @@
 ## 2026-12-07 订单派发授信前移与直连快递出库强闭合（`codex/fulfillment-batch1-credit-waybill`）
 
 - **授信硬闸门前移至发送库房前（出库确认不再拦授信）**：`sale.credit.js` 抽出共用 `assertCreditWithinLimit`；`sale.service.js` `ship()` 在 `sale_orders` 锁、物料仓 `FORCE INDEX (idx_order_id) FOR SHARE` 当前读与挂起态核对之后、现货硬闸门与建仓库任务之前强制校验客户授信额度与有效超额审批，未通过直接 `409 CREDIT_LIMIT_EXCEEDED` 阻止下发库房（避免超额单白走拣货/打包/直连打单流程）。单据通过授信进入库房后，PDA 出库确认（`warehouse-tasks.ship.js` `shipWithinTransaction`）不再拦截授信、不再锁 `sale_customers`，避免打包贴单后卡死出库月台。
+- 占库、补占和发送库房使用超额批准时，先锁定批准和原始明细。有截止时间的批准取得锁后重新按数据库当前时间核对。预占、仓库任务及回执写在同一事务内，提交前按同一销售单及批准主键再查一次。等待库存锁跨过有效期时拒绝本次操作，已提交的预占和派发保持原样，同键查询仍按原权限返回成功回执。
 - **直连快递电子面单出库强闭合与 PDA 展示**：`logistics.direct-closure.js` 新增 `queryTaskDirectWaybillSummary` 与 `assertTaskDirectWaybillClosure`。对启用直连电子面单（`platform_code IN ('sf','deppon')` 且 `waybill_enabled = 1`）的 `sale_out` 任务，PDA 扫箱码（`packages.service.getByBarcode`）与任务详情（`warehouse-tasks.query.findById`）透出 `directWaybillSummary`，出库确认前强校验全部非作废直连运单已取号成功（`status = 3` 且 `tracking_no` 非空），否则返回 `409 DIRECT_WAYBILL_PENDING` / `DIRECT_WAYBILL_FAILED` / `DIRECT_WAYBILL_MISSING`；PDA 出库页（`pda/ship.tsx`）直观展示运单状态、单号并提供刷新入口。非直连或已暂停直连承运商、以及退货出库任务不受拦截。回归接入 `npm run test:direct-express`、`npm run test:approval-list-batches` 与 `frontend/src/pages/pda/ship.test.tsx`。
 
 ## 2026-12-05 财务全链路退货解耦与入库运费去向语义（`codex/finance-full-loop`）
 
 - **退货与退款解耦（先退货、后转信用余额，自由退款或抵扣）**：销售退货与采购退货执行时允许 `paid_amount > new_total` 不再 409 硬阻断仓库收货/出库；退货按实际合格量冲减账款总额后，超出净额的已收/已付自动留痕为 `excessPaidAmount`（`balance` 夹断至 0），财务可在账款页一键「转客户预收 / 供应商预付余额（`POST /api/payments/:id/convert-excess-to-advance`，零现金流，可抵扣后续订单）」，或发起现金退款（客户退款单强制制单与确认分离，供应商退款放开 `PR status IN (1, 2, 3)` 并修复 `findById` 状态误判）。
 - **采购入库运费去向与严格不含税成本红线**：延续「`avg_cost` 与 `1405 库存商品` 严格按不含税计算、入库运费永不计入商品成本」原则；`inbound_tasks` 新增 `freight_settlement_mode`（`none`/`supplier_ap`/`carrier_pool`/`expense_claim`）与 `freight_payable_id`，选择 `supplier_ap`/`carrier_pool` 且 `freight_amount > 0` 时，上架审核结算同事务自动挂入 `6601` 费用应付，避免运费沦为备注孤岛。
+- 分批出库已有应收时，销售回写先按编号锁有效对账单，再锁该笔应收并当前读成员。若财务在此期间已建单、移单或删单，返回 `409 PAYMENT_STATEMENT_CHANGED`。由仓库出库事务同时回滚任务状态、实发数量、容器、预占、应收和回执。刷新核对后可用原键重试。退货与出库交错完成后，月结单按最终实际应收重算。分批取消后重新核算应收也复用相同校验。见 `smoke:sale-commercial-lifecycle`、`test:disposal-handling`。
 - **授信敞口与对账投影自洽**：`creditExposure.js` 对已冻结且变更原行数量的普通分批订单，按冻结成交净额与累计已发净额的差计算在途敞口。未改量等其他订单仍按未发商品的金额占比分摊。合计后扣减客户未核销预收余额 `payment_receipts.balance`；`sale.shipment-command.js` 与 `logistics.freight.js` 写 `payment_records` 时遵循「对账单→账款」锁序并同事务调用 `refreshSettlement`，消除核销/退款预览 409 死锁。
 
 销售列表与详情保留原 `totalAmount` 和 `discountAmount`。可按第二版普通冻结依据核验时，另返回 `frozenNetAmount`（当前数量的成交净额）、`shippedNetAmount`（累计已发成交净额）、`unshippedNetAmount`（前两者之差）。这些数均在退货和回款之前，不能当作待收余额。冻结明细不得出现在响应中，无法核实的历史单据不补零。额度判断不得以损坏的冻结记录推断新授信。见[授信与金额规则](finance-permission-time.md)。
 
 ## 2026-12-05 销售全链路闭环优化（`codex/sale-loop-optimization`）
 
-- **销售订单授信/改单/主数据闭环**：`sale.service.js` 占库期（2/6）与执行期（3）改单增额统一通过 `assertCreditForAdjustedOrder`（锁定客户行校验信用额度与有效超额审批，防改单增额绕过信控）；重建明细后调用 `syncExpectedBindingsAfterRebuild` 保持 `sale_order_expected_bindings.sale_order_item_id` 有效关联；占库期改单若删除全部已占明细自动退回草稿(1)并保持批次写入 `VALUES ?`；`requestAdjustment` 对普通单与套单统一拒绝修改头字段（`SALE_ADJUSTMENT_HEADER_READ_ONLY`）；`releaseStock` 按 `(product_id, warehouse_id)` 升序释放防 AB-BA 死锁；`cancel` 部分发货结案同步更新 `entry_qty` 并自动取消未完结超额授信申请（`cancelPendingCreditOverrides`）；`deleteOrder` 对存在待退回/待改单确认任务的普通单与套单统一拒绝删除；`price-lists.service.js` 打通 `bindCustomer` 绑定专属价格表 `price_list_id`、更新同步客户名与防删在用价格表（`409 PRICE_LIST_IN_USE`）；`customers.service.js` 补查资金/收款/授信表引用，授信变更审计入事务，并新增 `GET /api/customers/:id/performance` 与 ERP「客户绩效」弹窗。
+- **销售订单授信/改单/主数据闭环**：`sale.service.js` 占库期（2/6）与执行期（3）改单增额统一通过 `assertCreditForAdjustedOrder`（锁定客户行校验信用额度与有效超额审批，防改单增额绕过信控）；先按商品和仓库锁定本次增减及保留的采购绑定维度，重建明细后调用 `sale.adjustment-bindings.js` 的 `syncExpectedBindingsAfterRebuild` 保持 `sale_order_expected_bindings.sale_order_item_id` 有效关联；占库期改单若删除全部已占明细自动退回草稿(1)并保持批次写入 `VALUES ?`；`requestAdjustment` 对普通单与套单统一拒绝修改头字段（`SALE_ADJUSTMENT_HEADER_READ_ONLY`）；`releaseStock` 按 `(product_id, warehouse_id)` 升序释放防 AB-BA 死锁；`cancel` 部分发货结案同步更新 `entry_qty` 并自动取消未完结超额授信申请（`cancelPendingCreditOverrides`）；`deleteOrder` 对存在待退回/待改单确认任务的普通单与套单统一拒绝删除；`price-lists.service.js` 打通 `bindCustomer` 绑定专属价格表 `price_list_id`、更新同步客户名与防删在用价格表（`409 PRICE_LIST_IN_USE`）；`customers.service.js` 补查资金/收款/授信表引用，授信变更审计入事务，并新增 `GET /api/customers/:id/performance` 与 ERP「客户绩效」弹窗。
 - **波次/直连运单/装箱单与仓配执行修复**：`picking-waves.service.js` `cancel()` 改为解散波次（`status → 5`）释放成员任务，不再对 `sale_out` 任务调用必然 409 的 `cancelWarehouseTask`；`logistics.service.js` `voidWaybill` 对已提交顺丰/德邦直连单保留默认 409 防护，并新增受控 `confirmExternalCancel`（须填写原因，释放 `direct_batch_key` 唯一键），`logistics.direct-create.js` 跳过 `status = 5` 已作废批次解除改箱重打死锁；`logistics.worker.js` 排除已作废箱子及取消/改单挂起任务，`packages.service.js` 与 `warehouse-tasks.command.js` 作废/取消同步作废未提交运单；`sale.packing-list.js` 开放 `SHIPPING(6)`/`SHIPPED(7)` 生成装箱单、映射直连整批母子单号，且指定单批 `taskId` 时按该批任务仓校验范围；`packages.service.js` `printPackageLabel` 要求 `status = 2`，`warehouse-tasks.query.js` / `packages.service.js` / `picking-waves.service.js` 统一排除 `status = 3` 作废箱统计；`warehouse-tasks.pick.js` `startPicking` 孤立容器锁清理限定本仓并检查挂起态；`sorting-bins.service.js` `resolvePickCode` 对齐 `WT_STATUS.SORTING`，`warehouse-tasks.sort.js` 空体路径校验分拣格归属。
 - **PDA 与 ERP 销售闭环体验**：`pda/todo-counts` 与 PDA 首页新增「待分拣(`sorting`)」角标；PDA 打包页支持商品码 `+1 / 装入剩余 / 自定义小数(最多两位)` 解除小数商品打包死锁，仅对已完成箱展示「打印箱贴」；PDA 出库页按任务持久化已扫核对箱码至 `sessionStorage`，并在退货出库确认框展示逐行商品明细；ERP 销售详情新增「财务与售后闭环」卡片（应收/退货/发票/退款直达），销售退货支持多仓普通单按原发货仓选择退货、直链原销售单与退款单并在 409 时提供一键跳转客户退款单；复购面板在保留主按钮阻断契约下提供显式「仅载入有效商品（跳过异常行）」选项。
 
 ## 2026-12-04 采购全链路闭环优化（`codex/procurement-loop-optimization`）
 
+- **收货撤回期间付款**时以锁定的采购应付为准。财务确认后仍可申请撤回，付款成功后不能撤回。若执行中才发现已付，保留付款和原收货结果。退供应商的货通过采购退货办理，财务处理见[应付结算确认](finance-permission-time.md#应付结算确认)。
+- **撤回收货的结存**按整仓同一商品的在库实物逐箱结转。例如另有 5 件，本单已上架 4、2、3 件，撤回流水依次为 14→10→8→5。其他收货单的库存和应付保持不变。待上架箱同样必须逐箱核实，撤回时只作废条码，不扣在库数量。
 - **撤回收货防退货撕裂**：`inbound-tasks.void.js` 在撤回收货前校验关联采购单活跃/已执行采购退货（`status IN (1,2,3)`），若扣除本任务实收后剩余已收小于累计退货量，拒绝撤回并返回 `409 INBOUND_TASK_HAS_PURCHASE_RETURNS`。
 - **待审批(5)采购单退出销售可绑定 ATP**：`expectedStock.js` 默认仅将已批准下单（`status = 2`）纳入销售 ATP 可承诺与绑定集合，避免未审批采购单被销售占库反向锁死审批驳回；采购需求预测（`inventory.procurement.js`）显式传 `includePendingApproval: true` 保留待审批采购单的在途覆盖。
 - **计划转采购单防 0 元与反向释放**：`procurement.service.js` 换供应商同步重算交期，转单自动预填参考单价（同供应商最近有效采购价优先，次选 `cost_price`）、保留供应商包装 `entryUnit` 并记录 `purchase_orders.source_plan_id`（迁移 315）；草稿取消自动释放原计划明细（`2→1`）并重算计划头状态；`purchase.service.confirm` 拦截含 0 元单价明细（`400 PURCHASE_ZERO_PRICE_NOT_ALLOWED`），防止 0 元草稿绕过采购金额审批。
@@ -303,7 +333,7 @@
 
 - **销售退货返货出库（2026-09-26，任务 1 第二期）**：退货单取消时，已入库的货**退回给客户**，走**独立的返货出库任务**（`warehouse_tasks.task_type='sale_return_out'`、`return_id = sale_returns.id`），**出库完成才真正取消**（退货单停在状态 2，页面显示"待返货出库"）。三个与销售出库不同的点：① **跳过复核与打包**——`warehouse-tasks.pick.js` `readyToShipWithinTransaction` 把 `purchase_return | sale_return_out` 统一当 `isReturnOut`，拣货完成目标状态直接是 `WT_STATUS.SHIPPING`，只有 `sale_out` 才进 `SORTING`；② **没有包裹与物流箱码**，PDA 扫箱码出库那条路扫不到它，改由独立待出库列表 `GET /warehouse-tasks/return-out-pending`（`task_type IN ('purchase_return','sale_return_out') AND status=待出库`，叠加用户仓库范围与**绑定设备仓**过滤，权限 `WAREHOUSE_TASK_SHIP`）由仓库点着出库；③ **重复取消是幂等**——`returns-sale.service.js` `enterSaleReturnReverse` 先按 `task_type='sale_return_out' AND return_id=? AND status NOT IN (已出库,已取消)` 查既有单，命中即原样返回 `{pendingReverse:true, taskId, taskNo, alreadyRequested:true}`，**不返回 409**（一张退货单只允许一张进行中的返货单，重复点击属幂等重放）。**会计全程一分不动**：可取消的退货单只有状态 1/2，此时应收**从未冲减**、退货凭证**从未生成**（引擎取数条件 `sr.status = 3`），所以**既不加回、也不冲减**——加回（+）会**多收**客户、收入虚增，再冲减（−）会**少收**客户、收入虚减；应收保持未冲减的全额才与"货退回客户"的事实自洽。`ship.js` 的应收重算由 `sale_order_id` 驱动，返货该字段必须为 NULL（非空直接 500，不静默），天然不进入重算。返货出库明细按行关联 `sale_return_items` 取退货单价（迁移 `262_warehouse_task_item_sale_return_link.sql`）；PDA 拣货推荐按 `taskType` 只展示本任务预锁的原批次容器（`onlyLockedByTask`）。自动化证据：`tests/sale-return-cancel-guard.smoke.test.js`、`frontend/src/api/warehouse-tasks.return-out-paging.test.ts`；**PDA 真机尚未验证；浏览器返货卡片已于 2026-09-27 实测通过**（`ReverseTaskCard` 挂进退货详情页渲染树，`tsc -b`/eslint 过，并在独立可弃验收库里对真实单据走了一遍「部分上架 → 取消 → 看卡片 → 重复取消幂等提示」，验收后该库已重建为干净迁移态）。设计见 `docs/sale-return-reverse-flow-2026-09-26.md`。
 - **调拨**：列表批量返回本页已授权单据的逐行计划、已出、已收数量，不做逐单N+1；在途且任一行尚未出完时，PDA列表保留源仓出库入口，全部出完才隐藏。源仓扫码出 → 在途 → 目标仓扫码入；在途不可普通取消，异常走有独立权限的 force-close。正常完成须每行计划量=已出量=已收量且无在途容器，部分发收不能提前结束。重复商品行合法，整箱按商品合计余量校验，再按行 ID 用百分之一整数单位分配；不拆实物容器。创建、读写沿用至少一端在用户仓库范围的跨仓规则。扫码 action 为 `transfer.scanOut.<id>` / `transfer.scanIn.<id>`，执行及重放先验单据、仓库范围和设备仓；旧固定 action 只兼容资源归属一致的回执。自有回执查询保留权限调整后的读取契约，不等同于再次执行权限。扫码出/入库的事件描述与回执里的**商品名取商品主档 `product_items.name`**（普通读，不并入锁定读，以免把主档行拉进既有「只锁维度行 + 容器行」的锁序），不用 `transfer_order_items.product_name`——后者是建单请求体直接写入、服务端未归一化的显示名。`inventory_containers` 没有商品名列，此前从 `SELECT *` 容器行上取，回执恒为 `undefined`、描述渲染成「容器#X  ×N」；回归 `tests/inbound-void-transferred-container.smoke.test.js`（§G 改名后显示新名）。
-- **盘点范围**。全盘和按商品抽盘核对该商品在本仓的 ACTIVE 容器。指定库位抽盘只累计所选库位内的在库数量，建单、下发、刷新、扫码、盘盈建标及最终调整沿用同一范围。串位实扫只记录现场与账面位置，库位抽盘要求两个位置都在所选范围内。差异按本次范围计算，库存流水的变动前后数量、库存缓存和现货预占仍按商品与整仓计算。
+- **盘点范围**。全盘和按商品抽盘核对该商品在本仓的 ACTIVE 容器。指定库位抽盘只累计所选库位内的在库数量，建单、下发、刷新、扫码、盘盈建标及最终调整沿用同一范围。串位实扫只记录现场与账面位置，库位抽盘要求两个位置都在所选范围内。差异按本次范围计算，库存流水的变动前后数量、库存缓存和现货预占仍按商品与整仓计算。逐箱调整时前一箱的结余是下一箱的起点。例如整仓 10 件，先盘亏 3 件，另登记两箱各 1.5 件，结余依次为 7、8.5、10。汇总净额为零仍需保留三笔独立流水。
 - **盘点完成条件**。按商品提交是整组核对，空清单代表整组盘零。按库位提交只确认本位，现场已扫齐的串位箱可以计入实盘。某商品还有箱子既未扫到、所在库位也未经确认时，保留已扫记录，实盘和差异留空。无登记库位的箱子可在现场实扫，或切到按商品核对。盘盈建标不能代替清点原箱。盘点范围内有拣货占用时不得把锁箱记亏，解除占用后须刷新核对。
 - **盘点期间的变化**。首次保存、重新保存、送审、批准和执行均核对逐箱事实。即使总量相同，换箱或移位后也不能用旧清单把新箱或移入箱计亏。已记录串位的箱子移到对应现场库位后，整仓或按商品建单可逐箱核齐并更正数量，保留原串位记录。进行中的过期记录由 PDA 按商品刷新账面后重盘。待审批先在 PDA 驳回。已批准待执行则在 PDA 取消后由电脑重新下发。
 - **商品快照**：已有业务快照读快照，无快照的过程表按既定 JOIN 读取主档。`article_number` / `articleNumber` 语义为供应商型号，不恢复随机生成；`spec` 为系统型号，不能因改展示名擅改历史列名。
@@ -451,7 +481,7 @@ C 规格复核进一步固定：未核对的携带来源不能靠编辑单号改
 
 新独立处理单仅报废3；促销与退供应商须从建议页进入原正常销售、改价或采购退货，入口不带成本成交价、不猜供应商/采购行、不提交也不建立来源关联。旧方式1/2及状态1–6、历史金额、流水和报废台账保留。旧含1/2的草稿/待审仍可原取消，待审仍可原驳回；编辑、提交、批准和执行均不能把旧行变成新报废。旧已批准3含旧方式或混合明细明确待人工签认，当前没有合法自动转换/终止出口；旧已执行4只读追溯，不补单、不重算。06c–f完整关联、旧3转换签认、供应商退款及会计处理未实施。
 
-建议单位参考值改为商品基本单位的平均成本→成本参考价→销售参考价→0，显示依据，不能称纯成本或成交价。onHandQty是ACTIVE余量；totalQty继续原ACTIVE余量扣缓存reserved的参考量，负差额不截零。totalValue是全部ACTIVE在库参考估值，圈选量另算参考估值；参考量≤0不能自动加入。新报废保存自己的参考价快照，历史unit_value/total_value不批量重算；真实执行仍按锁内容器可用量、预占及精度规则，不把旧建议量当库存上限。
+建议单位参考值改为商品基本单位的平均成本→成本参考价→销售参考价→0，显示依据，不能称纯成本或成交价。onHandQty是ACTIVE余量；totalQty继续原ACTIVE余量扣缓存reserved的参考量，负差额不截零。totalValue是全部ACTIVE在库参考估值，圈选量另算参考估值；参考量≤0不能自动加入。新报废保存自己的参考价快照，明细按原始数量和四位参考价精确相乘，汇总后四舍五入一次至四位。执行回执读取已审整单参考价值，销售参考价不得代填实际报废成本。历史unit_value/total_value不批量重算；真实执行仍按锁内容器可用量、预占及精度规则，不把旧建议量当库存上限。
 
 
 ### 采购退货预算与取消处理中（2026-10-04，E1）
@@ -588,6 +618,8 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 
 添加套装适用于原可编辑草稿及可改单的占库/部分占库/执行中订单，原单仓、零实发、单一有效任务、无退货/挂起改单等资格继续检查，处置来源冻结明细不开放。占库期沿原预占差额调整，执行期沿原任务及物料需求差额调整；商业组派发接入该原任务，不额外创建拣货任务。改单仍只改明细，客户、仓库、运输、收货和订单备注/折扣等原只读字段不解锁；组件才是库存与成本事实，套装主行不产生实物库存。
 
+执行中普通单首次加入套装时，按变更前的普通单核对累计已占、已发和有效预占。申请读取原商品行的三个数量依据，确认仍需在销售单头锁内复核。预占异常时不创建申请，核对后原键可重试。`smoke:sale-commercial-lifecycle` 复验原普通单的差额拒绝、恢复申请及确认回放。
+
 首次普通单编辑预览及升级发送原单editFingerprint与expectedRevision:0，写入在行锁、范围检查及原键重放之后比较基线；过期草稿409且保留输入，不自动合并。完成转换后的同键原载荷仍返回原回执，新键旧基线拒绝。已存商业单继续使用正整数revision，预占/释放/发货等非编辑操作不接受revision0。纯普通保存兼容原update/adjust回执身份，并附基线避免覆盖另一份新内容。
 
 专属临时合成MySQL中的完整商业生命周期及新增四状态编辑回归通过，覆盖原物料ID、原价/备注、预占、原任务、组派发和重放；真实本地页面验证普通单加入套装保存、重复点击、关闭取消及200行滚动。证据位于本任务output/sale-entry-design-20261009/acceptance.md，不能作为生产、实物出库、PDA真机或物理打印通过证明。
@@ -620,7 +652,21 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 
 普通销售取消继续使用原 `sale.cancel:<id>` action 和原请求状态查询；未知结果保留同一正文与请求键，仅查询或重试原操作。商业销售沿原写入恢复协议传递同一原因。已有审批、财务约束、预计采购绑定及物理确认步骤保持原业务契约。
 
+### 销售占库预览与提交时的仓库状态
+
+- 占库预览在一个一致的只读事务内核对原单、行仓范围、执行挂起、累计占用、预占账本、实物库存、采购在途与绑定、信用和最近占用事件。先验证单头与各行的仓库权限，再计算可用量。用户刷新后才能看到并发提交的新结果。保存仍按原请求键、预览指纹和事件复核，不能按预览直接写入。
+- 商品数量规则随明细读取，实际写入继续用锁定的当前规则。原需求 0.30 米、已占 0.10 米时，预览及整单补占的余量都为 0.20 米。分批派发按订单量与累计已占中的较小值减去已派量。用户原始输入超出两位小数仍拒绝。
+- 只向可见的启用仓提供新占库选择。实物与可拣量使用同一次容器汇总，已锁容器仍算实物，只有未锁且为正的剩余量可拣。原仓不再可选时要明确换仓，不自动替换。已有占用或成交依据冻结时继续禁止换仓，仍按原权限和已派量办理释放。
+- 当整单金额超出客户额度，需要超额放行时，审批依据绑定了每一行的编号、数量与发货仓。预览返回 `credit.originalWarehouseOnly`，占库页面保留原行原仓的部分占库、补占和释放，隐藏换仓和分仓。服务端仍按锁内实际用信独立核对。即使调仓后总金额相同也不能消费原批准，明确拒绝时不自动把分仓数量转入原仓。先释放再补占期间如需改按原仓处理，经办人要核对最新预览。
+- 新占库以及分仓都要对所选仓库按主键顺序共享锁定，再核实是否仍启用。目标仓在校验前停用或删除时整笔回滚，不留拆行、预占或采购绑定。已有成功回执按原权限复核后回放。回归用 `test:sale-order-contract`、`smoke:atp`、`smoke:dashboard-sales-v2` 和 `ReserveAllocationDialog.read.test.tsx`。
+- 在同一张销售单的页签间切换时，未保存的数量、换仓及分仓保留在页面内存。再次进入会刷新预览，原单变化须先核对。存在草稿或正在保存时，页头提供返回占库入口，并暂停会改变原单的操作。取消编辑或关闭工作区前按统一规则提示。明确拒绝的冻结换仓及分仓不再保留。
+- 先释放、再补占或分仓的操作可能部分成功。已成功释放的行不再重复释放，即使读取失败也继续保护待处理的分仓。恢复读取并核对后才能继续。页面重新载入不保证恢复内存草稿，结果不明的请求仍沿原有回执机制处理。回归见 `SaleReservePanel.split-expected.test.tsx` 和 `index.reservation-continuation.test.tsx`。
+
 ### 2026-10-13 云端第二批：执行中销售续余量与采购范围
+
+编辑或取消销售草稿、软删除已取消销售单前，检查是否仍有本单预占、未解除的采购绑定或未完成仓库任务。草稿的累计已占、已派或已发数量也应为空或零。异常时返回 `409 SALE_RESERVATION_STATE_CONFLICT`，保留现场，不因编辑或删除自动解除占用。原操作已成功办理时按既有权限和请求内容回放。
+
+普通销售的占库预览、确认占库、发送仓库、按行释放、取消占库、取消未发库房的已占或部分占库订单、占库期直接改单、执行期改单申请与确认，共用按销售单、商品、仓库的核对。累计已占减实发必须等于该维度的有效预占。实发为零也要核对。发现差额返回 `409 SALE_RESERVATION_LEDGER_MISMATCH`，不修改仓储任务、占用、订单或办理记录。合法的原请求回放仍先核账号、范围和请求内容，不因之后占用变化重复执行。
 
 执行中销售可在同一原单补占未占需求；`reserved_qty` 是含已实发部分的累计已占量，补占上限为原需求减累计已占，不能按当前活动预占重算。普通单原10件首批实发4后补占6并实发，原需求10不改、同一应收记录累计200。正常活动仓库任务不阻止补占；原任务取消或改单待确认时拒绝。执行中补占保持状态3，不回退2/6，不释放邻单预占或拣货锁。当前商品数量政策、固定成交单位、原键重放及授信仍生效。已有部分发货后取消剩余会按实发结案，属于员工明确取消；本次未改变该规则。无折扣退货沿原链，折扣退款分配政策未决定，商业kit续量仅有组件/纯回归证据。
 
@@ -645,6 +691,14 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 
 普通来源界面允许选择原采购行及本次数量，不再强制整张剩余量退货。零量或移除行表示本次不退，至少一个正量行；基本量不得超过该准确源行剩余量，当前商品整数/两位数量政策不变。原供应商、仓库、sourceItemId、单位和成交价不改；同SKU不同价格源行不合并。后端仍使用原来源锁预算、cash_execution_basis分预算、确认/撤销/实物出库/AP规则，本批不修改执行逻辑或历史账。界面金额是原有估算展示，最终金额以服务端冻结分预算及保存结果为准。
 
+### 循环盘规则、手工候选与按期盘点率
+
+手工重算覆盖本仓商品分档。它沿用已有的统一统计口径，确认前可改为按出库消耗金额或库存占用金额。出库天数只对出库消耗金额生效。自动排程开始处理本仓未完成的计划档位时按既有默认近 90 天出库消耗金额重算，不把临时手工选择定为后续排程设置。
+
+仓库覆盖优先于全局默认。手工按档抽盘和按期盘点率均保留停用决定。停用档位返回空候选和 `enabled=false`，看板仍保留商品数，不能把停用显示成全部完成。仅统计有效仓内未删除且有正余量 ACTIVE 容器的有效商品。按库区或货架选取时也要求库位在同仓、未删除且启用。
+
+规则一次可更新一至三个不同档位。读取返回的 `version` 包含仓库、三个档位的生效值和是否本仓覆盖。新客户端保存时携带原始 `expectedVersion`。锁后如发现版本冲突，返回 409 `CYCLE_RULES_CHANGED` 并保留已保存规则。兼容旧客户端未传版本的保存。保存仅更新明确提交的档位，使用同一连接在提交前读取回执。全局默认写入仍要求明确不限仓和原管理权限。
+
 ### 2026-10-15 循环盘覆盖率读取
 
 覆盖率读取与既有 `getCycleRules` 一样，按仓库和 ABC 类只取一个生效规则：本仓覆盖全局，缺少两者才使用 A/B/C 的既有默认周期。本仓停用不会回退为全局启用；停用的有效规则不产生当前到期义务，商品总数仍保留。分别按 `(warehouse_id, abc_class)` 唯一键连接本仓与全局，禁止把二者直接用 `IN (0, w.id)` 连接后累加到期数。仓库范围、商品身份与返回 DTO 不变；不涉及盘点创建、库存调整或排程幂等。
@@ -653,7 +707,7 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 
 ## 2026-10-19 授信批准的占库与出库
 
-超额一律申请审批，管理员和旧直放码不能跳过。占库与实际出库共用有效批准校验，绑定客户/额度/金额、商业内容版本和可选截止时间；正常预占与部分发运进度不使批准失效。取消、过期或商业内容变化后不能继续消费旧批准；普通仓管仅凭作业权限和仓范围执行已批准订单。内容证明、旧批准无证明的处理与验证边界见 [授信审批一致性](credit-approval-consistency-2026-10-19.md)。
+超额一律申请审批，管理员和旧直放码不能跳过。按 2026-12-07 的现行时点，销售占库与发送库房共用有效批准校验，绑定客户/额度/金额、商业内容版本和可选截止时间；正常预占与部分发运进度不使批准失效。取消、过期或商业内容变化后不能继续消费旧批准；普通仓管仅凭作业权限和仓范围执行已批准订单。内容证明、旧批准无证明的处理与验证边界见 [授信审批一致性](credit-approval-consistency-2026-10-19.md)。
 
 ### 履约提示的周期补扫
 
@@ -678,7 +732,12 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 
 ## 2026-12-05 采销联动闭环（现货闸门、采退预占、改绑与供需统一）
 
-- **普通单发货前置现货闸门**：`sale.service.ship()` 在创建仓库任务前，按 `(productId, warehouseId)` 排序调用 `assertOutboundPhysicalAvailable`，校验 `未实发已派发量 + 本批发货量 <= 本仓实物可用量`，避免绑定了在途采购的订单下发无货拣货任务；派发前不足直接返回 `409 SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT`。
+- **普通单和套单派发前的现货校验**：`sale.service.ship()` 在创建仓库任务前，按 `(productId, warehouseId)` 排序调用 `assertOutboundPhysicalAvailable`，校验 `未实发已派发量 + 本批发货量 <= 本仓实物可用量`，套装按物理配件和同仓普通行合并计算。已实发的数量已从实物中扣除，不再计入本次需求。现货不足返回 `409 SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT`。
+- 履约中的本单可用现货与派单、出库采用相同的扣减顺序。仓内实物不足以覆盖全部现货预占时，先保留其他单据的份额。本单预占不等于本单当前可出库数量。已绑定采购的份额仍按预计供给显示。
+- 现货不足与预占事实冲突分开处理。后者返回 `409 STOCK_RESERVATION_MISMATCH`，操作人先核对本仓预占明细和采购绑定，不能靠上架或重复提交消除差额。错误响应不包含其他订单的标识或客户信息。
+- 销售新增预占前核对同仓同商品有效预占、在途归属及单条采购行剩余供给。其他采购行有余量也不能掩盖某行超占。采购退货不争用已分配的现货，能区分实物不足和预占账不一致，两种拒绝均回滚本次确认且不生成拣货任务。
+- 部分实发时按有效预占的编号顺序核销，先用本单现货份额。未出库部分的在途采购依赖最多保留到当前有效预占量。采购上架按对应采购明细兑现，逐笔保留销售单与绑定归属，不能将一条绑定的数量重复记在多张销售单上。
+- 释放预占只减本单对应商品仓的有效份额，保留其他单据的预占和采购依赖。整单取消可关闭本单已无有效预占的历史残留绑定，这种清理不再扣仓库预占。
 - **普通单部分发货后释放未派发预计绑定与改绑在途采购**：`status = 3`（拣货中）的普通销售单可通过 `releaseStock` 按行释放尚未派发的预计绑定量而不改变单头状态；已绑定在途采购的行可通过 `POST /api/sale/:id/rebind-expected` 原子改绑至同仓同商品的其他在途采购单，并保留 `sale_order_events` 轨迹与刷新履约预测。
 - **采购退货确认预占实物库存**：`returns-purchase.service.confirmPR` 按商品升序调用预占引擎写入 `ref_type = 'purchase_return'`、`includeExpected = false` 的实物预占，现货不足抛 `409 PURCHASE_RETURN_STOCK_INSUFFICIENT`；取消退货（非 `pendingCancel`）释放该预占，出库时核销对应预占；禁止直接取消采购退货出库任务（`409 PURCHASE_RETURN_CANCEL_REQUIRED`），必须从采购退货单发起取消。
 - **统一供需投影与需求溯源**：共享投影 `utils/supplyDemandProjection.js` 合并采购在途、调拨在途（`status = 3`）、销退待上架、已确认采购退货需求（`status = 2`）与调拨待发出需求（`status = 2`），服务补货建议、低库存预警、库存总览在途列与商品 360° 供需总览（`GET /api/products/:id/supply-overview`）；选品弹窗展示已批准采购单在途量与最早预计到货日。补货计划生成与转采购单通过迁移 `318` 的 `procurement_demand_links` 留存需求来源销售单追溯（读取时强制校验 `SALE_ORDER_VIEW` 与完整销售单仓库范围）。

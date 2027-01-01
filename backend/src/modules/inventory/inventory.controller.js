@@ -8,25 +8,17 @@ const { getOperatorFromRequest } = require('../../utils/operator')
 const { extractRequestKey } = require('../../utils/requestKey')
 
 async function reservations(req, res, next) {
-  try { return successResponse(res, await reservationRead.listReservations(req.query, req.user), '查询成功') }
-  catch (error) { next(error) }
+  try {
+    const user = req.pda ? { ...req.user, warehouseIds: effectiveScopeOf(req) } : req.user
+    return successResponse(res, await reservationRead.listReservations(req.query, user), '查询成功')
+  } catch (error) { next(error) }
 }
 
 async function trace(req, res, next) {
   try {
-    const productId = +req.params.productId
-    if (!productId) return res.status(400).json({ success: false, message: 'productId 无效', data: null })
-    const q = req.query || {}
-    const includeLegacy = q.includeLegacy === '1' || q.includeLegacy === 'true'
-    const containerId = q.containerId ? +q.containerId : null
-    const sourceType = q.sourceType ? String(q.sourceType) : null
-    const sourceRefId = q.sourceRefId != null && q.sourceRefId !== '' ? +q.sourceRefId : null
-    const result = await svc.traceByProductId(productId, {
-      containerId: containerId || null,
-      sourceType: sourceType || null,
-      sourceRefId: Number.isFinite(sourceRefId) && sourceRefId > 0 ? sourceRefId : null,
-      includeLegacy,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    const result = await svc.traceByProductId(Number(req.params.productId), {
+      ...require('./inventory.read-params').traceFilters(req.query),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -34,12 +26,9 @@ async function trace(req, res, next) {
 
 async function checkConsistency(req, res, next) {
   try {
-    const q = req.query || {}
     const result = await svc.checkStockConsistency({
-      productId: q.productId ? +q.productId : null,
-      warehouseId: q.warehouseId ? +q.warehouseId : null,
-      limit: q.limit ? +q.limit : 500,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      ...require('./inventory.read-params').consistencyFilters(req.query),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, result.ok ? '缓存与容器一致' : '发现差异')
   } catch (e) { next(e) }
@@ -47,32 +36,27 @@ async function checkConsistency(req, res, next) {
 
 /**
  * 修复缓存漂移（成本对账页「修复缓存」按钮后端）：
- * 仅重算存在漂移的组合;非超管只修自己 scope 内的仓库(scopeWarehouseIds 由 auth 中间件注入,
- * 超管恒 null=全仓)。与 check-consistency 同权限(INVENTORY_TRACE_VIEW)。
+ * 仅修复账号与设备仓交集内的差异。写权限为 INVENTORY_ADJUST，禁止通过参数扩展仓库范围。
  */
 async function resyncStock(req, res, next) {
   try {
-    const result = await svc.resyncStock({ scopeWarehouseIds: req.user?.warehouseIds ?? null })
-    return successResponse(res, result, result.fixed > 0 ? `已修复 ${result.fixed} 项漂移` : '缓存与容器一致，无需修复')
+    const result = await svc.resyncStock({
+      scopeWarehouseIds: require('../../utils/warehouseScope').requestWarehouseScope(req),
+      confirmation: require('./inventory.reconciliation').readStockConfirmation(req),
+    })
+    const message = result.affectedDimensions
+      ? `已校正库存数量 ${result.fixed} 项，预占数量 ${result.reservedFixed} 项`
+      : '库存与预占均相符，无需校正'
+    return successResponse(res, result, message)
   } catch (e) { next(e) }
 }
 
 async function stock(req, res, next) {
   try {
-    let productIds = null
-    if (req.query.productIds !== undefined) {
-      const tokens = typeof req.query.productIds === 'string' ? req.query.productIds.split(',') : []
-      if (!tokens.length || tokens.length > 100 || !tokens.every(t => /^[1-9]\d*$/.test(t) && Number.isSafeInteger(Number(t)))) {
-        return res.status(400).json({ success: false, message: '商品编号必须为 1 至 100 个正整数', data: null })
-      }
-      productIds = [...new Set(tokens.map(Number))]
-    }
     const result = await svc.getStock({
-      productIds,
       ...require('../../utils/pagination').listPagination(req.query),
-      keyword: req.query.keyword||'',
-      warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      ...require('./inventory.read-params').stockListFilters(req.query),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
@@ -82,12 +66,8 @@ async function logs(req, res, next) {
   try {
     const result = await svc.getLogs({
       ...require('../../utils/pagination').listPagination(req.query),
-      type: req.query.type ? +req.query.type : null,
-      productId: req.query.productId ? +req.query.productId : null,
-      warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
-      startDate: req.query.startDate || null,
-      endDate: req.query.endDate || null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      ...require('./inventory.filters').logFilters(req.query),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
@@ -123,18 +103,17 @@ async function adjust(req, res, next) {
 
 async function containers(req, res, next) {
   try {
-    const productId   = req.query.productId   ? +req.query.productId   : null
-    const warehouseId = req.query.warehouseId ? +req.query.warehouseId : null
-    if (!productId) return res.status(400).json({ success: false, message: '缺少 productId', data: null })
-    const includeLegacy = req.query.includeLegacy === '1' || req.query.includeLegacy === 'true'
-    const result = await svc.getContainers({ productId, warehouseId, includeLegacy, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    const result = await svc.getContainers({
+      ...require('./inventory.read-params').containerFilters(req.query),
+      scopeWarehouseIds: effectiveScopeOf(req),
+    })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
 }
 
 async function containerLogs(req, res, next) {
   try {
-    return successResponse(res, await svc.getContainerLogs(+req.params.id, req.user?.warehouseIds ?? null), '查询成功')
+    return successResponse(res, await svc.getContainerLogs(+req.params.id, effectiveScopeOf(req)), '查询成功')
   } catch(e){next(e)}
 }
 
@@ -142,23 +121,17 @@ async function overview(req, res, next) {
   try {
     const result = await svc.getOverview({
       ...require('../../utils/pagination').listPagination(req.query),
-      keyword:      req.query.keyword     || '',
-      warehouseId:  req.query.warehouseId ? +req.query.warehouseId : null,
-      categoryId:   req.query.categoryId  ? +req.query.categoryId  : null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      ...require('./inventory.filters').stockFilters(req.query),
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch(e){next(e)}
 }
 
-const effectiveScopeOf = (req) => {
-  const userScope = req.user?.warehouseIds ?? null
-  const pdaWh = req.pda?.warehouseId ?? null
-  if (pdaWh == null) return userScope
-  const id = Number(pdaWh)
-  if (!Number.isFinite(id) || id <= 0) return []
-  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
-  return [id]
+function effectiveScopeOf(req) {
+  // ERP 写通用策略时，服务层须区分未提供授权和明确的不限仓。
+  if (!req.pda) return req.user?.warehouseIds
+  return require('../../utils/warehouseScope').requestWarehouseScope(req)
 }
 
 async function containerByBarcode(req, res, next) {
@@ -170,7 +143,8 @@ async function containerByBarcode(req, res, next) {
 
 async function queryByBarcode(req, res, next) {
   try {
-    const barcode = String(req.query.barcode || '').trim()
+    const { queryText } = require('../../utils/warehouseMasterParams')
+    const barcode = queryText(req.query, 'barcode', '条码').trim()
     if (!barcode) return res.status(400).json({ success: false, message: '缺少条码参数', data: null })
     const result = await svc.queryByBarcode(barcode, {
       scopeWarehouseIds: effectiveScopeOf(req),
@@ -181,9 +155,10 @@ async function queryByBarcode(req, res, next) {
 
 async function queryByLocation(req, res, next) {
   try {
-    const code = String(req.query.code || '').trim()
-    if (!code) return res.status(400).json({ success: false, message: '缺少库位条码或编码参数', data: null })
+    const { placeLookup } = require('./inventory.lookup-params')
+    const { code, paging } = placeLookup(req.query)
     const result = await svc.queryByLocation(code, {
+      ...paging,
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
@@ -192,9 +167,10 @@ async function queryByLocation(req, res, next) {
 
 async function queryByRack(req, res, next) {
   try {
-    const code = String(req.query.code || '').trim()
-    if (!code) return res.status(400).json({ success: false, message: '缺少货架条码或编码参数', data: null })
+    const { placeLookup } = require('./inventory.lookup-params')
+    const { code, paging } = placeLookup(req.query)
     const result = await svc.queryByRack(code, {
+      ...paging,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })
@@ -204,23 +180,9 @@ async function queryByRack(req, res, next) {
 
 async function queryByProduct(req, res, next) {
   try {
-    const productId = req.query.productId ? +req.query.productId : null
-    const keyword = typeof req.query.keyword === 'string' ? req.query.keyword.trim() : ''
-    if (!productId && !keyword) {
-      return res.status(400).json({ success: false, message: '缺少 productId 或 keyword 参数', data: null })
-    }
-    const warehouseId = req.query.warehouseId ? +req.query.warehouseId : null
-    const result = productId
-      ? await svc.queryByProduct({
-          productId,
-          warehouseId,
-          scopeWarehouseIds: effectiveScopeOf(req),
-        })
-      : await svc.queryByProductKeyword({
-          keyword,
-          warehouseId,
-          scopeWarehouseIds: effectiveScopeOf(req),
-        })
+    const { productLookup } = require('./inventory.lookup-params')
+    const params = { ...productLookup(req.query), scopeWarehouseIds: effectiveScopeOf(req) }
+    const result = params.productId ? await svc.queryByProduct(params) : await svc.queryByProductKeyword(params)
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
 }
@@ -315,13 +277,10 @@ async function mergeContainersToCases(req, res, next) {
 
 async function pendingConfirmContainers(req, res, next) {
   try {
-    const hasPaging = req.query.page !== undefined || req.query.pageSize !== undefined
+    const { pendingPaging } = require('./inventory.pending-confirm')
     const list = await svc.listPendingConfirmContainersOp(req.user?.warehouseIds ?? null, {
       pdaWarehouseId: req.pda?.warehouseId ?? null,
-      ...(hasPaging ? {
-        page: req.query.page != null ? +req.query.page : 1,
-        pageSize: req.query.pageSize != null ? +req.query.pageSize : 100,
-      } : {}),
+      ...pendingPaging(req.query),
     })
     return successResponse(res, list)
   } catch (e) { next(e) }
@@ -329,9 +288,9 @@ async function pendingConfirmContainers(req, res, next) {
 
 async function confirmSplitBarcode(req, res, next) {
   try {
-    const { barcode, locationId } = req.body
+    const { barcode, locationId, expectedContainer, expectedLocation } = req.body
     const result = await svc.confirmSplitContainerOp({
-      barcode,
+      barcode, expectedContainer, expectedLocation,
       locationId: locationId ?? null,
       isPda: Boolean(req.pda),
       pdaWarehouseId: req.pda?.warehouseId ?? null,
@@ -355,7 +314,7 @@ async function replenishment(req, res, next) {
       window:          req.query.window ? +req.query.window : undefined,
       horizon:         req.query.horizon ? +req.query.horizon : undefined,
       forecastMethod:  req.query.forecastMethod === 'wma' ? 'wma' : 'sma',
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -363,16 +322,15 @@ async function replenishment(req, res, next) {
 
 async function stockPolicies(req, res, next) {
   try {
-    const productId = req.query.productId ? +req.query.productId : null
-    if (!productId) return res.status(400).json({ success: false, message: '缺少 productId', data: null })
-    const result = await svc.getStockPolicies({ productId, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    const productId = require('./inventory.read-params').requiredProduct(req.query)
+    const result = await svc.getStockPolicies({ productId, scopeWarehouseIds: effectiveScopeOf(req) })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
 }
 
 async function saveStockPolicies(req, res, next) {
   try {
-    const result = await svc.saveStockPolicies(req.body.items, req.user?.warehouseIds)
+    const result = await svc.saveStockPolicies(req.body.items, effectiveScopeOf(req))
     return successResponse(res, result, '保存成功')
   } catch (e) { next(e) }
 }
@@ -381,10 +339,9 @@ async function inventoryAging(req, res, next) {
   try {
     const result = await aging.getInventoryAging({
       ...require('../../utils/pagination').listPagination(req.query),
-      keyword: req.query.keyword || '',
-      warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
-      staleDays: req.query.staleDays ? +req.query.staleDays : 90,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      ...require('./inventory.filters').agingFilters(req.query),
+      userId: Number(req.user?.userId), device: req.pda,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -402,7 +359,7 @@ async function procurementPlan(req, res, next) {
       keyword: req.query.keyword || '',
       warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
       defaultLeadTime: req.query.defaultLeadTime ? +req.query.defaultLeadTime : 7,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }

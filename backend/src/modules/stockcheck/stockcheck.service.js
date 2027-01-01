@@ -1,18 +1,23 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
-const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { assertStockcheckLossSupported, adjustContainersForStockcheck, createContainer, promotePendingContainerToActive, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension, syncStockFromContainers } = require('../../engine/containerEngine')
+const { MOVE_TYPE, writeStockMovementLogs } = require('../../engine/inventoryEngine')
+const { assertStockcheckLossSupported, adjustContainersForStockcheck, createContainer, applyCountedContainers, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest, failOperationRequest, creationFingerprint } = require('../../utils/operationRequest')
+const { beginResourceOperationRequest, completeOperationRequest, failOperationRequest, creationFingerprint } = require('../../utils/operationRequest')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { assertInScope } = require('../../utils/warehouseScope')
 const { assertQtyPrecision, assertQtyPrecisionWith, loadQtyPolicies } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const { roundQty } = require('../../utils/unitConversion')
 const { findAll, findById, listPendingScanChecks, getScanItems } = require('./stockcheck.query')
+const { readDetail } = require('./stockcheck.detail')
+const { lockedCandidates, assertSelectedProducts } = require('./stockcheck.candidates')
 const { saveItemContainerScans, saveLocationContainerScans } = require('./stockcheck.scan')
 const { assertFormalVersion, itemVersion, reviewVersion } = require('./stockcheck.versions')
-const { scopeLockedError, lockLocationScope, assertLocationInScope, readCountBooks, bookBaseline, recordCountScope, verifyCount } = require('./stockcheck.scope')
+const {
+  scopeLockedError, lockLocationScope, assertLocationInScope, readCountBooks, bookBaseline, recordCountScope, verifyCount,
+  readSurplusLabels, lockSurplusLabels, voidSurplusLabels,
+} = require('./stockcheck.scope')
 const getEnqueueQtyChangedContainerLabels = () => require('../print-jobs/print-jobs.service').enqueueQtyChangedContainerLabels
 
 const genNo = conn => generateDailyCode(conn, 'SC', 'inventory_checks', 'check_no')
@@ -66,7 +71,9 @@ function formatLocationScopeValue(codes) {
 // 新建盘点单，自动拉取该仓库有库存的商品为盘点明细；异常审查转入时以 status=0（草稿）落库
 async function create({ warehouseId, warehouseName, remark, operator, scopeWarehouseIds = null, checkType = 1, scopeType = null, scopeValue = null, productIds = null, locationIds = null, status = 1, sourceType = null, requestKey = null }, borrowedConnection = null) {
   assertInScope(scopeWarehouseIds, warehouseId, '盘点单')
-  const type = Number(checkType) === 2 ? 2 : 1
+  if (checkType !== 1 && checkType !== 2) throw new AppError('盘点类型无效', 400, 'STOCKCHECK_TYPE_INVALID')
+  const type = checkType
+  const isCandidateScope = type === 2 && (scopeType === 'abc' || scopeType === 'zone')
   const initialStatus = Number(status) === 0 ? 0 : 1
   const isLocationScope = type === 2 && scopeType === 'location'
   const uniqueLocationIds = isLocationScope
@@ -86,9 +93,8 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
       await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
       await conn.beginTransaction()
     }
-    const requestState = requestKey ? await beginCreationOperationRequest(conn, {
+    const requestState = requestKey ? await require('./stockcheck.create-receipt').beginStockcheckCreate(conn, {
       requestKey,
-      action: 'stockcheck.create',
       userId: operator?.userId ?? null,
       payload: {
         warehouseId,
@@ -103,12 +109,24 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
       },
     }) : null
     if (requestState?.replay) {
+      const receipt = await require('../../utils/creationReplay').readCreationBinding(conn, requestState)
+      await require('./stockcheck.create-receipt').assertStockcheckCreateResult(conn, receipt, scopeWarehouseIds, {
+        lock: true, warehouseId, action: requestState.action, fingerprint: requestState.fingerprint,
+        userId: requestState.userId, legacyBody: requestState.legacyBody,
+      })
       if (!borrowedConnection) await conn.rollback()
       return requestState.responseData
     }
 
     let effectiveProductIds = productIds
     let effectiveScopeValue = type === 2 ? scopeValue : null
+    let effectiveWarehouseName = warehouseName
+    if (isCandidateScope) {
+      const current = await lockedCandidates(conn, warehouseId, scopeType, scopeValue)
+      assertSelectedProducts(productIds, current.productIds)
+      effectiveScopeValue = current.scopeValue
+      effectiveWarehouseName = current.warehouseName
+    }
     let scopeLocationIdsJson = null
     if (isLocationScope) {
       const [locRows] = await conn.query(
@@ -141,7 +159,7 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
     const checkNo = await genNo(conn)
     const [r] = await conn.query(
       `INSERT INTO inventory_checks (check_no,warehouse_id,warehouse_name,check_type,scope_type,scope_value,scope_location_ids_json,source_type,status,remark,operator_id,operator_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [checkNo, warehouseId, warehouseName, type, type === 2 ? scopeType : null, effectiveScopeValue, scopeLocationIdsJson, resolvedSourceType, initialStatus, remark || null, operator.userId, operator.realName]
+      [checkNo, warehouseId, effectiveWarehouseName, type, type === 2 ? scopeType : null, effectiveScopeValue, scopeLocationIdsJson, resolvedSourceType, initialStatus, remark || null, operator.userId, operator.realName]
     )
     const checkId = r.insertId
     // 盘点账面数必须与主库存事实层一致：只统计 ACTIVE 容器，不信任全容器汇总。
@@ -175,6 +193,9 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
         ]
       }
     }
+    if (isCandidateScope) {
+      assertSelectedProducts(uniqueRequestedIds, stocks.map(s => s.product_id))
+    }
     if (type === 2 && !stocks.length) throw new AppError('该抽盘范围内没有有货商品，无需盘点', 400)
     // 全盘(1) 同样不能建出 0 明细的空单：PDA 扫码盘点按明细 INNER JOIN 过滤，
     // 空单在 PDA 永远不出现，ERP 打开是空白表格，单据卡在「进行中」无人能收口
@@ -188,7 +209,10 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
           bookBaseline(books.get(Number(s.product_id)))])],
       )
     }
-    const result = { id: checkId, checkNo, status: initialStatus }
+    const result = {
+      id: checkId, checkNo, status: initialStatus,
+      ...(requestState?.fingerprint && { warehouseId: Number(warehouseId), requestFingerprint: requestState.fingerprint }),
+    }
     if (requestState) {
       await completeOperationRequest(conn, requestState, {
         data: result,
@@ -259,8 +283,9 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
     // 与出库(moveStock)/上架(lockStockDimension)的「先 stock 后容器」相反，盘点提交与并发
     // 出库/上架会 ABBA 死锁（见 containerEngine.lockStockDimension 注释）。
     const lockProductIds = [...new Set(check.items.map(i => Number(i.productId)))].sort((a, b) => a - b)
+    const stockLocks = new Map()
     for (const productId of lockProductIds) {
-      await lockStockDimension(conn, productId, check.warehouseId)
+      stockLocks.set(productId, await lockStockDimension(conn, productId, check.warehouseId))
     }
 
     // 先整单锁定并核对正式记录；有明确盘零证据的空清单同样逐箱结算，不能落入全仓 FIFO。
@@ -280,6 +305,7 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
             gains.push({
               id: Number(bc.id),
               barcode: bc.barcode,
+              expectedQty: remaining,
               containerType: Number(bc.container_type || 1),
               gain: roundQty(counted - remaining),
               nextQty: roundQty(counted),
@@ -288,6 +314,7 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
             losses.push({
               id: Number(bc.id),
               barcode: bc.barcode,
+              expectedQty: remaining,
               containerType: Number(bc.container_type || 1),
               lose: roundQty(remaining - counted),
               left: roundQty(counted),
@@ -317,96 +344,44 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
       if (scanLosses.has(item.id) || gains.length || itemSurplus.length) {
         const before = warehouseQty
         const losses = scanLosses.get(item.id) || []
-        let mutated = false
-        if (losses.length) {
-          mutated = true
-          const states = losses.map(l => l.left === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE)
-          const params = []
-          let updateSql = 'UPDATE inventory_containers SET remaining_qty = CASE id '
-          losses.forEach((l) => { updateSql += 'WHEN ? THEN ? '; params.push(l.id, l.left) })
-          updateSql += 'END, status = CASE id '
-          losses.forEach((l, i) => { updateSql += 'WHEN ? THEN ? '; params.push(l.id, states[i]) })
-          updateSql += 'END WHERE id IN ('
-          params.push(...losses.map(l => l.id))
-          updateSql += losses.map(() => '?').join(',') + ')'
-          await conn.query(updateSql, params)
-        }
-        if (gains.length) {
-          mutated = true
-          const params = []
-          let updateSql = 'UPDATE inventory_containers SET remaining_qty = CASE id '
-          gains.forEach((g) => { updateSql += 'WHEN ? THEN ? '; params.push(g.id, g.nextQty) })
-          updateSql += 'END WHERE id IN ('
-          params.push(...gains.map(g => g.id))
-          updateSql += gains.map(() => '?').join(',') + ')'
-          await conn.query(updateSql, params)
-        }
-        for (const s of itemSurplus) {
-          mutated = true
-          await promotePendingContainerToActive(conn, Number(s.container_id), item.productId, check.warehouseId)
-        }
-        if (!mutated) continue
-        const after = await syncStockFromContainers(conn, item.productId, check.warehouseId)
-        for (const loss of losses) {
-          await writeInventoryLog(conn, {
-            moveType: MOVE_TYPE.STOCKCHECK,
-            type: 2,
-            productId: item.productId,
-            warehouseId: check.warehouseId,
-            quantity: loss.lose,
-            beforeQty: before,
-            afterQty: after,
-            refType: 'stockcheck',
-            refId: check.id,
-            refNo: check.checkNo,
-            containerId: loss.id,
-            sourceType: SOURCE_TYPE.STOCKCHECK,
-            sourceRefId: check.id,
+        if (!losses.length && !gains.length && !itemSurplus.length) continue
+        const after = await applyCountedContainers(conn, {
+          productId: item.productId,
+          warehouseId: check.warehouseId,
+          held: stockLocks.get(Number(item.productId)),
+          updates: [...losses.map(loss => ({ ...loss, nextQty: loss.left })), ...gains],
+          labels: itemSurplus,
+          refType: 'stockcheck_surplus',
+          refId: check.id,
+        })
+        // 单据净额可能为零，但每箱仍有独立出入。按现有调整顺序衔接全仓结余。
+        await writeStockMovementLogs(conn, {
+          moveType: MOVE_TYPE.STOCKCHECK,
+          productId: item.productId,
+          warehouseId: check.warehouseId,
+          beforeQty: before,
+          afterQty: after,
+          refType: 'stockcheck',
+          refId: check.id,
+          refNo: check.checkNo,
+          sourceType: SOURCE_TYPE.STOCKCHECK,
+          sourceRefId: check.id,
+          operatorId: operator.userId,
+          operatorName: operator.realName,
+        }, [
+          ...losses.map(loss => ({
+            type: 2, containerId: loss.id, quantity: loss.lose,
             remark: `盘点盘亏 ${check.checkNo}：条码 ${loss.barcode} 账面少 ${loss.lose}${loss.left === 0 ? '（未扫到，整只计亏）' : ''}`,
-            operatorId: operator.userId,
-            operatorName: operator.realName,
-          })
-        }
-        for (const gain of gains) {
-          await writeInventoryLog(conn, {
-            moveType: MOVE_TYPE.STOCKCHECK,
-            type: 1,
-            productId: item.productId,
-            warehouseId: check.warehouseId,
-            quantity: gain.gain,
-            beforeQty: before,
-            afterQty: after,
-            refType: 'stockcheck',
-            refId: check.id,
-            refNo: check.checkNo,
-            containerId: gain.id,
-            sourceType: SOURCE_TYPE.STOCKCHECK,
-            sourceRefId: check.id,
+          })),
+          ...gains.map(gain => ({
+            type: 1, containerId: gain.id, quantity: gain.gain,
             remark: `盘点盘盈 ${check.checkNo}：条码 ${gain.barcode} 实盘多 ${gain.gain}`,
-            operatorId: operator.userId,
-            operatorName: operator.realName,
-          })
-        }
-        for (const s of itemSurplus) {
-          await writeInventoryLog(conn, {
-            moveType: MOVE_TYPE.STOCKCHECK,
-            type: 1,
-            productId: item.productId,
-            warehouseId: check.warehouseId,
-            quantity: Number(s.qty),
-            beforeQty: before,
-            afterQty: after,
-            refType: 'stockcheck',
-            refId: check.id,
-            refNo: check.checkNo,
-            containerId: Number(s.container_id),
-            sourceType: SOURCE_TYPE.STOCKCHECK,
-            sourceRefId: check.id,
+          })),
+          ...itemSurplus.map(s => ({
+            type: 1, containerId: Number(s.container_id), quantity: Number(s.qty),
             remark: `盘点无码盘盈建标 ${check.checkNo}：条码 ${s.barcode} 库位 ${s.location_code}`,
-            operatorId: operator.userId,
-            operatorName: operator.realName,
-          })
-        }
+          })),
+        ])
         const reprintContainers = [
           ...losses.filter((loss) => loss.left > 0).map((loss) => ({
             containerId: loss.id,
@@ -441,7 +416,8 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
       if (item.diffQty === 0) continue
 
       // 容器路径：盘盈创建新容器，盘亏 FIFO 扣减容器，同步刷新缓存
-      const { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted } = await adjustContainersForStockcheck(conn, {
+      const { before, after, createdContainerId, createdBarcode, createdQty, deducted } = await adjustContainersForStockcheck(conn, {
+        held: stockLocks.get(Number(item.productId)),
         productId:    item.productId,
         productName:  item.productName,
         warehouseId:  check.warehouseId,
@@ -489,27 +465,25 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null,
         })
       }
 
-      const containerId = item.diffQty > 0 ? createdContainerId : primaryDeductContainerId
-
-      // 写库存变动日志
-      await writeInventoryLog(conn, {
+      // 历史手工单没有逐箱扫描。盘亏按实际 FIFO 扣减顺序记账，不能把多箱合计挂到第一箱。
+      const movements = item.diffQty > 0
+        ? [{ type: 1, containerId: createdContainerId, quantity: createdQty }]
+        : deducted.map(row => ({ type: 2, containerId: row.containerId, quantity: row.taken }))
+      await writeStockMovementLogs(conn, {
         moveType: MOVE_TYPE.STOCKCHECK,
-        type: item.diffQty > 0 ? 1 : 2,     // 盘盈=1(入库方向), 盘亏=2(出库方向)
         productId: item.productId,
         warehouseId: check.warehouseId,
-        quantity: Math.abs(item.diffQty),
         beforeQty: before,
         afterQty: after,
         refType: 'stockcheck',
         refId: check.id,
         refNo: check.checkNo,
-        containerId,
         sourceType: SOURCE_TYPE.STOCKCHECK,
         sourceRefId: check.id,
-        remark: `盘点调整 ${check.checkNo}（差异 ${item.diffQty > 0 ? '+' : ''}${item.diffQty}）`,
+        remark: `盘点调整 ${check.checkNo}（整项差异 ${item.diffQty > 0 ? '+' : ''}${item.diffQty}）`,
         operatorId: operator.userId,
         operatorName: operator.realName,
-      })
+      }, movements)
     }
     await compareAndSetStatus(conn, {
       table: 'inventory_checks',
@@ -712,19 +686,8 @@ async function cancel(id, scopeWarehouseIds = null, { draftOnly = false, pdaWare
     }
     const rule = assertStatusAction('stockcheck', 'cancel', checkRow.status)
     if (!draftOnly) {
-      const [surplusRows] = await conn.query(
-        `SELECT c.id AS container_id FROM inventory_check_surplus_entries e
-         JOIN inventory_containers c ON c.id=e.container_id AND c.source_ref_type='stockcheck_surplus'
-           AND c.source_ref_id=e.check_id AND c.warehouse_id=? AND c.status=? AND c.deleted_at IS NULL
-         WHERE e.check_id=? ORDER BY c.id FOR UPDATE`,
-        [checkRow.warehouse_id, CONTAINER_STATUS.PENDING_PUTAWAY, id],
-      )
-      if (surplusRows.length) {
-        const ids = surplusRows.map(row => row.container_id)
-        await conn.query(
-          'UPDATE inventory_containers SET status = ? WHERE id IN (?) AND status = ?',
-          [CONTAINER_STATUS.VOID, ids, CONTAINER_STATUS.PENDING_PUTAWAY],
-        )
+      const ids = await voidSurplusLabels(conn, checkRow)
+      if (ids.length) {
         await require('../print-jobs/print-jobs.service').voidPendingPrintJobsForContainers(conn, ids)
       }
     }
@@ -767,8 +730,10 @@ async function requestApproval(id, _operator, scopeWarehouseIds = null, pdaWareh
       entityName: '盘点单',
       extraSet: { approval_requested_at: new Date(), reject_reason: null },
     })
+    // 已持盘点单行锁。回传同一事务读到的提审结果，避免提交后再查失败或读到他人的后续审批。
+    const detail = await readDetail(conn, id, scopeWarehouseIds)
     await conn.commit()
-    return findById(id, scopeWarehouseIds)
+    return detail
   } catch (e) {
     await conn.rollback()
     throw e
@@ -1005,10 +970,7 @@ async function confirmSurplusBarcode(id, surplusId, { barcode }, scopeWarehouseI
     const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, entityName: '盘点单' })
     assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
     assertPdaWarehouse(checkRow, pdaWarehouseId)
-    const [[entry]] = await conn.query(
-      'SELECT * FROM inventory_check_surplus_entries WHERE id = ? AND check_id = ? FOR UPDATE',
-      [surplusId, id],
-    )
+    const [entry] = await readSurplusLabels(conn, checkRow, { surplusId, write: true })
     if (!entry) throw new AppError('盘盈建标记录不存在', 404)
     assertLocationInScope(await lockLocationScope(conn, checkRow), entry.location_id)
     if (String(barcode || '').trim().toUpperCase() !== String(entry.barcode || '').trim().toUpperCase()) {
@@ -1017,6 +979,7 @@ async function confirmSurplusBarcode(id, surplusId, { barcode }, scopeWarehouseI
     // 取消会作废未入库的条码。仍持有盘点单行锁时核对状态，已确认的同码重试只读原结果。
     if (entry.label_confirmed_at == null) {
       assertStatusAction('stockcheck', 'edit', checkRow.status)
+      await lockSurplusLabels(conn, checkRow, [entry])
       await conn.query(
         'UPDATE inventory_check_surplus_entries SET label_confirmed_at = NOW() WHERE id = ?',
         [surplusId],

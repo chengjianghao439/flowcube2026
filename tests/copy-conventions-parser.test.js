@@ -80,3 +80,9 @@ test('JSX表达式后正文与属性均进入扫描，注释忽略且位置保�
   assert.ok(spans.some(span => span.text === '容器流水' && span.index === source.indexOf('容器流水')))
   assert.ok(spans.every(span => !span.text.includes('波次注释')))
 })
+
+test('仪表盘金额与普通页面一样禁止手写人民币符号和两位小数', () => {
+  const result = runGuard('frontend/src/components/dashboard/widgets/KpiWidgets.tsx', 'const probe = <span>¥{sum.toFixed(2)}</span>')
+  assert.equal(result.status, 1)
+  assert.ok(result.output.includes(`${result.marker} 手写金额格式化`), result.output)
+})

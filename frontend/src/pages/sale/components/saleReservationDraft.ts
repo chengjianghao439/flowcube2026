@@ -92,6 +92,7 @@ export function previewBasis(preview?: ReservePreview): ReserveBasis | undefined
 export function matchesRelease(before: ReservePreview, after: ReservePreview, released: ReserveItemOverride[]) {
   if (!after.reserveFingerprint || before.orderId !== after.orderId || before.warehouseId !== after.warehouseId
     || before.warehouseChangesLocked !== after.warehouseChangesLocked || before.items.length !== after.items.length
+    || (before.credit?.originalWarehouseOnly === true) !== (after.credit?.originalWarehouseOnly === true)
     || (before.reservationEventId != null && (after.reservationEventId ?? 0) <= before.reservationEventId)) return false
   const remaining = new Map(before.items.map(row => [row.itemId, row]))
   const reductions = new Map(released.map(row => [row.id, row.qty]))

@@ -90,6 +90,46 @@ test('循环抽盘缺少商品范围时，在开单之前报范围错误', async
   }
 })
 
+test('库位删除与现场移库、商品定位和仓库权限串行核对', { timeout: 30000 }, async t => {
+  await require('./helpers/locationWriteRace').verifyLocationWrites(t, pool)
+})
+
+test('货架删除、改码、库位写入和商品绑定使用同一货架锁', { timeout: 30000 }, async t => {
+  await require('./helpers/rackWriteRace').verifyRackWrites(t, pool)
+})
+
+test('商品软删除逐类保护业务引用，持有主档锁到提交', { timeout: 30000 }, async t => {
+  await require('./helpers/productDeleteReferences').verifyProductDeletion(t, pool)
+})
+
+test('货架绑定复核扫码商品和容器，回包失败不留下绑定', { timeout: 30000 }, async t => {
+  await require('./helpers/rackBindingWrites').verifyRackBindingWrites(t, pool)
+})
+
+test('上架和查货统一核对货架定位、容器现仓及读快照', { timeout: 30000 }, async t => {
+  await require('./helpers/rackBindingScope').verifyRackBindingScope(t, pool)
+})
+
+test('库存条码可见来源和锁定作业与容器使用同一仓库范围和快照', { timeout: 30000 }, async t => {
+  await require('./helpers/inventoryBarcodeSnapshot')(t, pool)
+})
+
+test('货架和库位查货完整汇总，按单位区分，按箱翻页', { timeout: 30000 }, async t => {
+  await require('./helpers/placeLookupTotals')(t, pool)
+})
+
+test('按商品找货从完整库存汇总，各商品明细单独翻页', { timeout: 30000 }, async t => {
+  await require('./helpers/productLookupTotals')(t, pool)
+})
+
+test('查找容器和待确认条码不能借用其他仓库的库位和同码货架', { timeout: 30000 }, async t => {
+  await require('./helpers/containerLocationScope')(t, pool)
+})
+
+test('商品主位与解绑递补只选择同仓同架的有效位置', { timeout: 30000 }, async t => {
+  await require('./helpers/rackPrimarySelection').verifyPrimarySelection(t, pool)
+})
+
 test('库位换仓保留带货库位的归属', async t => {
   const locations = require('../backend/src/modules/locations/locations.service')
   const [a] = await pool.query('INSERT INTO inventory_warehouses(code,name) VALUES (?,?)', [prefix + 'A', prefix])

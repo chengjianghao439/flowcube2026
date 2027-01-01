@@ -301,3 +301,12 @@ for (const focus of [null, 'pending']) {
     assert.equal(data.list[0].taskId, 14)
   })
 }
+
+test('分批派发按已占、订单和已派三个两位数量核对，整批和兼容行号继承准确余量', () => {
+  const rows = [{ id: 5, product_name: '合成材料', quantity: '0.30', reserved_qty: '0.30', dispatched_qty: '0.10' }]
+  assert.equal(selectDispatchRows(rows)[0].requested_ship_qty, 0.2)
+  assert.equal(selectDispatchRows(rows, { itemIds: [5] })[0].requested_ship_qty, 0.2)
+  assert.equal(selectDispatchRows(rows, { items: [{ id: 5, qty: 0.2 }] })[0].requested_ship_qty, 0.2)
+  assert.throws(() => selectDispatchRows(rows, { items: [{ id: 5, qty: 0.21 }] }), /已占未发量 0\.2$/)
+  assert.deepEqual(selectDispatchRows([{ ...rows[0], quantity: '0.09' }]), [])
+})

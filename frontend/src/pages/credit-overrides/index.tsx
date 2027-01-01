@@ -10,7 +10,7 @@ import { EmptyState } from '@/components/shared/EmptyState'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { useDialogDraftGuard } from '@/hooks/useDialogDraftGuard'
-import { money } from '@/lib/format'
+import { creditAmount, money } from '@/lib/format'
 import { saleOrderNetAmount } from '@/lib/saleCommercialDisplay'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useContext, useEffect, useMemo, useRef, useState } from 'react'
@@ -163,13 +163,16 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
   )
 }
 
-function detailFields(row: CreditOverride): [string, string | number | null | undefined][] {
-  return [
+function detailFields(row: CreditOverride) {
+  const fields: [string, string | null | undefined][] = [
     ['销售单', row.saleOrderNo], ['客户', row.customerName],
-    ['本单净额', money(row.thisAmount)], ['授信额度', money(row.creditLimit)], ['超额金额', money(row.overAmount)],
+    ['本单净额', money(row.thisAmount)], ['授信额度', creditAmount(row.creditLimit)],
+    ['申请时已用', creditAmount(row.usedCredit)], ['超额金额', creditAmount(row.overAmount)],
     ['状态', row.statusName], ['申请效力', row.requestInvalidReason || row.approvalInvalidReason || (row.approvalValidity === 'valid' ? '当前有效' : null)],
-    ['申请人', row.applicantName], ['申请原因', row.reason], ['驳回原因', row.rejectReason],
+    ['申请人', row.applicantName], ['有效截止时间', row.expiresAt && formatDisplayDateTime(row.expiresAt)],
+    ['申请原因', row.reason], ['驳回原因', row.rejectReason],
   ]
+  return fields.filter(([, value]) => value != null && value !== '')
 }
 
 const QUICK_STATUSES = [
@@ -251,24 +254,24 @@ export default function CreditOverridesPage() {
   const columns: TableColumn<CreditOverride>[] = [
     { key: 'overrideNo', title: '申请单号', width: 140 },
     { key: 'saleOrderNo', title: '销售单', width: 126, render: v => <span className="text-doc-code">{String(v)}</span> },
-    { key: 'customerName', title: '客户', width: 108 },
-    { key: 'thisAmount', title: '本单净额', width: 104, align: 'right', render: v => <span className="tabular-nums">{money(v as number)}</span> },
-    { key: 'creditLimit', title: '授信额度', width: 104, align: 'right', render: v => <span className="tabular-nums">{money(v as number)}</span> },
+    { key: 'customerName', title: '客户', width: 118 },
+    { key: 'thisAmount', title: '本单净额', width: 98, align: 'right', render: v => <span className="tabular-nums whitespace-normal [overflow-wrap:anywhere]">{money(v as number)}</span> },
+    { key: 'creditLimit', title: '授信额度', width: 118, align: 'right', render: v => <span className="tabular-nums whitespace-normal [overflow-wrap:anywhere]">{creditAmount(v as number)}</span> },
     {
       key: 'overAmount',
       title: '超额金额',
-      width: 110,
+      width: 108,
       align: 'right',
-      render: v => <span className="tabular-nums text-destructive-ink">{money(v as number)}</span>,
+      render: v => <span className="tabular-nums whitespace-normal text-destructive-ink [overflow-wrap:anywhere]">{creditAmount(v as number)}</span>,
     },
     {
       key: 'status',
       title: '状态',
-      width: 112,
+      width: 94,
       render: (_, row) => <div className="space-y-1"><SoftStatusLabel label={row.statusName} tone={row.approvalValidity==='invalid' ? 'warning' : (row.statusTone as 'draft' | 'warning' | 'success' | 'danger')} />{(row.requestInvalidReason || row.approvalInvalidReason) && <p className="whitespace-normal text-xs text-muted-foreground">{row.requestInvalidReason || row.approvalInvalidReason}</p>}</div>,
     },
     { key: 'reason', title: '申请原因', width: 135, render: (v, row) => <div className="space-y-1 py-1"><p className="whitespace-normal break-words">{String(v || '—')}</p>{row.rejectReason && <p className="whitespace-normal break-words text-xs text-destructive-ink">驳回：{row.rejectReason}</p>}</div> },
-    { key: 'createdAt', title: '申请人 / 创建时间', width: 150, minWidth: 148, render: (v, row) => (
+    { key: 'createdAt', title: '申请人 / 创建时间', width: 148, minWidth: 148, render: (v, row) => (
       <div className="leading-5">
         <div>{row.applicantName || '—'}</div>
         <div className="text-xs tabular-nums text-muted-foreground">{formatDisplayDateTime(String(v ?? ''))}</div>

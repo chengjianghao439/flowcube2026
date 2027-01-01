@@ -305,6 +305,8 @@ export interface ReservePreview {
     thisOrder: number
     willExceed: boolean
     overAmount: number
+    /** 本次超额放行只覆盖原单的商品行和发货仓。 */
+    originalWarehouseOnly?: boolean
   } | null
 }
 

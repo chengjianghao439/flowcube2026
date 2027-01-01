@@ -111,10 +111,15 @@ function importFixture() {
   const load = loader(new Map([[path.join(backend, 'config/db.js'), { pool }]]))
   return { calls, service: load(path.join(backend, 'modules/import/import.service.js')), controller: load(path.join(backend, 'modules/import/import.controller.js')) }
 }
-for (const [label, scope, ids] of [['限仓', [11], [11]], ['空范围', [], []], ['多仓', [11, 22], [11, 22]], ['不限仓', null, [11, 22]]]) {
+for (const [label, scope, ids, pda] of [
+  ['限仓', [11], [11]], ['空范围', [], []], ['多仓', [11, 22], [11, 22]], ['不限仓', null, [11, 22]],
+  ['多仓设备绑定', [11, 22], [11], { warehouseId: 11 }],
+  ['不限仓账号设备绑定', null, [22], { warehouseId: 22 }],
+  ['设备与账号无交集', [11], [], { warehouseId: 22 }],
+]) {
   test(`库存模板${label}：真实XLSX参考页与填报页一致，只读生成`, async () => {
     const f = importFixture(); let buffer; let failure
-    await f.controller.downloadStockTemplate({ user: { warehouseIds: scope }, query: { warehouseIds: [22] } }, { setHeader() {}, send(b) { buffer = b } }, e => { failure = e })
+    await f.controller.downloadStockTemplate({ user: { warehouseIds: scope }, pda, query: { warehouseIds: [22] } }, { setHeader() {}, send(b) { buffer = b } }, e => { failure = e })
     assert.ifError(failure)
     const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(buffer)
     const values = (name, col) => workbook.getWorksheet(name).getColumn(col).values.slice(2).map(Number)

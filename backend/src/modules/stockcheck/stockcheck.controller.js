@@ -54,12 +54,58 @@ const refreshItem = async (req, res, next) => {
     return successResponse(res, data, '账面数已刷新，请重新盘点该商品')
   } catch (e) { next(e) }
 }
-const recomputeAbc = async(req,res,next)=>{ try{return successResponse(res,await cycle.recomputeAbc({ warehouseId:+req.body.warehouseId, metricType:req.body.metricType||'sold_value', windowDays:+req.body.windowDays||90, scopeWarehouseIds:req.user?.warehouseIds??null }),'ABC 已重算')}catch(e){next(e)} }
-const listAbc = async(req,res,next)=>{ try{return successResponse(res,await cycle.listAbc({ warehouseId:req.query.warehouseId?+req.query.warehouseId:null, abcClass:req.query.abcClass||null, scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const cycleCandidates = async(req,res,next)=>{ try{return successResponse(res,await cycle.getCycleCandidates({ warehouseId:+req.query.warehouseId, scopeType:req.query.scopeType||'abc', scopeValue:req.query.scopeValue||'A', scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const cycleRules = async(req,res,next)=>{ try{return successResponse(res,await cycle.getCycleRules({ warehouseId:req.query.warehouseId?+req.query.warehouseId:0, scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const saveCycleRules = async(req,res,next)=>{ try{return successResponse(res,await cycle.saveCycleRules({ warehouseId:req.body.warehouseId?+req.body.warehouseId:0, rules:req.body.rules, scopeWarehouseIds:req.user?.warehouseIds }),'规则已保存')}catch(e){next(e)} }
-const coverage = async(req,res,next)=>{ try{return successResponse(res,await cycle.getCoverage({ warehouseId:req.query.warehouseId?+req.query.warehouseId:null, scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
+async function abcBasis(req, res, next) {
+  try {
+    const data = await cycle.getAbcBasis({
+      warehouseId: req.query.warehouseId, scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
+async function recomputeAbc(req, res, next) {
+  try {
+    const { warehouseId, metricType, windowDays, expectedVersion } = req.body ?? {}
+    const result = await cycle.recomputeAbc({
+      warehouseId, metricType, windowDays, expectedVersion, scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    return successResponse(res, result, 'ABC 已重算')
+  } catch (error) { next(error) }
+}
+async function listAbc(req, res, next) {
+  try {
+    const { warehouseId, abcClass, keyword, page, pageSize, snapshotId } = req.query
+    const data = await cycle.listAbc({
+      warehouseId, abcClass, keyword, page, pageSize, snapshotId, scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
+async function cycleCandidates(req, res, next) {
+  try {
+    const { warehouseId, scopeType, scopeValue } = req.query
+    const data = await cycle.getCycleCandidates({ warehouseId, scopeType, scopeValue, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
+async function cycleRules(req, res, next) {
+  try {
+    const data = await cycle.getCycleRules({ warehouseId: req.query.warehouseId, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
+async function saveCycleRules(req, res, next) {
+  try {
+    const { warehouseId, rules, expectedVersion } = req.body
+    const data = await cycle.saveCycleRules({ warehouseId, rules, expectedVersion, scopeWarehouseIds: req.user?.warehouseIds })
+    return successResponse(res, data, '规则已保存')
+  } catch (error) { next(error) }
+}
+async function coverage(req, res, next) {
+  try {
+    const data = await cycle.getCoverage({ warehouseId: req.query.warehouseId, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+    return successResponse(res, data, '查询成功')
+  } catch (error) { next(error) }
+}
 const effectiveScopeOf = (req) => {
   const userScope = req.user?.warehouseIds ?? null
   const pdaWh = req.pda?.warehouseId ?? null
@@ -73,4 +119,4 @@ const pendingScanChecks = async(req,res,next)=>{ try{return successResponse(res,
 const scanItems = async(req,res,next)=>{ try{return successResponse(res,await svc.getScanItems(+req.params.id,effectiveScopeOf(req)),'查询成功')}catch(e){next(e)} }
 const saveItemScans = async(req,res,next)=>{ try{const data=await svc.saveItemContainerScans(+req.params.id,+req.params.itemId,req.body.scans,getOperatorFromRequest(req),req.user?.warehouseIds??null,require('../../utils/requestKey').extractRequestKey(req),req.pda?.warehouseId??null,req.body.expectedFormalVersion??null);return successResponse(res,data,`已记录 ${data.scannedContainers} 个条码`)}catch(e){next(e)} }
 const saveLocationScans = async(req,res,next)=>{ try{const data=await svc.saveLocationContainerScans(+req.params.id,+req.params.locationId,req.body.scans,getOperatorFromRequest(req),req.user?.warehouseIds??null,extractRequestKey(req),req.pda?.warehouseId??null,req.body.expectedFormalVersion??null);const msg=data.mismatchCount>0?`库位 ${data.locationCode} 已记录 ${data.savedCount} 个条码（发现 ${data.mismatchCount} 个串位货）`:`库位 ${data.locationCode} 已记录 ${data.savedCount} 个条码`;return successResponse(res,data,msg)}catch(e){next(e)} }
-module.exports = { list, detail, create, confirm, removeDraftItem, update, requestApproval, approveDiff, rejectDiff, registerSurplus, confirmSurplusBarcode, submit, refreshItem, cancelDraft, cancel, recomputeAbc, listAbc, cycleCandidates, cycleRules, saveCycleRules, coverage, pendingScanChecks, scanItems, saveItemScans, saveLocationScans }
+module.exports = { list, detail, create, confirm, removeDraftItem, update, requestApproval, approveDiff, rejectDiff, registerSurplus, confirmSurplusBarcode, submit, refreshItem, cancelDraft, cancel, recomputeAbc, abcBasis, listAbc, cycleCandidates, cycleRules, saveCycleRules, coverage, pendingScanChecks, scanItems, saveItemScans, saveLocationScans }

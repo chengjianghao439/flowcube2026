@@ -255,7 +255,7 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
     group: '期初导入',
     items: [
       { code: PERMISSIONS.IMPORT_PRODUCT_EXECUTE, label: '导入商品' },
-      { code: PERMISSIONS.IMPORT_STOCK_EXECUTE, label: '导入库存初始化' },
+      { code: PERMISSIONS.IMPORT_STOCK_EXECUTE, label: '导入及取消库存期初批次' },
     ],
   },
   {
@@ -294,11 +294,11 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
       { code: PERMISSIONS.WAREHOUSE_DELETE, label: '删除仓库' },
       { code: PERMISSIONS.LOCATION_VIEW, label: '查看库位' },
       { code: PERMISSIONS.LOCATION_CREATE, label: '新建库位' },
-      { code: PERMISSIONS.LOCATION_UPDATE, label: '编辑库位' },
+      { code: PERMISSIONS.LOCATION_UPDATE, label: '编辑库位、维护货架绑定' },
       { code: PERMISSIONS.LOCATION_DELETE, label: '删除库位' },
       { code: PERMISSIONS.RACK_VIEW, label: '查看货架' },
       { code: PERMISSIONS.RACK_CREATE, label: '新建货架' },
-      { code: PERMISSIONS.RACK_UPDATE, label: '编辑货架' },
+      { code: PERMISSIONS.RACK_UPDATE, label: '编辑货架、区域与货架绑定' },
       { code: PERMISSIONS.RACK_DELETE, label: '删除货架' },
       { code: PERMISSIONS.RACK_PRINT_LABEL, label: '打印货架标签' },
       { code: PERMISSIONS.SUPPLIER_VIEW, label: '查看供应商' },
@@ -342,24 +342,29 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
     ],
   },
   {
-    group: '库存与销售',
+    group: '库存作业',
     items: [
       { code: PERMISSIONS.INVENTORY_VIEW, label: '查看库存' },
       { code: PERMISSIONS.INVENTORY_TRACE_VIEW, label: '库存追溯/流水' },
-      { code: PERMISSIONS.INVENTORY_ADJUST, label: '其他出库申请（ERP）' },
+      { code: PERMISSIONS.INVENTORY_ADJUST, label: '其他出库申请、补货策略与校正账面（ERP）' },
       { code: PERMISSIONS.STOCK_OUTBOUND_EXECUTE, label: '其他出库扫码执行（PDA）' },
       { code: PERMISSIONS.STOCK_INIT_EXECUTE, label: '期初核实与落账执行（PDA）' },
-      { code: PERMISSIONS.STOCK_INIT_APPROVE, label: '期初核实差异确认审批（ERP）' },
+      { code: PERMISSIONS.STOCK_INIT_APPROVE, label: '期初核实审批与取消批次（ERP）' },
       { code: PERMISSIONS.PDA_WAREHOUSE_EXECUTE, label: '库房现场作业资格（非超管 PDA 实物落账必备）' },
-      { code: PERMISSIONS.INVENTORY_CONTAINER_MOVE, label: '库存条码移库' },
-      { code: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, label: '库存条码拆分' },
+      { code: PERMISSIONS.INVENTORY_CONTAINER_MOVE, label: '库存条码移库、维护货架绑定（PDA）' },
+      { code: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, label: '库存条码拆分、多箱合并、条码确认与散件盒管理' },
       { code: PERMISSIONS.INVENTORY_DISPOSAL_VIEW, label: '查看滞销处理单' },
       { code: PERMISSIONS.INVENTORY_DISPOSAL_CREATE, label: '新建滞销处理单' },
       { code: PERMISSIONS.INVENTORY_DISPOSAL_APPROVE, label: '审批滞销处理单' },
       { code: PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE, label: '执行滞销处理' },
+    ],
+  },
+  {
+    group: '盘点与调拨',
+    items: [
       { code: PERMISSIONS.STOCKCHECK_VIEW, label: '查看盘点' },
-      { code: PERMISSIONS.STOCKCHECK_CREATE, label: '新建盘点' },
-      { code: PERMISSIONS.STOCKCHECK_UPDATE, label: '盘点扫码录入（PDA）' },
+      { code: PERMISSIONS.STOCKCHECK_CREATE, label: '新建及下发盘点、关闭缺货异常' },
+      { code: PERMISSIONS.STOCKCHECK_UPDATE, label: '盘点扫码录入（PDA）、关闭缺货异常' },
       { code: PERMISSIONS.STOCKCHECK_APPROVE, label: '盘点结果审批（PDA）' },
       { code: PERMISSIONS.STOCKCHECK_SUBMIT, label: '盘点最终落账执行（PDA）' },
       { code: PERMISSIONS.STOCKCHECK_CANCEL, label: '取消盘点' },
@@ -371,6 +376,11 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
       { code: PERMISSIONS.TRANSFER_ORDER_EXECUTE, label: '执行调拨' },
       { code: PERMISSIONS.TRANSFER_ORDER_CANCEL, label: '取消调拨' },
       { code: PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE, label: '在途调拨异常了结' },
+    ],
+  },
+  {
+    group: '销售与退货',
+    items: [
       { code: PERMISSIONS.SALE_ORDER_VIEW, label: '查看销售单' },
       { code: PERMISSIONS.SALE_ORDER_CREATE, label: '新建销售单' },
       { code: PERMISSIONS.SALE_ORDER_UPDATE, label: '编辑销售单' },
@@ -388,10 +398,20 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
       { code: PERMISSIONS.RETURN_ORDER_CONFIRM, label: '确认退货单' },
       { code: PERMISSIONS.RETURN_ORDER_EXECUTE, label: '执行退货单' },
       { code: PERMISSIONS.RETURN_ORDER_CANCEL, label: '取消退货单' },
+    ],
+  },
+  {
+    group: '账款与核销',
+    items: [
       { code: PERMISSIONS.PAYMENT_VIEW, label: '查看账款' },
       { code: PERMISSIONS.PAYMENT_CREATE, label: '新建账款' },
-      { code: PERMISSIONS.PAYMENT_EXECUTE, label: '登记收付款' },
-      { code: PERMISSIONS.PAYMENT_CONFIRM, label: '应付结算确认（财务）' },
+      { code: PERMISSIONS.PAYMENT_EXECUTE, label: '登记收付款、核销、超额转预收预付、预收预付退款与维护对账单' },
+      { code: PERMISSIONS.PAYMENT_CONFIRM, label: '应付结算确认、反核销、调账、作废手工账款、确认及解锁对账单' },
+    ],
+  },
+  {
+    group: '退款',
+    items: [
       { code: PERMISSIONS.SUPPLIER_REFUND_VIEW, label: '查看供应商退款' },
       { code: PERMISSIONS.SUPPLIER_REFUND_CREATE, label: '创建/取消供应商退款' },
       { code: PERMISSIONS.SUPPLIER_REFUND_CONFIRM, label: '确认供应商退款' },
@@ -399,6 +419,11 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
       { code: PERMISSIONS.REFUND_ORDER_VIEW, label: '查看退款单' },
       { code: PERMISSIONS.REFUND_ORDER_CREATE, label: '新建/确认/取消退款单' },
       { code: PERMISSIONS.REFUND_ORDER_EXECUTE, label: '执行退款（资金账户出账）' },
+    ],
+  },
+  {
+    group: '物流',
+    items: [
       { code: PERMISSIONS.LOGISTICS_VIEW, label: '查看物流运单/轨迹' },
       { code: PERMISSIONS.LOGISTICS_MANAGE, label: '运单录号/重试取号/作废' },
       { code: PERMISSIONS.LOGISTICS_FREIGHT_RECONCILE, label: '运费对账生成应付（财务）' },
@@ -419,22 +444,37 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
     ],
   },
   {
-    group: '资金与报销',
+    group: '资金账户',
     items: [
       { code: PERMISSIONS.FINANCE_ACCOUNT_VIEW, label: '查看资金账户' },
       { code: PERMISSIONS.FINANCE_ACCOUNT_CREATE, label: '新建资金账户' },
       { code: PERMISSIONS.FINANCE_ACCOUNT_UPDATE, label: '编辑资金账户' },
       { code: PERMISSIONS.FINANCE_ACCOUNT_DELETE, label: '删除资金账户' },
       { code: PERMISSIONS.FINANCE_ACCOUNT_ADJUST, label: '调整资金账户' },
+    ],
+  },
+  {
+    group: '费用报销',
+    items: [
       { code: PERMISSIONS.FINANCE_EXPENSE_VIEW, label: '查看费用报销' },
       { code: PERMISSIONS.FINANCE_EXPENSE_CREATE, label: '新建费用报销' },
       { code: PERMISSIONS.FINANCE_EXPENSE_UPDATE, label: '编辑费用报销' },
       { code: PERMISSIONS.FINANCE_EXPENSE_APPROVE, label: '审批费用报销' },
       { code: PERMISSIONS.FINANCE_EXPENSE_PAY, label: '报销付款' },
       { code: PERMISSIONS.FINANCE_EXPENSE_CATEGORY_MANAGE, label: '管理报销分类' },
+      { code: PERMISSIONS.FINANCE_EXPENSE_VIEW_ALL, label: '查看全部报销' },
+    ],
+  },
+  {
+    group: '员工与工资',
+    items: [
       { code: PERMISSIONS.HR_PAYROLL_VIEW, label: '查看员工与工资单' },
       { code: PERMISSIONS.HR_PAYROLL_MANAGE, label: '维护员工/社保费率与发薪' },
-      { code: PERMISSIONS.FINANCE_EXPENSE_VIEW_ALL, label: '查看全部报销' },
+    ],
+  },
+  {
+    group: '跨期补录',
+    items: [
       { code: PERMISSIONS.FINANCE_PERIOD_BACKFILL, label: '申请跨期补录' },
       { code: PERMISSIONS.FINANCE_PERIOD_BACKFILL_APPROVE, label: '审批跨期补录' },
     ],
@@ -466,7 +506,7 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
     ],
   },
   {
-    group: '打印与平台',
+    group: '打印',
     items: [
       { code: PERMISSIONS.PRINT_JOB_VIEW, label: '查看打印任务' },
       { code: PERMISSIONS.PRINT_JOB_CREATE, label: '创建打印任务' },
@@ -477,11 +517,21 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
       { code: PERMISSIONS.PRINT_TEMPLATE_MANAGE, label: '管理打印模板' },
       { code: PERMISSIONS.PRINT_PRINTER_VIEW, label: '查看打印机' },
       { code: PERMISSIONS.PRINT_PRINTER_MANAGE, label: '管理打印机' },
+    ],
+  },
+  {
+    group: 'PDA 设备',
+    items: [
       { code: PERMISSIONS.PDA_DEVICE_VIEW, label: '查看 PDA 设备' },
       { code: PERMISSIONS.PDA_DEVICE_MANAGE, label: '管理 PDA 设备（登记/停用/重置密钥）' },
+    ],
+  },
+  {
+    group: '用户与部门',
+    items: [
       { code: PERMISSIONS.USER_VIEW, label: '查看用户' },
-      { code: PERMISSIONS.USER_CREATE, label: '新建用户' },
-      { code: PERMISSIONS.USER_UPDATE, label: '编辑用户' },
+      { code: PERMISSIONS.USER_CREATE, label: '新建用户并分配角色' },
+      { code: PERMISSIONS.USER_UPDATE, label: '编辑用户、角色分配与仓库范围' },
       { code: PERMISSIONS.USER_RESET_PASSWORD, label: '重置密码' },
       { code: PERMISSIONS.USER_DELETE, label: '删除用户' },
       { code: PERMISSIONS.ROLE_VIEW, label: '查看角色权限' },
@@ -489,6 +539,11 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
       { code: PERMISSIONS.DEPARTMENT_CREATE, label: '新建部门' },
       { code: PERMISSIONS.DEPARTMENT_UPDATE, label: '编辑部门' },
       { code: PERMISSIONS.DEPARTMENT_DELETE, label: '删除部门' },
+    ],
+  },
+  {
+    group: '审批与系统',
+    items: [
       { code: PERMISSIONS.APPROVAL_FLOW_MANAGE, label: '管理审批流配置' },
       { code: PERMISSIONS.APPROVAL_TASK_VIEW, label: '查看待我审批' },
       { code: PERMISSIONS.SETTINGS_VIEW, label: '查看系统设置' },

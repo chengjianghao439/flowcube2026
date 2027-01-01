@@ -188,6 +188,61 @@ function randomRef(prefix) {
   return `${prefix || 'SMOKE'}-${hex}`
 }
 
+async function prepareSmokeMasters(pool, options = {}) {
+  validateTestEnvironment()
+  // 只复用本类测试创建的启用档案。共用独立库时，前序套件会停用自己的档案或保留特定授信。
+  let [[warehouse]] = await pool.query(
+    "SELECT id,name FROM inventory_warehouses WHERE code LIKE 'SMOKE-WH-%' AND deleted_at IS NULL AND is_active=1 ORDER BY id LIMIT 1",
+  )
+  if (!warehouse) {
+    const [r] = await pool.query("INSERT INTO inventory_warehouses (name,code) VALUES ('Smoke仓库',?)", [randomRef('SMOKE-WH')])
+    warehouse = { id: r.insertId, name: 'Smoke仓库' }
+  }
+
+  let [[location]] = await pool.query(
+    "SELECT id,code FROM warehouse_locations WHERE warehouse_id=? AND code LIKE 'SMOKE-LOC-%' AND deleted_at IS NULL AND status=1 ORDER BY id LIMIT 1",
+    [warehouse.id],
+  )
+  if (!location) {
+    const code = randomRef('SMOKE-LOC')
+    const [r] = await pool.query("INSERT INTO warehouse_locations (warehouse_id,code,name) VALUES (?,?,'Smoke库位')", [warehouse.id, code])
+    location = { id: r.insertId, code }
+  }
+
+  let [[product]] = await pool.query(
+    "SELECT id,code,name,unit FROM product_items WHERE code LIKE 'SMOKE-P001-%' AND deleted_at IS NULL AND is_active=1 ORDER BY id LIMIT 1",
+  )
+  if (!product) {
+    const code = randomRef('SMOKE-P001')
+    const [r] = await pool.query("INSERT INTO product_items (code,name,unit,sale_price_a) VALUES (?,'Smoke商品','个',10)", [code])
+    product = { id: r.insertId, code, name: 'Smoke商品', unit: '个' }
+  }
+
+  // 各结算方式分开复用，不改已有供应商。名字也随测试编号区分，避免旧账款按名称匹配时歧义。
+  const settlementType = options.supplierSettlementType || 2
+  let [[supplier]] = await pool.query(
+    "SELECT id,name FROM supply_suppliers WHERE code LIKE 'SMOKE-SUP-%' AND deleted_at IS NULL AND is_active=1 AND settlement_type=? ORDER BY id LIMIT 1",
+    [settlementType],
+  )
+  if (!supplier) {
+    const code = randomRef('SMOKE-SUP')
+    const name = 'Smoke供应商-' + code.slice(-8)
+    const [r] = await pool.query('INSERT INTO supply_suppliers (code,name,settlement_type) VALUES (?,?,?)', [code, name, settlementType])
+    supplier = { id: r.insertId, name }
+  }
+
+  let [[customer]] = await pool.query(
+    "SELECT id,name FROM sale_customers WHERE code LIKE 'SMOKE-CUS-%' AND deleted_at IS NULL AND is_active=1 AND credit_limit IS NULL ORDER BY id LIMIT 1",
+  )
+  if (!customer) {
+    const code = randomRef('SMOKE-CUS')
+    const name = 'Smoke客户-' + code.slice(-8)
+    const [r] = await pool.query('INSERT INTO sale_customers (code,name) VALUES (?,?)', [code, name])
+    customer = { id: r.insertId, name }
+  }
+  return { warehouse, location, product, supplier, customer }
+}
+
 async function prepareSmokeContext(options = {}) {
   validateTestEnvironment()
   // 1. 跑迁移（runMigrations 自行管理数据库连接）
@@ -197,54 +252,7 @@ async function prepareSmokeContext(options = {}) {
   // 2. 建测试用连接池
   const pool = createDbPool()
 
-  // 3. 确保基础数据
-  let [warehouses] = await pool.query('SELECT id, name FROM inventory_warehouses WHERE deleted_at IS NULL LIMIT 1')
-  if (!warehouses.length) {
-    const [r] = await pool.query("INSERT INTO inventory_warehouses (name, code) VALUES ('Smoke仓库', 'SMOKE-WH')")
-    warehouses = [{ id: r.insertId, name: 'Smoke仓库' }]
-  }
-  const warehouse = warehouses[0]
-
-  let [locations] = await pool.query('SELECT id, code FROM warehouse_locations WHERE warehouse_id=? AND deleted_at IS NULL LIMIT 1', [warehouse.id])
-  if (!locations.length) {
-    const [r] = await pool.query("INSERT INTO warehouse_locations (warehouse_id, code, name) VALUES (?, 'A-01', 'Smoke库位')", [warehouse.id])
-    locations = [{ id: r.insertId, code: 'A-01' }]
-  }
-  const location = locations[0]
-
-  let [products] = await pool.query("SELECT id, code, name, unit FROM product_items WHERE deleted_at IS NULL LIMIT 1")
-  if (!products.length) {
-    const [r] = await pool.query("INSERT INTO product_items (code, name, unit, sale_price_a) VALUES ('SMOKE-P001', 'Smoke商品', '个', 10)")
-    products = [{ id: r.insertId, code: 'SMOKE-P001', name: 'Smoke商品', unit: '个' }]
-  }
-  const product = products[0]
-
-  // 直付/期间专项显式选现结供应商，不能把既有月结账款改成现结来适配测试。
-  const supplierSettlementType = options.supplierSettlementType
-  let [suppliers] = await pool.query(
-    'SELECT id, name FROM supply_suppliers WHERE deleted_at IS NULL' + (supplierSettlementType ? ' AND settlement_type=?' : '') + ' LIMIT 1',
-    supplierSettlementType ? [supplierSettlementType] : [],
-  )
-  if (!suppliers.length) {
-    const code = supplierSettlementType ? `SMOKE-SUP-${supplierSettlementType}` : 'SMOKE-SUP'
-    const name = supplierSettlementType ? `Smoke供应商-${supplierSettlementType}` : 'Smoke供应商'
-    const [r] = await pool.query('INSERT INTO supply_suppliers (code, name, settlement_type) VALUES (?,?,?)', [code, name, supplierSettlementType || 2])
-    suppliers = [{ id: r.insertId, name }]
-  }
-  const supplier = suppliers[0]
-
-  let [customers] = await pool.query('SELECT id, name FROM sale_customers WHERE deleted_at IS NULL LIMIT 1')
-  if (!customers.length) {
-    const [r] = await pool.query("INSERT INTO sale_customers (code, name) VALUES ('SMOKE-CUS', 'Smoke客户')")
-    customers = [{ id: r.insertId, name: 'Smoke客户' }]
-  }
-  const customer = customers[0]
-  // 授信额度统一清空（NULL = 不校验），由需要它的用例自己设置。
-  // 2026-09-18 实测：某个用例题把该客户额度改成 1 后不还原，配上长期累积的残留销售单
-  // （当时 541 张、在途敞口 17192），导致 p0 / concurrency-guards / sale-adjustment /
-  // warehouse-scope 等 **5 个套件集体全红**，而错误信息全指向「客户授信额度不足」，
-  // 与真实缺陷极难区分。每个套件从这里拿到确定的起点，测试之间不再互相污染。
-  await pool.query('UPDATE sale_customers SET credit_limit = NULL WHERE id = ?', [customer.id])
+  const { warehouse, location, product, supplier, customer } = await prepareSmokeMasters(pool, options)
 
   // printers 表无 deleted_at 列；type 为 TINYINT（1=标签）。
   // 不能像其它 fixture 一样 `LIMIT 1` 瞎捞——开发库里可能已有真实注册但未绑定
@@ -535,6 +543,7 @@ async function releaseSmokeTaskPickLabels(http, pool, taskId, { token, headers =
 module.exports = {
   createLogger,
   prepareSmokeContext,
+  prepareSmokeMasters,
   dbQuery,
   login,
   createPurchaseOrder,

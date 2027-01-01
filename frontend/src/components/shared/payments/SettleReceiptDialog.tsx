@@ -110,9 +110,8 @@ function SettleReceiptForm({ open, onClose, type, settlementTypes, receipt, targ
       toast.success(sameTarget ? result : `${result}（${label}）`)
       if (sameTarget) onClose()
     },
-    onRecovered: (sameTarget, label) => {
+    onRecovered: (sameTarget) => {
       invalidatePaymentViews()
-      toast.success(`上次提交已成功，无需重复登记（${label}）`)
       if (sameTarget) onClose()
     },
   })
@@ -246,7 +245,7 @@ function SettleReceiptForm({ open, onClose, type, settlementTypes, receipt, targ
 
   const receiptOrigDate = isContinue && receipt ? formatDisplayDate(receipt.paymentDate, '') : ''
   const settleDateTooEarly = Boolean(isContinue && receiptOrigDate && payDate && payDate < receiptOrigDate)
-  const canSubmit = !guard.blocked && partyName.trim() && totalUnits != null && totalUnits > 0n && validAllocations && unallocatedUnits >= 0n && !guard.isPending
+  const canSubmit = !guard.blocked && !guard.conflict && partyName.trim() && totalUnits != null && totalUnits > 0n && validAllocations && unallocatedUnits >= 0n && !guard.isPending
     && canUseAllocations && !settleDateTooEarly && (isContinue || accountAvailable)
 
   function submit() {

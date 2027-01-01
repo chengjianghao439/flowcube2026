@@ -9,17 +9,17 @@ const handlingGuards = require('./disposal.handling.target-guards')
  * 默认 90 天）。只读建议不做决策，由运营圈选生成处置单。
  *
  * 执行处置的库存语义（唯一库存事实源 = inventory_containers）：
- *   - 新独立单仅允许报废3；旧1/2保留历史，禁止直接扣库。报废走 adjustContainerStock(qty<0)
- *     FIFO 扣减容器 + syncStockFromContainers 刷新缓存，来源 disposal；
- *   - 报废是资产灭失，除扣库存外另落 disposal_scrapped 台账留痕（跨模块仍以容器与流水为账，台账只作审计）；
- *   - 处置一律走 ERP 端（决策权在运营，不在仓库现场），不建仓库任务、不走 PDA。
+ *   - 新独立单仅允许报废3。ERP 编制、审批，PDA 在作业仓按实际扫码扣减容器并同步库存。
+ *   - 旧1/2保留历史，禁止直接扣库。报废另落 disposal_scrapped 台账留痕。
  */
 
 const { pool } = require('../../config/db')
-const { assertQtyPrecisionWith, assertQtyPrecision } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
+const { withReadSnapshot } = require('../../utils/readSnapshot')
+const { assertQtyPrecisionWith, productQtyPolicy } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const AppError = require('../../utils/AppError')
-const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { deductFromSpecificContainers, SOURCE_TYPE, lockStockDimension } = require('../../engine/containerEngine')
+const { MOVE_TYPE, writeOutboundItemLogs, movementMismatch } = require('../../engine/inventoryEngine')
+const { SOURCE_TYPE } = require('../../engine/containerEngine')
+const { deductOrderLines, scanEvidence, enqueueFinalLabels } = require('../warehouse-tasks/outbound-deduction')
 const { roundQty } = require('../../utils/unitConversion')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -29,7 +29,8 @@ const { assertNotSelfApproval } = require('../../utils/selfApprove')
 const { normalizePagination } = require('../../utils/pagination')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { replayDisposal } = require('./disposal.receipt')
-const { outboundScanIntent } = require('../warehouse-tasks/outbound-scan-intent')
+const valuation = require('./disposal.valuation')
+const { outboundScanIntent, MAX_OUTBOUND_SCANS } = require('../warehouse-tasks/outbound-scan-intent')
 
 const STATUS = DOCUMENT_STATUS_RULES.inventoryDisposal.statuses
 const DISPOSE_TYPE_LABEL = { 1: '降价促销', 2: '退货供应商', 3: '报废' }
@@ -54,7 +55,7 @@ const fmtItem = r => ({
   color: r.color || null,
   quantity: Number(r.quantity),
   unitValue: Number(r.unit_value),
-  value: Number(r.quantity) * Number(r.unit_value),
+  value: valuation.lineValue(r.quantity, r.unit_value),
   disposeType: r.dispose_type,
   disposeTypeName: DISPOSE_TYPE_LABEL[r.dispose_type] || '未知',
   remark: r.remark,
@@ -93,70 +94,68 @@ async function getSuggestions({ page = 1, pageSize = 50, keyword = '', warehouse
   const where = conds.join(' AND ') + scope.sql
   const whereParams = [...params, ...scope.params]
 
-  const [rows] = await pool.query(
-    `SELECT c.product_id, p.code AS product_code, p.name AS product_name, p.unit, p.avg_cost,
-            p.article_number, p.spec, p.color,
-            c.warehouse_id, w.name AS warehouse_name,
-            SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0) AS total_qty,
-            MAX(${UNIT_VALUE_EXPR}) AS unit_value,
-            SUM(c.remaining_qty) AS on_hand_qty,
-            COALESCE(MAX(st.reserved), 0) AS reserved_qty,
-            MAX(${VALUATION_BASIS_EXPR}) AS valuation_basis,
-            SUM(${VALUE_EXPR}) AS total_value,
-            MAX(lo.last_outbound_at) AS last_outbound_at
-     FROM inventory_containers c
-     JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
-     JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
-     LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
-     LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_outbound_at
-                FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
-            ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
-     WHERE ${where}
-     GROUP BY c.product_id, p.code, p.name, p.unit, p.avg_cost, c.warehouse_id, w.name
-     HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
-        AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
-     ORDER BY total_value DESC, c.product_id ASC, c.warehouse_id ASC LIMIT ? OFFSET ?`,
-    [...whereParams, staleDays, ps, offset],
-  )
-
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM (
-       SELECT 1
-       FROM inventory_containers c
-       JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
-       JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
-       LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
-       LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_outbound_at
-                  FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
-              ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
-       WHERE ${where}
-       GROUP BY c.product_id, c.warehouse_id
-       HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
-          AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
-     ) t`,
-    [...whereParams, staleDays],
-  )
-
-  const list = rows.map(r => ({
-    productId: r.product_id,
-    productCode: r.product_code,
-    productName: r.product_name,
-    unit: r.unit,
-    articleNumber: r.article_number || null,
-    spec: r.spec || null,
-    color: r.color || null,
-    warehouseId: r.warehouse_id,
-    warehouseName: r.warehouse_name,
-    totalQty: Number(r.total_qty),
-    onHandQty: Number(r.on_hand_qty),
-    reservedQty: Number(r.reserved_qty),
-    valuationBasis: r.valuation_basis,
-    unitValue: Number(r.unit_value),
-    totalValue: Number(r.total_value),
-    lastOutboundAt: r.last_outbound_at,
-    avgCost: Number(r.avg_cost || 0),
-  }))
-  return { list, pagination: { page: currentPage, pageSize: ps, total }, staleDays: Number(staleDays) }
+  return withReadSnapshot(pool, async conn => {
+    // 先收窄到有可用量的商品仓，按 idx_inv_logs_dim 倒取最后一次出库。
+    // 总数和分页复用 eligible，避免低命中页再次逐项查流水。空页由 totals 保留一行。
+    const [rows] = await conn.query(
+      `WITH available AS (
+         SELECT c.product_id, c.warehouse_id,
+                SUM(c.remaining_qty) AS on_hand_qty,
+                COALESCE(MAX(st.reserved), 0) AS reserved_qty,
+                SUM(${VALUE_EXPR}) AS total_value
+           FROM inventory_containers c
+           JOIN product_items p ON p.id = c.product_id
+           JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
+           LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
+          WHERE ${where}
+          GROUP BY c.product_id, c.warehouse_id
+         HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
+       ), eligible AS (
+         SELECT a.*, lo.last_outbound_at
+           FROM available a
+           LEFT JOIN LATERAL (
+             SELECT l.created_at AS last_outbound_at
+               FROM inventory_logs l
+              WHERE l.product_id = a.product_id AND l.warehouse_id = a.warehouse_id AND l.type = 2
+              ORDER BY l.product_id DESC, l.warehouse_id DESC, l.type DESC, l.created_at DESC LIMIT 1
+           ) lo ON TRUE
+          WHERE lo.last_outbound_at IS NULL OR DATEDIFF(NOW(), lo.last_outbound_at) > ?
+       )
+       SELECT totals.total, page.*, page.on_hand_qty - page.reserved_qty AS total_qty,
+              p.code AS product_code, p.name AS product_name, p.unit, p.avg_cost,
+              p.article_number, p.spec, p.color, w.name AS warehouse_name,
+              ${UNIT_VALUE_EXPR} AS unit_value, ${VALUATION_BASIS_EXPR} AS valuation_basis
+         FROM (SELECT /*+ NO_MERGE(eligible) */ COUNT(*) AS total FROM eligible) totals
+         LEFT JOIN (
+           SELECT /*+ NO_MERGE(eligible) */ * FROM eligible ORDER BY total_value DESC, product_id ASC, warehouse_id ASC LIMIT ? OFFSET ?
+         ) page ON TRUE
+         LEFT JOIN product_items p ON p.id = page.product_id
+         LEFT JOIN inventory_warehouses w ON w.id = page.warehouse_id
+        ORDER BY page.total_value DESC, page.product_id ASC, page.warehouse_id ASC`,
+      [...whereParams, staleDays, ps, offset],
+    )
+    const total = Number(rows[0].total)
+    const list = rows.filter(r => r.product_id != null).map(r => ({
+      productId: r.product_id,
+      productCode: r.product_code,
+      productName: r.product_name,
+      unit: r.unit,
+      articleNumber: r.article_number || null,
+      spec: r.spec || null,
+      color: r.color || null,
+      warehouseId: r.warehouse_id,
+      warehouseName: r.warehouse_name,
+      totalQty: Number(r.total_qty),
+      onHandQty: Number(r.on_hand_qty),
+      reservedQty: Number(r.reserved_qty),
+      valuationBasis: r.valuation_basis,
+      unitValue: Number(r.unit_value),
+      totalValue: Number(r.total_value),
+      lastOutboundAt: r.last_outbound_at,
+      avgCost: Number(r.avg_cost || 0),
+    }))
+    return { list, pagination: { page: currentPage, pageSize: ps, total }, staleDays: Number(staleDays) }
+  })
 }
 
 // 调用方从已核仓库范围的报废来源取得 productId，不接受用户另传商品或价格。
@@ -184,35 +183,46 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, w
   if (scope.sql) { conds.push(scope.sql.replace(/^ AND\s*/, '')); params.push(...scope.params) }
   const where = conds.join(' AND ')
 
-  const [rows] = await pool.query(
-    `SELECT * FROM inventory_disposal_orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
-  )
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM inventory_disposal_orders WHERE ${where}`,
-    params,
-  )
-  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
+  return withReadSnapshot(pool, async conn => {
+    const [rows] = await conn.query(
+      `SELECT * FROM inventory_disposal_orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const [[{ total }]] = await conn.query(
+      `SELECT COUNT(*) AS total FROM inventory_disposal_orders WHERE ${where}`,
+      params,
+    )
+    return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total } }
+  })
 }
 
 async function findById(id, scopeWarehouseIds = null) {
-  const [rows] = await pool.query('SELECT * FROM inventory_disposal_orders WHERE id=? AND deleted_at IS NULL', [id])
-  if (!rows[0]) throw new AppError('处置单不存在', 404)
-  assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '处置单')
-  const disposal = fmt(rows[0])
-  const [items] = await pool.query(
-    `SELECT idi.*, p.article_number, p.spec, p.color
-       FROM inventory_disposal_items idi
-       JOIN product_items p ON p.id = idi.product_id
-      WHERE idi.disposal_id=? ORDER BY idi.id ASC`, [id],
-  )
-  disposal.items = items.map(fmtItem)
-  return disposal
+  return withReadSnapshot(pool, async conn => {
+    const [rows] = await conn.query('SELECT * FROM inventory_disposal_orders WHERE id=? AND deleted_at IS NULL', [id])
+    if (!rows[0]) throw new AppError('处置单不存在', 404)
+    assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '处置单')
+    const disposal = fmt(rows[0])
+    const [items] = await conn.query(
+      `SELECT idi.*, p.article_number, p.spec, p.color
+         FROM inventory_disposal_items idi
+         LEFT JOIN product_items p ON p.id = idi.product_id
+        WHERE idi.disposal_id=? ORDER BY idi.id ASC`, [id],
+    )
+    disposal.items = items.map(fmtItem)
+    return disposal
+  })
 }
 
-/** 校验明细：商品存在、数量>0、处置方式合法、数量不超过当前可用库存 */
+function assertScrapLineLimit(items) {
+  if (items.length > MAX_OUTBOUND_SCANS) {
+    throw new AppError(`报废单最多 ${MAX_OUTBOUND_SCANS} 行，请拆单后提交`, 400, 'DISPOSAL_ITEM_LIMIT')
+  }
+}
+
+/** 草稿校验明细结构，实际可用量在执行事务内校验。 */
 function assertValidItems(items) {
   if (!Array.isArray(items) || items.length === 0) throw new AppError('至少添加一条处置明细', 400)
+  assertScrapLineLimit(items)
   const seen = new Set()
   for (const it of items) {
     const productId = Number(it?.productId)
@@ -223,6 +233,7 @@ function assertValidItems(items) {
     if (seen.has(key)) throw new AppError('同一商品只能添加一条处置明细', 400)
     seen.add(key)
     if (!Number.isFinite(quantity) || quantity <= 0) throw new AppError('处置数量必须大于 0', 400)
+    if (quantity >= 1e12) throw new AppError('处置数量超出可保存范围，请拆单', 400, 'DISPOSAL_QTY_RANGE')
     if (disposeType !== 3) throw new AppError('新独立处理单仅支持报废；促销与退供应商请走正常业务入口', 400, 'DISPOSAL_SCRAP_ONLY')
   }
 }
@@ -234,6 +245,33 @@ async function lockScrapItems(conn, id) {
     throw new AppError('本单含旧处理方式或明细异常，不能提交、批准或直接扣库；草稿/待审可沿原取消、驳回，已批准旧单须签认核对', 409, 'DISPOSAL_SCRAP_ONLY')
   }
   return items
+}
+
+async function prepareScrapLines(conn, items) {
+  const ids = items.map(it => Number(it.productId))
+  const [products] = await conn.query(
+    `SELECT id, code, name, unit, allow_decimal_qty, ${UNIT_VALUE_EXPR} AS unit_value
+       FROM product_items p WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR SHARE`,
+    [ids],
+  )
+  const byId = new Map(products.map(p => [Number(p.id), p]))
+  return items.map(it => {
+    const product = byId.get(Number(it.productId))
+    if (!product) throw new AppError('明细中存在无效或已删除的商品', 400)
+    return { product, quantity: Number(it.quantity), remark: it.remark || null }
+  })
+}
+
+async function insertScrapLines(conn, id, lines) {
+  const values = lines.map(({ product: p, quantity, remark }) =>
+    [id, p.id, p.code, p.name, p.unit, quantity, p.unit_value, 3, remark])
+  const [inserted] = await conn.query(
+    `INSERT INTO inventory_disposal_items
+       (disposal_id, product_id, product_code, product_name, unit, quantity, unit_value, dispose_type, remark)
+     VALUES ?`,
+    [values],
+  )
+  if (inserted.affectedRows !== lines.length) throw new AppError('报废明细未完整保存', 409, 'DISPOSAL_ITEMS_CHANGED')
 }
 
 /** 新建报废草稿。保存本次基本单位参考价快照，不把销售参考价称成本或成交价。 */
@@ -248,59 +286,26 @@ async function create({ warehouseId, remark, items, operator, scopeWarehouseIds 
       payload: { warehouseId, remark, items, disposalSource }, requestKey, operator, scopeWarehouseIds }) : null
     if (handlingContext?.response) { await conn.rollback(); return handlingContext.response }
     const [[warehouse]] = await conn.query(
-      'SELECT id, name FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL AND is_active=1', [warehouseId],
+      'SELECT id, name FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL AND is_active=1 FOR SHARE', [warehouseId],
     )
     if (!warehouse) throw new AppError('仓库不存在或已停用', 404)
 
-    // 本次参考单价：avg_cost 优先，回落 cost_price / sale_price。
-    const productIds = [...new Set(items.map(i => Number(i.productId)))]
-    const [products] = await conn.query(
-      `SELECT id, code, name, unit, allow_decimal_qty,
-              ${UNIT_VALUE_EXPR} AS unit_value
-         FROM product_items p
-        WHERE id IN (${productIds.map(() => '?').join(',')}) AND deleted_at IS NULL ORDER BY id FOR SHARE`,
-      productIds,
-    )
-    const productMap = new Map(products.map(p => [Number(p.id), p]))
-    for (const it of items) {
-      if (!productMap.has(Number(it.productId))) throw new AppError('明细中存在无效或已删除的商品', 400)
+    const lines = await prepareScrapLines(conn, items)
+    for (const line of lines) {
+      assertQtyPrecisionWith(productQtyPolicy(line.product), line.quantity, '处置数量')
+      line.quantity = roundQty(line.quantity)
     }
-
-    if (handling) await handling.validateItems(conn, handlingContext, items.map(item => ({ ...item, unit: productMap.get(Number(item.productId)).unit })), warehouseId)
+    const totalValue = valuation.totalValue(lines)
+    if (handling) await handling.validateItems(conn, handlingContext, items.map((item, i) => ({ ...item, unit: lines[i].product.unit })), warehouseId)
     const disposalNo = await genNo(conn)
     const [r] = await conn.query(
       `INSERT INTO inventory_disposal_orders
          (disposal_no, warehouse_id, warehouse_name, status, total_value, remark, operator_id, operator_name)
        VALUES (?,?,?,?,?,?,?,?)`,
-      [disposalNo, warehouseId, warehouse.name, 1, 0, remark || null, operator.userId, operator.realName],
+      [disposalNo, warehouseId, warehouse.name, 1, totalValue, remark || null, operator.userId, operator.realName],
     )
     const disposalId = r.insertId
-    let totalValue = 0
-    const itemRows = []
-    for (const it of items) {
-      const p = productMap.get(Number(it.productId))
-      const unitValue = Number(p.unit_value)
-      const quantity = Number(it.quantity)
-      // 「只能整数」的商品不得按小数录入处置数量（迁移 254）
-      assertQtyPrecisionWith(
-        { name: p.name, allowDecimal: p.allow_decimal_qty == null ? true : Number(p.allow_decimal_qty) === 1 },
-        quantity,
-        '处置数量',
-      )
-      totalValue += unitValue * quantity
-      itemRows.push([disposalId, p.id, p.code, p.name, p.unit, quantity, unitValue, Number(it.disposeType), it.remark || null])
-    }
-    if (itemRows.length) {
-      await conn.query(
-        `INSERT INTO inventory_disposal_items
-           (disposal_id, product_id, product_code, product_name, unit, quantity, unit_value, dispose_type, remark)
-         VALUES ?`,
-        [itemRows],
-      )
-    }
-    await conn.query(
-      'UPDATE inventory_disposal_orders SET total_value=? WHERE id=?', [totalValue, disposalId],
-    )
+    await insertScrapLines(conn, disposalId, lines)
     const result = { id: disposalId, disposalNo }
     if (handling) await handling.complete(conn, handlingContext, result)
     await conn.commit()
@@ -324,46 +329,18 @@ async function update(id, { warehouseId, remark, items }, scopeWarehouseIds = nu
     const handlingLink = await handlingGuards.readLink(conn, row, 'inventory_disposal', scopeWarehouseIds)
     handlingGuards.assertEditable(handlingLink)
     assertStatusAction('inventoryDisposal', 'edit', row.status)
-    await lockScrapItems(conn, id)
+    const oldLines = await lockScrapItems(conn, id)
     if (Number(row.warehouse_id) !== Number(warehouseId)) throw new AppError('处置单仓库不可修改', 400)
 
-    const productIds = [...new Set(items.map(i => Number(i.productId)))]
-    const [products] = await conn.query(
-      `SELECT id, code, name, unit, allow_decimal_qty,
-              ${UNIT_VALUE_EXPR} AS unit_value
-         FROM product_items p
-        WHERE id IN (${productIds.map(() => '?').join(',')}) AND deleted_at IS NULL ORDER BY id FOR SHARE`,
-      productIds,
-    )
-    const productMap = new Map(products.map(p => [Number(p.id), p]))
-    for (const it of items) {
-      if (!productMap.has(Number(it.productId))) throw new AppError('明细中存在无效或已删除的商品', 400)
+    const lines = await prepareScrapLines(conn, items)
+    for (const line of lines) {
+      assertQtyPrecisionWith(productQtyPolicy(line.product), line.quantity, '处置数量')
+      line.quantity = roundQty(line.quantity)
     }
-
-    await conn.query('DELETE FROM inventory_disposal_items WHERE disposal_id=?', [id])
-    let totalValue = 0
-    const itemRows = []
-    for (const it of items) {
-      const p = productMap.get(Number(it.productId))
-      const unitValue = Number(p.unit_value)
-      const quantity = Number(it.quantity)
-      // 「只能整数」的商品不得按小数录入处置数量（迁移 254）
-      assertQtyPrecisionWith(
-        { name: p.name, allowDecimal: p.allow_decimal_qty == null ? true : Number(p.allow_decimal_qty) === 1 },
-        quantity,
-        '处置数量',
-      )
-      totalValue += unitValue * quantity
-      itemRows.push([id, p.id, p.code, p.name, p.unit, quantity, unitValue, Number(it.disposeType), it.remark || null])
-    }
-    if (itemRows.length) {
-      await conn.query(
-        `INSERT INTO inventory_disposal_items
-           (disposal_id, product_id, product_code, product_name, unit, quantity, unit_value, dispose_type, remark)
-         VALUES ?`,
-        [itemRows],
-      )
-    }
+    const totalValue = valuation.totalValue(lines)
+    const [removed] = await conn.query('DELETE FROM inventory_disposal_items WHERE disposal_id=?', [id])
+    if (removed.affectedRows !== oldLines.length) throw new AppError('报废明细已变化', 409, 'DISPOSAL_ITEMS_CHANGED')
+    await insertScrapLines(conn, id, lines)
     await conn.query(
       'UPDATE inventory_disposal_orders SET remark=?, total_value=? WHERE id=?',
       [remark || null, totalValue, id],
@@ -386,7 +363,7 @@ async function submit(id, scopeWarehouseIds = null) {
     const row = await lockStatusRow(conn, { table: 'inventory_disposal_orders', id, columns: 'id, status, warehouse_id', entityName: '处置单' })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '处置单')
     const rule = assertStatusAction('inventoryDisposal', 'submit', row.status)
-    await lockScrapItems(conn, id)
+    assertScrapLineLimit(await lockScrapItems(conn, id))
     await compareAndSetStatus(conn, {
       table: 'inventory_disposal_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '处置单',
     })
@@ -411,7 +388,7 @@ async function approve(id, operator, scopeWarehouseIds = null) {
     // 走统一 selfApprove（超管或显式开启 allow_self_approve 的账号可自批）。
     await assertNotSelfApproval(row.operator_id, operator?.userId, '不能审批自己提交的处置单，请由他人审批')
     const rule = assertStatusAction('inventoryDisposal', 'approve', row.status)
-    await lockScrapItems(conn, id)
+    assertScrapLineLimit(await lockScrapItems(conn, id))
     await compareAndSetStatus(conn, {
       table: 'inventory_disposal_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '处置单',
     })
@@ -464,52 +441,54 @@ async function listPendingForPda({ page = 1, pageSize = 100, scopeWarehouseIds =
     AND NOT EXISTS (SELECT 1 FROM inventory_disposal_conversions c WHERE c.original_disposal_id = o.id)
     AND EXISTS (SELECT 1 FROM inventory_disposal_items i WHERE i.disposal_id = o.id)
     AND NOT EXISTS (SELECT 1 FROM inventory_disposal_items i WHERE i.disposal_id = o.id AND i.dispose_type <> 3)`
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM inventory_disposal_orders o WHERE ${where}`, scope.params)
-  const [rows] = await pool.query(
-    `SELECT o.* FROM inventory_disposal_orders o WHERE ${where} ORDER BY o.approved_at ASC, o.id ASC LIMIT ? OFFSET ?`,
-    [...scope.params, ps, offset],
-  )
-  const ids = rows.map(r => Number(r.id))
-  const itemsByDisposal = new Map()
-  if (ids.length) {
-    const [itemRows] = await pool.query(
-      'SELECT id, disposal_id, product_id, product_code, product_name, unit, quantity, dispose_type, remark FROM inventory_disposal_items WHERE disposal_id IN (?) ORDER BY id ASC',
-      [ids],
+  return withReadSnapshot(pool, async conn => {
+    const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total FROM inventory_disposal_orders o WHERE ${where}`, scope.params)
+    const [rows] = await conn.query(
+      `SELECT o.* FROM inventory_disposal_orders o WHERE ${where} ORDER BY o.approved_at ASC, o.id ASC LIMIT ? OFFSET ?`,
+      [...scope.params, ps, offset],
     )
-    for (const r of itemRows) {
-      const did = Number(r.disposal_id)
-      const arr = itemsByDisposal.get(did) || []
-      arr.push({
-        id: Number(r.id),
-        disposalId: did,
-        productId: Number(r.product_id),
-        productCode: r.product_code || '',
-        productName: r.product_name || '',
-        unit: r.unit || '',
-        quantity: Number(r.quantity),
-        disposeType: Number(r.dispose_type),
-        remark: r.remark || null,
-      })
-      itemsByDisposal.set(did, arr)
+    const ids = rows.map(r => Number(r.id))
+    const itemsByDisposal = new Map()
+    if (ids.length) {
+      const [itemRows] = await conn.query(
+        'SELECT id, disposal_id, product_id, product_code, product_name, unit, quantity, dispose_type, remark FROM inventory_disposal_items WHERE disposal_id IN (?) ORDER BY id ASC',
+        [ids],
+      )
+      for (const r of itemRows) {
+        const did = Number(r.disposal_id)
+        const arr = itemsByDisposal.get(did) || []
+        arr.push({
+          id: Number(r.id),
+          disposalId: did,
+          productId: Number(r.product_id),
+          productCode: r.product_code || '',
+          productName: r.product_name || '',
+          unit: r.unit || '',
+          quantity: Number(r.quantity),
+          disposeType: Number(r.dispose_type),
+          remark: r.remark || null,
+        })
+        itemsByDisposal.set(did, arr)
+      }
     }
-  }
-  return {
-    list: rows.map(r => ({
-      id: Number(r.id),
-      disposalNo: r.disposal_no,
-      warehouseId: Number(r.warehouse_id),
-      warehouseName: r.warehouse_name || '',
-      status: Number(r.status),
-      statusName: STATUS[r.status] || String(r.status),
-      remark: r.remark || null,
-      approvedAt: r.approved_at || null,
-      createdAt: r.created_at,
-      items: itemsByDisposal.get(Number(r.id)) || [],
-    })),
-    total: Number(total),
-    page: p,
-    pageSize: ps,
-  }
+    return {
+      list: rows.map(r => ({
+        id: Number(r.id),
+        disposalNo: r.disposal_no,
+        warehouseId: Number(r.warehouse_id),
+        warehouseName: r.warehouse_name || '',
+        status: Number(r.status),
+        statusName: STATUS[r.status] || String(r.status),
+        remark: r.remark || null,
+        approvedAt: r.approved_at || null,
+        createdAt: r.created_at,
+        items: itemsByDisposal.get(Number(r.id)) || [],
+      })),
+      total: Number(total),
+      page: p,
+      pageSize: ps,
+    }
+  })
 }
 
 /**
@@ -523,7 +502,7 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
   let request, commitStarted = false
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'inventory_disposal_orders', id, columns: 'id, warehouse_id, warehouse_name, disposal_no, status', entityName: '处置单' })
+    const row = await lockStatusRow(conn, { table: 'inventory_disposal_orders', id, columns: 'id, warehouse_id, warehouse_name, disposal_no, status, total_value', entityName: '处置单' })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '处置单')
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(row.warehouse_id)) {
       throw new AppError('当前 PDA 设备绑定仓库与处置单仓库不一致，禁止跨仓报废', 403, 'PDA_WAREHOUSE_MISMATCH')
@@ -542,102 +521,34 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     if (conversion) throw new AppError('旧整单已签认处理来源，不可再独立执行，请沿各来源原业务处理', 409, 'DISPOSAL_ALREADY_CONVERTED')
     const rule = assertStatusAction('inventoryDisposal', 'dispose', row.status)
     const items = await lockScrapItems(conn, id)
-    await assertQtyPrecision(conn, items.map(item => ({ productId: item.product_id, qty: item.quantity, label: '报废数量' })))
+    const warehouseId = Number(row.warehouse_id)
+    // 只取当前纯成本，已有商品确无成本可按零留痕，缺少商品记录不能推断为零。
+    const productIds = [...new Set(items.map(item => Number(item.product_id)))].sort((a, b) => a - b)
+    const [costRows] = await conn.query(
+      `SELECT id, COALESCE(NULLIF(avg_cost, 0), NULLIF(cost_price, 0), 0) AS pure_unit_cost
+         FROM product_items WHERE id IN (?) ORDER BY id FOR SHARE`, [productIds])
+    const pureCostMap = new Map(costRows.map(r => [Number(r.id), Number(r.pure_unit_cost)]))
+    if (productIds.some(productId => !Number.isFinite(pureCostMap.get(productId)))) throw movementMismatch()
 
-    const { assertQtyScale } = require('../../utils/qtyPrecision')
-    const itemMap = new Map(items.map(it => [Number(it.id), it]))
-    const scansByItem = new Map()
-    const scanPrecisionChecks = []
-    for (const s of scans) {
-      const itemId = Number(s.itemId)
-      const item = itemMap.get(itemId)
-      if (!item) throw new AppError(`报废明细 #${itemId} 不属于本处置单`, 400)
-      const rawQty = Number(s.qty)
-      assertQtyScale(rawQty, '扫码报废数量')
-      if (!(rawQty > 0)) throw new AppError('扫码报废数量必须大于 0', 400)
-      scanPrecisionChecks.push({ productId: Number(item.product_id), qty: rawQty, label: '扫码报废数量' })
-      const list = scansByItem.get(itemId) || []
-      list.push({ containerId: Number(s.containerId), qty: roundQty(rawQty) })
-      scansByItem.set(itemId, list)
-    }
-    await assertQtyPrecision(conn, scanPrecisionChecks)
-    for (const item of items) {
-      const itemScans = scansByItem.get(Number(item.id)) || []
-      const scannedSum = roundQty(itemScans.reduce((acc, s) => acc + s.qty, 0))
-      const expected = roundQty(Number(item.quantity))
-      if (Math.abs(scannedSum - expected) > 1e-6) {
-        throw new AppError(`商品「${item.product_name}」扫码报废数量 ${scannedSum} 与审批数量 ${expected} 不一致`, 400, 'DISPOSAL_SCAN_QTY_MISMATCH')
-      }
-    }
-
-    // 统一加锁顺序：先按 product_id 升序取 inventory_stock 维度锁，再做容器扣减（与盘点提交同序，
-    // 防止与出库/上架的「先 stock 后容器」顺序相反造成 ABBA 死锁，见 containerEngine.lockStockDimension 注释）。
-    const lockProductIds = [...new Set(items.map(i => Number(i.product_id)))].sort((a, b) => a - b)
-    for (const productId of lockProductIds) {
-      await lockStockDimension(conn, productId, Number(row.warehouse_id))
-    }
-
-    // 读取报废执行时刻的纯不含税单位成本快照（永不回落 sale_price，专供会计 1901/1405 报废凭证使用）
-    const [costRows] = lockProductIds.length
-      ? await conn.query(
-        `SELECT id, COALESCE(NULLIF(avg_cost, 0), NULLIF(cost_price, 0), 0) AS pure_unit_cost
-           FROM product_items WHERE id IN (?) FOR SHARE`,
-        [lockProductIds],
-      )
-      : [[]]
-    const pureCostMap = new Map(costRows.map(r => [Number(r.id), Number(r.pure_unit_cost || 0)]))
-
-    let disposedValue = 0
+    const { byItem } = await deductOrderLines(conn, { warehouseId, items, scans, disposal: true })
+    const { scanInsertRows, labels } = scanEvidence({
+      id, items, byItem, operator, deviceId,
+      labelKey: (item, d) => `disposal_deduct_${id}_${d.containerId}`,
+    })
+    // 回执沿用审批单锁内快照。历史参考估值和执行时的纯成本分开保留。
+    const disposedValue = Number(row.total_value)
     const ledgerRows = []
-    const scanInsertRows = []
-    const printJobIds = []
+    const logs = []
     for (const item of items) {
       const { product_id, product_name, quantity, unit, unit_value, dispose_type } = item
-      const unitCostSnapshot = pureCostMap.get(Number(product_id)) ?? 0
-      const itemScans = scansByItem.get(Number(item.id)) || []
-      const beforeAfter = await deductFromSpecificContainers(conn, {
-        productId: product_id,
-        productName: product_name,
-        warehouseId: Number(row.warehouse_id),
-        allocations: itemScans,
-        respectReserved: true,
-      })
-      for (const d of beforeAfter.deducted) {
-        scanInsertRows.push([
-          id, Number(item.id), d.containerId, d.barcode, d.taken, d.remainingAfter,
-          deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
-        ])
-      }
-      if (Array.isArray(beforeAfter.deducted) && beforeAfter.deducted.some((d) => Number(d.remainingAfter) > 0)) {
-        const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
-        const printRes = await enqueueQtyChangedContainerLabels({
-          conn,
-          warehouseId: Number(row.warehouse_id),
-          createdBy: operator?.userId ?? null,
-          containers: beforeAfter.deducted
-            .filter((d) => Number(d.remainingAfter) > 0)
-            .map((d) => ({
-              containerId: d.containerId,
-              barcode: d.barcode,
-              containerType: d.containerType,
-              qty: d.remainingAfter,
-              productName: product_name,
-              requestPurpose: 'reprint',
-              jobUniqueKey: `disposal_deduct_${id}_${d.containerId}`,
-            })),
-        })
-        const createdPrintIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
-        if (createdPrintIds.length) printJobIds.push(...createdPrintIds)
-      }
-
+      const unitCostSnapshot = pureCostMap.get(Number(product_id))
+      const beforeAfter = byItem.get(Number(item.id))
       ledgerRows.push([id, row.disposal_no, product_id, item.product_code, product_name, unit,
         quantity, unit_value, unitCostSnapshot, Number(row.warehouse_id), row.warehouse_name,
         `${row.disposal_no} 报废`, operator.userId, operator.realName])
 
-      disposedValue += Number(quantity) * Number(unit_value)
-
       // 写库存变动日志（与盘点盘亏同口径，type=2 出库方向）
-      await writeInventoryLog(conn, {
+      logs.push({
         moveType: MOVE_TYPE.DISPOSAL,
         type: 2,
         productId: product_id,
@@ -658,15 +569,19 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
       })
     }
 
-    if (scanInsertRows.length) await conn.query(
+    const printJobIds = await enqueueFinalLabels(conn, warehouseId, operator, labels)
+    await writeOutboundItemLogs(conn, logs)
+    const [recorded] = await conn.query(
       `INSERT INTO inventory_disposal_scans
        (disposal_id, disposal_item_id, container_id, barcode, qty, remaining_after, device_id, scanned_by, scanned_by_name) VALUES ?`,
       [scanInsertRows],
     )
-    if (ledgerRows.length) await conn.query(
+    if (recorded.affectedRows !== scanInsertRows.length) throw movementMismatch()
+    const [scrapped] = await conn.query(
       `INSERT INTO disposal_scrapped
        (disposal_id, disposal_no, product_id, product_code, product_name, unit, quantity, unit_value, unit_cost_snapshot,
         warehouse_id, warehouse_name, remark, scrapped_by, scrapped_by_name) VALUES ?`, [ledgerRows])
+    if (scrapped.affectedRows !== ledgerRows.length) throw movementMismatch()
     await compareAndSetStatus(conn, {
       table: 'inventory_disposal_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '处置单',
     })
@@ -679,7 +594,7 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     await conn.commit()
     try {
       const { notifyFulfillment } = require('../fulfillment/fulfillment.refresh')
-      for (const pid of lockProductIds) {
+      for (const pid of productIds) {
         notifyFulfillment('stock', `${pid}:${Number(row.warehouse_id)}`)
       }
     } catch { /* 履约刷新不阻断已提交的报废回执 */ }

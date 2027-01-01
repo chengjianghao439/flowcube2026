@@ -75,6 +75,15 @@
 
 .dashboard-item { container-type: inline-size; }
 
+/* 窄卡图标只在标题行占位，让数值用满卡宽。报表中单独使用的磁贴保持原布局。 */
+@container (width < 600px) {
+  .dashboard-item .dashboard-stat > div:first-child { position: relative; }
+  .dashboard-item .dashboard-stat > div:first-child p:first-child { padding-right: 2.5rem; }
+  .dashboard-item .dashboard-stat-icon { position: absolute; top: 0; right: 0; }
+  .dashboard-item .dashboard-stat [data-value-size="medium"] { font-size: clamp(16px, 8.1cqi, 26px); }
+  .dashboard-item .dashboard-stat [data-value-size="long"] { font-size: clamp(14px, 6.6cqi, 26px); }
+}
+
 @container (min-width: 600px) {
   .dashboard-stat { flex-direction: row; align-items: center; gap: 1.5rem; }
   .dashboard-stat > div:first-child { flex: 1; align-items: center; }

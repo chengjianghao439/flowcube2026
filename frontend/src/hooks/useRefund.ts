@@ -62,6 +62,9 @@ function subscribe(listener: () => void) {
 function read(slot: string) {
   try { return localStorage.getItem(slot) } catch { return 'unavailable' }
 }
+function validVersion(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+}
 function parse(raw: string | null, action: Action): Pending[] | null {
   if (raw == null) return []
   try {
@@ -74,7 +77,7 @@ function parse(raw: string | null, action: Action): Pending[] | null {
         if (!/^refund-create-\d+-[a-z0-9]+$/.test(r.requestKey) || !/^[a-f0-9]{64}$/.test(r.target)
           || typeof r.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(r.fingerprint)) return null
       } else if (!/^refund-execute-\d+-[a-z0-9]+$/.test(r.requestKey) || !/^[1-9]\d*$/.test(r.target)
-        || !Number.isSafeInteger(Number(r.target)) || r.fingerprint !== r.target) return null
+        || !Number.isSafeInteger(Number(r.target)) || (r.fingerprint !== r.target && !validVersion(r.fingerprint))) return null
     }
     if (action === 'refund.order.create' && new Set(rows.map(r => r.requestKey)).size !== rows.length) return null
     return rows
@@ -93,15 +96,20 @@ function assertAccess(epoch: number, action: Action, creating = false) {
     throw new RefundGuardError('登录、权限或服务已变化，请重新打开退款单核对。')
   }
 }
-function rejected(e: unknown) {
+export function refundRejected(e: unknown) {
   if (!(e instanceof ApiClientError) || e.data?.uncertain === true) return false
   return e.status === 404 && e.code === 'REFUND_SALE_NOT_FOUND'
     || (e.status === 400 || e.status === 409) &&
-      ['REFUND_EXCEED_PAID', 'REFUND_ACCOUNT_REQUIRED', 'REFUND_ACCOUNT_INVALID', 'VALIDATION_ERROR'].includes(e.code ?? '')
+      [
+        'REFUND_EXCEED_PAID', 'REFUND_ACCOUNT_REQUIRED', 'REFUND_ACCOUNT_INVALID', 'VALIDATION_ERROR',
+        'REFUND_CONFIRMATION_CHANGED', 'REFUND_FUND_CONFLICT', 'REFUND_AMOUNT_REVIEW_REQUIRED',
+        'REFUND_SOURCE_MISMATCH', 'PAYMENT_PARTY_CONFLICT', 'PAYMENT_BALANCE_REVIEW_REQUIRED',
+        'CASH_LEGACY_PRECISION_REVIEW_REQUIRED', 'PAYMENT_STATEMENT_CHANGED',
+      ].includes(e.code ?? '')
 }
 
 function useRefundOperation<T extends number | CreateRefundParams>(
-  action: Action, isCurrent: () => boolean, onResolvedElsewhere?: (target: string) => void,
+  action: Action, isCurrent: () => boolean, onResolvedElsewhere?: (target: string) => void, expectedVersion?: string,
 ) {
   const qc = useQueryClient()
   const epoch = useRefundEpoch()
@@ -161,7 +169,9 @@ function useRefundOperation<T extends number | CreateRefundParams>(
       guard()
       let target = check?.target ?? '', fingerprint = ''
       if (typeof body === 'number') {
-        target = fingerprint = String(body)
+        if (!validVersion(expectedVersion)) throw new RefundGuardError('请先刷新退款单，核对出账信息。')
+        target = String(body)
+        fingerprint = expectedVersion
       } else if (body) {
         // 仅保存摘要，不保存原单号、账户、金额、客户或备注。
         const source = body.saleOrderId ?? body.saleOrderNo?.trim().normalize('NFKC').toUpperCase()
@@ -201,6 +211,10 @@ function useRefundOperation<T extends number | CreateRefundParams>(
         if (age < 0 || age >= OPERATION_RETENTION_MS - OPERATION_CLOCK_MARGIN_MS) {
           throw new RefundGuardError('已超出安全重试时限，请核对原退款单和资金流水。')
         }
+        // 旧版只有单据 ID，或当前单据已变化。原回执仍可查，不能用旧请求执行新内容。
+        if (!isCreate && old.fingerprint !== expectedVersion) {
+          throw new RefundGuardError('未查到原退款结果，当前内容与原确认不符。请核对原单和资金流水。')
+        }
         if (!body || retryTarget !== target) {
           setRetryTarget(target)
           throw new RefundGuardError('暂未查到退款结果。请稍后核对，也可确认原内容后重试同一笔退款。')
@@ -217,7 +231,7 @@ function useRefundOperation<T extends number | CreateRefundParams>(
       guard()
       let result: Result
       try {
-        result = typeof body === 'number' ? await executeRefundApi(body, record.requestKey, config)
+        result = typeof body === 'number' ? await executeRefundApi(body, record.requestKey, config, record.fingerprint)
           : await createRefundApi(body, record.requestKey, config)
         if (!Number.isSafeInteger(result?.id) || result.id <= 0 || typeof result.refundNo !== 'string' || !result.refundNo.trim()
           || !isCreate && String(result.id) !== target) {
@@ -226,7 +240,7 @@ function useRefundOperation<T extends number | CreateRefundParams>(
       } catch (e) {
         guard()
         // 仅首次明确业务拒绝可释放。再次提交被拒不能证明原请求已失败。
-        if (!old && rejected(e)) { save(rows); dismiss() }
+        if (!old && refundRejected(e)) { save(rows); dismiss() }
         throw e
       }
       save(rows.filter(r => r !== old))
@@ -252,8 +266,8 @@ function useRefundOperation<T extends number | CreateRefundParams>(
 
 export const useCreateRefund = (isCurrent: () => boolean, onResolvedElsewhere?: () => void) =>
   useRefundOperation<CreateRefundParams>('refund.order.create', isCurrent, onResolvedElsewhere)
-export const useExecuteRefund = (isCurrent: () => boolean, onResolvedElsewhere?: (target: string) => void) =>
-  useRefundOperation<number>('refund.execute', isCurrent, onResolvedElsewhere)
+export const useExecuteRefund = (isCurrent: () => boolean, expectedVersion?: string, onResolvedElsewhere?: (target: string) => void) =>
+  useRefundOperation<number>('refund.execute', isCurrent, onResolvedElsewhere, expectedVersion)
 export function useSubmitRefund() {
   const qc = useQueryClient()
   const epoch = useRefundEpoch()

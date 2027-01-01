@@ -1,3 +1,6 @@
+import { lazy, Suspense, useState } from 'react'
+import { Button } from '@/components/ui/button'
+import { formatQtyWithUnit } from '@/lib/unitSummary'
 import { approvalSource, approvalNavigationPath, pendingApprovalRowKey, pendingApprovalProgress, pendingApprovalTime, pendingApprovalAmountLabel, pendingApprovalAmount } from '@/lib/approvalBusiness'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -21,9 +24,15 @@ import {
 // 有界卡片内的滚动交给 WidgetShell 的 scrollBody；列表本身只管排布
 const scroll = 'space-y-1'
 
+const RiskDetails = lazy(() => import('./RiskDetails'))
+
 // —— 低库存预警（dashboard.view）——
 export function ListLowStock() {
   const { data, isLoading, error, refetch } = useLowStock(10)
+  const [expanded, setExpanded] = useState(false)
+  const rows = data?.list ?? []
+  const total = error ? 0 : data?.pagination.total ?? 0
+  const more = total > rows.length
   const { can } = usePermission()
   const canReplenish = can([PERMISSIONS.PROCUREMENT_PLAN_VIEW, PERMISSIONS.REPORT_VIEW])
   const navigate = useNavigate()
@@ -35,45 +44,33 @@ export function ListLowStock() {
   }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="低库存预警" icon={AlertTriangle} tone="danger" scrollBody
-      action={data && data.length > 0 ? <SoftStatusLabel label={`本卡 ${data.length} 项`} tone="danger" /> : undefined}>
-      {!data?.length ? <p className={EMPTY_HINT}>暂无低库存商品</p> : (
+      action={total > 0 ? <div className="flex items-center gap-2">
+        <SoftStatusLabel label={`共 ${total} 项`} tone="danger" />
+        {more && <Button type="button" variant="link" size="sm" className="h-7 p-0 text-xs" onClick={() => setExpanded(true)}>查看全部</Button>}
+      </div> : undefined}>
+      {expanded && <Suspense fallback={null}><RiskDetails kind="stock" onClose={() => setExpanded(false)} /></Suspense>}
+      {!rows.length ? <p className={EMPTY_HINT}>暂无低库存商品</p> : (
         <div className={scroll}>
           <p className="pb-2 text-xs leading-5 text-muted-foreground">
-            实物库存 ≤ 10，最多展示 20 项{canReplenish ? '；点击可直接进入补货建议。' : '。'}
+            按商品和仓库计项，库存 ≤ 10{more && `，显示前 ${rows.length} 项`}{canReplenish ? '。点击查看补货建议。' : '。'}
           </p>
-          {data.map((item, index) => (
-            canReplenish ? (
-              <button
-                key={`${item.id}-${item.warehouseName}-${index}`}
-                type="button"
-                onClick={() => openReplenishment(item.code, item.name)}
-                className="flex w-full flex-wrap items-center justify-between gap-2 dashboard-row-action border-b border-border px-1 py-3 text-left text-sm"
-              >
-                <div className="min-w-0 flex-1">
-                  <span className="font-medium text-foreground">{item.name}</span>
-                  <span className="mt-1 block text-xs text-muted-foreground">{item.code}</span>
-                </div>
-                <div className="flex shrink-0 flex-col items-end gap-1">
-                  <span className="text-xs text-muted-foreground">{item.warehouseName}</span>
-                  <SoftStatusLabel label={`${item.quantity} ${item.unit}`} tone="danger" />
-                </div>
-              </button>
-            ) : (
-              <div
-                key={`${item.id}-${item.warehouseName}-${index}`}
-                className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-border px-1 py-3 text-left text-sm"
-              >
-                <div className="min-w-0 flex-1">
-                  <span className="font-medium text-foreground">{item.name}</span>
-                  <span className="mt-1 block text-xs text-muted-foreground">{item.code}</span>
-                </div>
-                <div className="flex shrink-0 flex-col items-end gap-1">
-                  <span className="text-xs text-muted-foreground">{item.warehouseName}</span>
-                  <SoftStatusLabel label={`${item.quantity} ${item.unit}`} tone="danger" />
-                </div>
+          {rows.map(item => {
+            const key = `${item.id}-${item.warehouseId}`
+            const content = <>
+              <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                <span className="font-medium">{item.name}</span>
+                <span className="mt-1 block text-xs text-muted-foreground">{item.code}</span>
               </div>
-            )
-          ))}
+              <div className="flex max-w-full flex-col items-end gap-1">
+                <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{item.warehouseName}</span>
+                <SoftStatusLabel label={formatQtyWithUnit(item.quantity, item.unit)} tone="danger" />
+              </div>
+            </>
+            const style = 'flex w-full flex-wrap items-center justify-between gap-2 border-b border-border px-1 py-3 text-left text-sm'
+            return canReplenish
+              ? <button key={key} type="button" onClick={() => openReplenishment(item.code, item.name)} className={`dashboard-row-action ${style}`}>{content}</button>
+              : <div key={key} className={style}>{content}</div>
+          })}
         </div>
       )}
     </WidgetShell>

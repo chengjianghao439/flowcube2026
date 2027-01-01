@@ -12,7 +12,7 @@ function load(relative, deps) {
 }
 const scope = load('utils/warehouseScope.js', { '../config/db': {} })
 const statuses = { ACTIVE: 1, EMPTY: 2, PENDING_PUTAWAY: 4, VOID: 3 }
-function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates = false, inTransit = false, requested = true } = {}) {
+function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates = false, inTransit = false, requested = true, voidRows = 1, missingDimension = false } = {}) {
   const events = [], calls = []
   const task = { id: 21, task_no: 'IT-OWNED', warehouse_id: 8, status: 3, void_requested_at: requested ? new Date() : null }
   const verified = new Set()
@@ -37,9 +37,12 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
         return [Array.from(verified, container_id => ({ container_id, barcode: container.barcode }))]
       }
       if (sql.includes('transfer_order_id, has_transfer_history') && sql.includes('FROM inventory_containers')) return [[container]]
-      if (/^UPDATE/.test(sql.trim())) { events.push('write'); return [{ affectedRows: 1 }] }
+      if (/^UPDATE/.test(sql.trim())) {
+        events.push('write')
+        return [{ affectedRows: sql.includes('UPDATE inventory_containers') ? voidRows : 1 }]
+      }
       if (sql.includes('paid_amount')) return [[]]
-      if (sql.includes('SELECT DISTINCT product_id')) return [outsideCandidates ? [] : [{ product_id: 3, warehouse_id: warehouse }]]
+      if (sql.includes('SELECT DISTINCT product_id')) return [outsideCandidates || missingDimension ? [] : [{ product_id: 3, warehouse_id: warehouse }]]
       if (sql.includes('FROM product_items')) return [[{ id: 3, avg_cost: 0 }]]
       if (sql.includes('SUM(remaining_qty)')) return [[{ total_qty: 0 }]]
       if (sql.includes('inventory_containers') && sql.includes('status IN')) return [outsideCandidates ? [] : [container]]
@@ -49,8 +52,10 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
         assert.deepEqual(Array.from(params[0]), [11])
         return [transferred && /FOR SHARE|FOR UPDATE/.test(sql) ? [{ container_id: 11, ref_no: 'TR-OWNED' }] : []]
       }
-      if (sql.includes('sale_order_expected_bindings')) return [[{ qty: 0 }]]
-      if (sql.includes('SELECT quantity FROM inventory_stock')) return [[{ quantity: 10 }]]
+      if (sql.includes('sale_order_expected_bindings') || sql.includes('FROM stock_reservations')) {
+        assert.match(sql, /FOR UPDATE/i)
+        return [[]]
+      }
       if (sql.includes('SELECT DISTINCT purchase_order_id')) return [[{ purchase_order_id: 31 }]]
       if (sql.includes('FROM inbound_task_items')) return [[]]
       if (sql.includes('SELECT status FROM purchase_orders')) return [[{ status: 2 }]]
@@ -62,13 +67,29 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
     '../../utils/costBasis': require('../backend/src/utils/costBasis'),
     '../fulfillment/fulfillment.refresh': { async commitFulfillment() { events.push('commit') } },
     '../../engine/containerEngine': { CONTAINER_STATUS: statuses, async lockStockDimension() { events.push('dimension') }, async getStockProjection() { return { quantity: 10, reserved: 0 } }, async syncStockFromContainers() { events.push('sync'); return 0 } },
-    '../../engine/inventoryEngine': { MOVE_TYPE: { RECEIPT_VOID: 9 }, async writeInventoryLog() { events.push('log') } },
+    '../../engine/inventoryEngine': { MOVE_TYPE: { RECEIPT_VOID: 9 }, async writeStockMovementLogs(db, head, changes) {
+      assert.equal(db, conn)
+      assert.equal(head.moveType, 9)
+      assert.equal(head.refType, 'inbound_task')
+      assert.equal(head.beforeQty, 10)
+      assert.equal(head.afterQty, 0)
+      assert.deepEqual(Array.from(changes, c => [c.type, c.containerId, c.quantity]), [[3, 11, 10]])
+      events.push('log')
+    } },
     './inbound-tasks.helpers': { async assertPurchaseOrdersOpen() {}, async appendInboundEvent() { events.push('event') } },
     // Allocation/reopen policy has its own actual-module guard; this fixture isolates permanent transfer facts.
     './inbound-tasks.short-receipt': { async assertShortReceiptCanReopen() {} },
     '../../utils/statusTransition': { async lockStatusRow() { return task }, async compareAndSetStatus() { events.push('status') } },
     '../../constants/documentStatusRules': { assertStatusAction: () => ({ from: [3], to: 1 }) },
-    './inbound-tasks.settle': { async recomputePurchasePayable() { events.push('payable') } },
+    './inbound-tasks.settle': {
+      assertReceiptVoidUnpaid: require('../backend/src/modules/inbound-tasks/inbound-tasks.settle').assertReceiptVoidUnpaid,
+      async recomputePurchasePayable(db, poId, opts) {
+        assert.equal(db, conn)
+        assert.equal(poId, 31)
+        assert.equal(opts.forReceiptVoid, true)
+        events.push('payable')
+      },
+    },
     './inbound-tasks.query': { async findById(id, warehouseIds) { return { id, warehouseIds } } },
     '../print-jobs/print-jobs.service': { async voidPendingPrintJobsForContainers() { events.push('print') } },
   })
@@ -78,6 +99,18 @@ function assertNoInboundWrite(f) {
   for (const event of ['write', 'sync', 'log', 'status', 'payable', 'print', 'commit']) assert.ok(!f.events.includes(event), `拒绝前不得 ${event}`)
   assert.ok(f.events.includes('rollback'))
 }
+test('撤回收货发现未锁定维度或作废行数不符，回滚且不得冲应付、写流水或改打印任务', async () => {
+  const operator = { userId: 7 }
+  for (const opts of [{ missingDimension: true }, { voidRows: 0 }]) {
+    const f = inboundFixture(opts)
+    await f.service.verifyVoidContainer(21, { barcode: 'I11' }, operator, { scopeWarehouseIds: [8], pdaWarehouseId: 8 })
+    f.events.length = 0
+    await assert.rejects(f.service.voidReceipt(21, operator, [8], { pdaWarehouseId: 8 }),
+      { statusCode: 409, code: 'INBOUND_VOID_BOXES_CHANGED' })
+    assert.ok(f.events.includes('rollback'))
+    assert.ok(!f.events.some(e => ['sync', 'log', 'payable', 'status', 'print', 'commit'].includes(e)))
+  }
+})
 test('完成调入别仓的收货容器必须拒绝撤回，不能消除另一仓库存/原采购应付', async () => {
   const f = inboundFixture({ warehouse: 9 })
   await assert.rejects(f.service.voidReceipt(21, { userId: 7 }, [8]), error => error.statusCode === 409 && error.code === 'INBOUND_TASK_CONTAINER_MOVED_AWAY')
@@ -108,6 +141,7 @@ test('未调拨正常收货允许撤回，在途仍拒绝，任务越范围先�
   assert.equal(result.id, 21)
   assert.deepEqual(Array.from(result.warehouseIds), [8])
   assert.ok(normal.events.includes('payable')); assert.ok(normal.events.includes('commit'))
+  assert.deepEqual(normal.events.filter(e => ['sync', 'log'].includes(e)), ['sync', 'log'])
   const transit = inboundFixture({ inTransit: true })
   await assert.rejects(transit.service.voidReceipt(21, { userId: 7 }, [8]), error => error.statusCode === 409 && /调拨在途/.test(error.message))
   assertNoInboundWrite(transit)
@@ -448,6 +482,23 @@ test('待上架保留条码、收货号和数量，来源采购号按相同范�
   assert.equal(reads, 2)
 })
 
+// Node 22.13 的 SQLite 没有 isTransaction。直接开始并结束探测事务，遗留事务会拒绝嵌套 BEGIN。
+function assertSnapshotClosed(db) {
+  db.exec('BEGIN; ROLLBACK')
+  if ('isTransaction' in db) assert.equal(db.isTransaction, false)
+}
+
+test('快照连接若带着未结束的事务释放，探测必须失败且不能替它回滚', () => {
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('BEGIN')
+    assert.throws(() => assertSnapshotClosed(db), /within a transaction/)
+    db.exec('ROLLBACK')
+    assertSnapshotClosed(db)
+  } finally { db.close() }
+})
+
 // C7 从 A 整箱调到 B，仍保留来源 IT-13。C8 是巧合同 ID 的手工记录。IT-11 虽在 B，采购单在 A。
 function inboundRelatedReader(t, { oversize = false } = {}) {
   const { DatabaseSync } = require('node:sqlite')
@@ -485,7 +536,7 @@ function inboundRelatedReader(t, { oversize = false } = {}) {
     ALTER TABLE product_items ADD COLUMN barcode;
     ALTER TABLE product_items ADD COLUMN allow_decimal_qty;
     CREATE TABLE warehouse_locations(id,code,rack,warehouse_id,deleted_at);
-    CREATE TABLE warehouse_tasks(id,task_no);
+    CREATE TABLE warehouse_tasks(id,task_no,warehouse_id);
     CREATE TABLE sys_users(id,username,real_name);
     INSERT INTO warehouse_locations VALUES(51,'LOC-B','R-B',8,NULL);
     INSERT INTO inventory_containers VALUES
@@ -531,7 +582,24 @@ function inboundRelatedReader(t, { oversize = false } = {}) {
     './export.format': require('../backend/src/modules/export/export.format'),
   })
   const search = readModule('search/search.service', { '../products/productSearch': { PRODUCT_SEARCH_FIELDS: ['name'] } })
+  const snapshotPool = {
+    ...pool,
+    async getConnection() {
+      return {
+        async query(sql, params) {
+          if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') return []
+          if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') { db.exec('BEGIN'); return [] }
+          return pool.query(sql, params)
+        },
+        async commit() { db.exec('COMMIT') }, async rollback() { db.exec('ROLLBACK') },
+        release() { assertSnapshotClosed(db) },
+      }
+    },
+  }
   const inventory = readModule('inventory/inventory.service', {
+    '../../config/db': { pool: snapshotPool },
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
+    './inventory.place-lookup': require('../backend/src/modules/inventory/inventory.place-lookup'),
     '../racks/rack-bindings.service': { loadProductBindingsMap: async () => new Map(), resolveTarget: async () => ({ warehouseId: 8, rack: { id: 51, code: 'R-B' }, bindings: [] }) },
     '../locations/locations.service': { findByCode: async () => ({ id: 51, code: 'LOC-B', warehouseId: 8 }) },
   })

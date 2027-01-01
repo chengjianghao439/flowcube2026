@@ -502,3 +502,34 @@ test('启动时初始化下载目录但不枚举安装包或输出本地路径',
     assert.doesNotMatch(JSON.stringify(logs), /synthetic/)
   }
 })
+
+test('按编号清理的一次只读筛选计入 4 条语句上限，超时、空批和重入均不派发额外 SQL', async () => {
+  const { cleanupRetentionRows } = require('../backend/src/utils/retentionCleanup')
+  const calls = []
+  const selectIds = async size => {
+    calls.push(['select',size])
+    return Array.from({length:size}, (_,i) => i+1)
+  }
+  const remove = async (limit, ids) => {
+    assert.ok(ids?.length && ids.length <= 500)
+    assert.equal(limit, ids.length)
+    calls.push(['delete',ids[0],ids.at(-1)])
+    return [{affectedRows:ids.length}]
+  }
+  assert.equal(await cleanupRetentionRows(remove, { now:()=>0, selectIds }), 1500)
+  assert.deepEqual(calls, [['select',1500],['delete',1,500],['delete',501,1000],['delete',1001,1500]])
+  calls.length = 0
+  assert.equal(await cleanupRetentionRows(remove, { selectIds:() => [4,5], now:()=>0 }), 2)
+  assert.deepEqual(calls, [['delete',4,5]])
+  calls.length = 0
+  assert.equal(await cleanupRetentionRows(remove, { selectIds:()=>[] }), 0)
+  let now = 0
+  assert.equal(await cleanupRetentionRows(remove, { selectIds: async () => {
+    assert.equal(await cleanupRetentionRows(remove),0)
+    now = 500
+    return [4]
+  }, now:()=>now }),0)
+  assert.deepEqual(calls, [])
+  await assert.rejects(cleanupRetentionRows(remove, { selectIds: async () => { throw Error('scan failed') } }), /scan failed/)
+  assert.equal(await cleanupRetentionRows(remove, { selectIds: () => [5], now:()=>0 }),1)
+})

@@ -9,6 +9,7 @@ const base = path.join(__dirname, '../backend/src')
 function load(relative, deps, transform = source => source) {
   const filename = path.join(base, relative), module = { exports: {} }
   vm.runInNewContext(transform(fs.readFileSync(filename, 'utf8')), { module, require: name => {
+    if (name === '../../utils/creditAmounts') return require('../backend/src/utils/creditAmounts')
     if (Object.hasOwn(deps, name)) return deps[name]
     if(name==='node:crypto')return require('node:crypto')
     if(name==='../../utils/cashMoney')return require('../backend/src/utils/cashMoney')
@@ -22,7 +23,7 @@ const helperPath = path.join(base, 'utils/saleDocumentScope.js')
 const saleScope = fs.existsSync(helperPath) ? load('utils/saleDocumentScope.js', { './AppError': AppError, './warehouseScope': warehouseScope, './sqlIdentifier': require('../backend/src/utils/sqlIdentifier') }) : {}
 const copy = value => JSON.parse(JSON.stringify(value))
 const actor = { userId: 9, operatorId: 9, realName: '合成人员', operatorName: '合成人员', roleId: 2 }
-function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missingSale = false, periodClosed = false, paid = 100, owner = 9, zeroQuantity = false } = {}) {
+function fixture({ pending = [], lines = [1, 2], header = 1, replay = false, status = 1, missingSale = false, periodClosed = false, paid = 100, owner = 9, zeroQuantity = false } = {}) {
   const events = [], queries = []
   const sale = { id: 11, sale_order_id: 11, order_no: 'SO11', warehouse_id: header, customer_id: 3, customer_name: '合成客户', total_amount: 100, discount_amount: 0, credit_limit:10, paid_amount:paid, balance:100-paid, payment_record_id: 41, status: 1 }
   const refund = { id: 21, refund_no: 'RF21', sale_order_id: 11, sale_order_no: 'SO11', warehouse_id: header, customer_name: '合成客户', status, amount: 10, payment_record_id: 41, account_id: 1, refund_date: '2026-10-13' }
@@ -30,16 +31,21 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
   const db = {
     async beginTransaction() { events.push('begin') }, async commit() { events.push('commit') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
     async query(sql, params = []) {
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') { events.push('committed-read'); return [] }
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') { events.push('repeatable'); return [] }
+      if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') { events.push('snapshot'); return [] }
       queries.push({ sql, params: copy(params) })
       if (/COUNT\(\*\)/.test(sql)) return [[{ total: 1 }]]
+      // 销售单仅是范围子查询时，主表仍返回申请快照。
+      if (/^SELECT \* FROM sale_credit_overrides c /.test(sql)) return /AND 1=0/.test(sql) ? [[]] : [[credit]]
       if (/FROM sale_customers/.test(sql)) return [[{name:sale.customer_name,credit_limit:sale.credit_limit}]]
       if (/FROM sale_orders/.test(sql)) return [missingSale ? [] : [sale]]
       if (/FROM sale_order_items/.test(sql)) return [lines.map(warehouse_id => ({ warehouse_id, quantity: zeroQuantity ? 0 : 1 }))]
       if (/FROM finance_accounts/.test(sql)) return [[{ id: 1, is_active: 1, company_id: 1 }]]
-      if (/SELECT[\s\S]*FROM refund_orders/.test(sql)) return /status IN \(1, 2\)/.test(sql) ? [[]] : [[refund]]
+      if (/SELECT[\s\S]*FROM refund_orders/.test(sql)) return /status IN \(1, 2\)/.test(sql) ? [pending.map(amount => ({ amount }))] : [[refund]]
       if (/^\s*SELECT\b/.test(sql) && /FROM sale_credit_overrides/.test(sql)) return sql.includes('status IN') ? [[]] : [[credit]]
       if (/FROM reconciliation_statement_items/.test(sql)) return [[]]
-      if (/FROM payment_records/.test(sql)) return [[{ id: 41, payment_record_id: 41, order_no: 'SO11', total_amount:100, paid_amount:paid, balance:100-paid }]]
+      if (/FROM payment_records/.test(sql)) return [[{ id: 41, payment_record_id: 41, type: 2, order_id: 11, order_no: 'SO11', total_amount:100, paid_amount:paid, balance:100-paid }]]
       if (/^SELECT id FROM finance_period_backfills WHERE company_id=1 AND biz_type='refund' AND biz_id=\? AND status IN \(0,1\) LIMIT 1$/.test(sql)) {
         assert.deepEqual(copy(params), [21])
         return [[]]
@@ -60,6 +66,12 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
     return { from: [current], to: action === 'execute' ? 3 : 2 }
   } }
   const refundSvc = load('modules/refunds/refund-orders.service.js', {
+    '../../utils/dateRange': require('../backend/src/utils/dateRange'),
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
+    './refund-orders.proof': require('../backend/src/modules/refunds/refund-orders.proof'),
+    '../payments/advance-refund-proof': require('../backend/src/modules/payments/advance-refund-proof'),
+    '../payments/party-identity': require('../backend/src/modules/payments/party-identity'),
+    '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
     '../../config/db': { pool }, '../../utils/AppError': AppError,
     '../../utils/backendTime': { beijingTodayYmd: () => '2026-10-13' }, '../../utils/codeGenerator': { async generateDailyCode() { events.push('number'); return 'RF21' } },
     '../../utils/statusTransition': statusTransition, '../../constants/documentStatusRules': rules, '../../utils/requestContext': { getRequestId: () => null },
@@ -73,6 +85,7 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
   const creditPolicy = { ...require('../backend/src/modules/credit-overrides/credit-overrides.policy'),async orderBasis(){return 'synthetic-basis'},async loadActor(){return {...actor,warehouseIds:null,permissions:[],allowSelfApprove:false}} }
   const creditActions = load('modules/credit-overrides/credit-overrides.actions.js',{'../../config/db':{pool},'../../utils/AppError':AppError,'../../engine/approvalEngine':{},'../../utils/saleDocumentScope':saleScope,'../../utils/operationRequest':{},'./credit-overrides.policy':creditPolicy})
   const creditSvc = load('modules/credit-overrides/credit-overrides.service.js', {
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/codeGenerator': { async generateDailyCode() { events.push('number'); return 'CO31' } },
     '../../utils/creditExposure': { async getSaleCreditExposure(_conn, _customerId, _orderId, thisAmount) { return { used: 0, thisAmount } } }, '../sale/sale.contracts': { getNetOrderAmount: (total, discount) => total - discount, isApprovedOverrideApplicable: () => true },
     '../../constants/documentStatusRules': rules, '../../utils/statusTransition': statusTransition,
@@ -114,6 +127,31 @@ test('退款成功原键先核当前全SO范围，终态原键仍可回原结果
   await assert.rejects(revoked.refundSvc.execute(21, actor, [1], 'original-key'), denied)
   assert.ok(!revoked.events.includes('request')); noBusinessWrite(revoked)
 })
+test('退款创建同时提供原单编号和单号时不能静默忽略冲突，权限检查在来源提示之前', async () => {
+  const input = { saleOrderId: 11, saleOrderNo: 'SO12', amount: 1, accountId: 1 }
+  const scoped = fixture()
+  await assert.rejects(scoped.refundSvc.create(input, actor, [1]), denied)
+  noBusinessWrite(scoped)
+  const full = fixture()
+  await assert.rejects(full.refundSvc.create(input, actor, [1, 2]), { statusCode: 409, code: 'REFUND_SOURCE_MISMATCH' })
+  noBusinessWrite(full)
+  assert.equal((await full.refundSvc.create({ ...input, saleOrderNo: 'SO11' }, actor, [1, 2])).id, 21)
+})
+
+test('在途退款不得用合计掩盖单笔非分金额，范围拒绝优先且不生成单号', async () => {
+  const pending = ['0.0040', '0.0060']
+  const input = { saleOrderId: 11, amount: 99.99, accountId: 1 }
+  const scoped = fixture({ pending })
+  await assert.rejects(scoped.refundSvc.create(input, actor, [1]), denied)
+  noBusinessWrite(scoped)
+  const full = fixture({ pending })
+  await assert.rejects(full.refundSvc.create(input, actor, [1, 2]),
+    { statusCode: 409, code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+  noBusinessWrite(full)
+  const valid = fixture({ pending: ['0.0100'] })
+  assert.equal((await valid.refundSvc.create(input, actor, [1, 2])).id, 21)
+})
+
 test('退款金额上限保留，scope授权不能放开财务闸门', async () => {
   const amount = fixture({ lines: [1], paid: 5 })
   await assert.rejects(amount.refundSvc.create({ saleOrderId: 11, amount: 10, accountId: 1 }, actor, [1]), e => e.code === 'REFUND_EXCEED_PAID')
@@ -122,7 +160,8 @@ test('退款金额上限保留，scope授权不能放开财务闸门', async () 
 test('信用列表/COUNT共享SO整单谓词和参数，不先分页再裁剪；空scope拒绝全部', async () => {
   for (const scopeWarehouseIds of [[1, 2], [], null]) {
     const f = fixture()
-    await f.creditSvc.findAll({ keyword: '合成', startDate: '2026-10-01', endDate: '2026-10-13', scopeWarehouseIds })
+    const { list } = await f.creditSvc.findAll({ keyword: '合成', startDate: '2026-10-01', endDate: '2026-10-13', scopeWarehouseIds })
+    assert.deepEqual(copy(list.map(r => [r.overrideNo, r.usedCredit, r.overAmount])), scopeWarehouseIds?.length === 0 ? [] : [['CO31', 0, 90]])
     const qs = f.queries.filter(q => q.sql.includes('FROM sale_credit_overrides c'))
     assert.equal(qs.length, 2)
     if (scopeWarehouseIds === null) { assert.ok(qs.every(q => !q.sql.includes('scope_order'))); continue }
@@ -132,10 +171,22 @@ test('信用列表/COUNT共享SO整单谓词和参数，不先分页再裁剪；
     assert.deepEqual(qs[1].params.slice(-2), [scopeWarehouseIds, scopeWarehouseIds])
   }
 })
+test('退款详情固定整单权限时点，拒绝时回滚，追溯也显式声明隔离级别', async () => {
+  for (const trace of [false, true]) {
+    const f = fixture()
+    await assert.rejects(f.refundSvc.findById(21, [1], { trace }), denied)
+    assert.deepEqual(f.events, ['repeatable','snapshot','rollback','release'])
+    assert.ok(!f.queries.some(q => /FOR SHARE|FOR UPDATE|finance_account_transactions/.test(q.sql)))
+  }
+  const normal = fixture()
+  assert.equal((await normal.refundSvc.findById(21, [1,2])).id, 21)
+  assert.deepEqual(normal.events, ['repeatable','snapshot','commit','release'])
+})
 test('退款列表与COUNT共享整单仓谓词、日期绑定顺序，空/null范围维持合同', async () => {
   for (const scopeWarehouseIds of [[1, 2], [], null]) {
     const f = fixture()
     await f.refundSvc.findAll({ keyword: '合成', startDate: '2026-10-01', endDate: '2026-10-13', scopeWarehouseIds })
+    assert.deepEqual(f.events, ['repeatable','snapshot','commit','release'])
     const qs = f.queries.filter(q => q.sql.includes('FROM refund_orders ro'))
     assert.equal(qs.length, 2)
     if (scopeWarehouseIds === null) { assert.ok(qs.every(q => !q.sql.includes('scope_order'))); continue }
@@ -268,4 +319,39 @@ test('既有credit submit/cancel本人门、自批门未被scope修复替代', a
     await assert.rejects(action === 'reject' ? f.creditSvc.reject(31, { reason: '合成驳回' }, actor) : f.creditSvc.approve(31, actor), e => e.statusCode === 403)
     noBusinessWrite(f)
   }
+})
+
+test('放行申请详情、仓库校验和实例共用只读连接，拒绝时回滚且不查审批', async () => {
+  for (const allowed of [true, false]) {
+    const f = fixture()
+    f.pool.query = () => assert.fail('详情不能绕过只读快照')
+    const read = () => f.creditSvc.findById(31, allowed ? [1,2] : [1])
+    if (allowed) assert.equal((await read()).id, 31)
+    else await assert.rejects(read, denied)
+    assert.deepEqual(f.events, ['repeatable','snapshot', ...(allowed ? ['approval-read','commit'] : ['rollback']), 'release'])
+  }
+})
+
+test('放行列表同一快照读取分页，纯草稿仍核经办人权限，不读取审批任务', async () => {
+  const f = fixture()
+  f.pool.query = () => assert.fail('列表不能绕过只读快照')
+  const r = await f.creditSvc.findAll({ scopeWarehouseIds:[1,2], actorId: actor.userId })
+  assert.equal(r.list[0].canManage, false)
+  assert.equal(r.list[0].isSelfApproval, true)
+  assert.equal(r.list[0].canApprove, false)
+  assert.equal(r.list[0].currentTaskId, null)
+  assert.deepEqual(f.events, ['repeatable','snapshot','commit','release'])
+  assert.ok(!f.queries.some(q => q.sql.includes('approval_instance_tasks')))
+})
+
+test('异常退款过滤条件应在查询之前给出明确错误，避免无效筛选扩大结果', async () => {
+  const f = fixture()
+  for (const input of [{ keyword: ['A'] }, { saleOrderNo: ['SO11'] }, { status: [1] }, { status: '1.0' }, { status: 0 }, { status: NaN }]) {
+    await assert.rejects(f.refundSvc.findAll(input), { statusCode: 400, code: 'INVALID_REFUND_FILTER' })
+  }
+  for (const input of [{ startDate: '2026-02-29' }, { endDate: ['2026-10-01'] }, { startDate: '2026-10-12', endDate: '2026-10-01' }]) {
+    await assert.rejects(f.refundSvc.findAll(input), { statusCode: 400, code: 'INVALID_REFUND_DATE_RANGE' })
+  }
+  assert.deepEqual(f.events, [])
+  assert.deepEqual(f.queries, [])
 })

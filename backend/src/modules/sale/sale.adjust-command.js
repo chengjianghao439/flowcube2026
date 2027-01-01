@@ -16,14 +16,16 @@ const { appendSaleEvent } = require('./sale.events')
 const { pool } = require('../../config/db')
 const { assertInScope } = require('../../utils/warehouseScope')
 const AppError = require('../../utils/AppError')
+const { assertReservationLedger } = require('./sale.reservation-ledger')
 const { partialReleaseByProduct } = require('../../engine/reservationEngine')
-const { lockStockDimensions } = require('../../engine/containerEngine')
+const { lockAdjustmentStock, syncExpectedBindingsAfterRebuild } = require('./sale.adjustment-bindings')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')
 const { normalizeFixedSaleItems, originalSaleItems, sameSplitPrice } = require('./sale.shipping-quantity')
 const { assertFrozenAdjustment, CASH_POLICY } = require('./sale.ordinary-return-money')
 const { projectedAmounts } = require('./sale.frozen-amounts')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
+const { creditBalance } = require('../../utils/creditAmounts')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { SALE_STATUS } = require('../../constants/saleOrderStatus')
@@ -51,64 +53,15 @@ async function assertCreditForAdjustedOrder(conn, { orderRow, newTotal, frozenAm
   if (!cust || cust.credit_limit == null) return
   const used = await getCustomerCreditUsed(conn, orderRow.customer_id, { excludeSaleOrderId: id })
   const limit = Number(cust.credit_limit)
-  if (used + newNet <= limit) return
-  const overBy = Math.round((used + newNet - limit) * 100) / 100
+  const { willExceed, overAmount: overBy } = creditBalance(used, newNet, cust.credit_limit)
+  if (!willExceed) return
+  const excess = overBy.toFixed(4).replace(/(\.\d{2})00$/, '$1')
   throw new AppError(
-    `改单增额后超出客户授信额度（超出 ¥${overBy.toFixed(2)}），请先调高客户授信额度、回款释放额度，或释放占库回到草稿态后修改并申请超额放行`,
+    `改单增额后超出客户授信额度（超出 ¥${excess}），请先调高客户授信额度、回款释放额度，或释放占库回到草稿态后修改并申请超额放行`,
     409,
     'CREDIT_LIMIT_EXCEEDED',
     { creditLimit: limit, used, thisOrder: newNet, overBy },
   )
-}
-
-async function syncExpectedBindingsAfterRebuild(conn, orderId) {
-  const [preview] = await conn.query(
-    'SELECT product_id, warehouse_id FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL',
-    [orderId],
-  )
-  if (!preview.length) return
-  // 严格遵循全局锁序：先按 (product_id, warehouse_id) 升序锁 inventory_stock 维度，再按 id 锁在途绑定
-  recordLockAcquisition(conn, 'inventory', 'stock_dimension')
-  await lockStockDimensions(conn, preview)
-  const [bindings] = await conn.query(
-    'SELECT id, product_id, warehouse_id, qty FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL ORDER BY id FOR UPDATE',
-    [orderId],
-  )
-  if (!bindings.length) return
-  const [newItems] = await conn.query(
-    'SELECT id, product_id, warehouse_id FROM sale_order_items WHERE order_id = ? ORDER BY id',
-    [orderId],
-  )
-  const [activeReservations] = await conn.query(
-    `SELECT product_id, warehouse_id, COALESCE(SUM(qty), 0) AS qty
-       FROM stock_reservations
-      WHERE ref_type='sale_order' AND ref_id=? AND status=1
-      GROUP BY product_id, warehouse_id`,
-    [orderId],
-  )
-  const itemByKey = new Map(newItems.map(r => [`${Number(r.product_id)}:${Number(r.warehouse_id)}`, Number(r.id)]))
-  const remainingResByKey = new Map(activeReservations.map(r => [`${Number(r.product_id)}:${Number(r.warehouse_id)}`, round2(Number(r.qty))]))
-  for (const b of bindings) {
-    const key = `${Number(b.product_id)}:${Number(b.warehouse_id)}`
-    const newItemId = itemByKey.get(key)
-    if (newItemId) {
-      await conn.query('UPDATE sale_order_expected_bindings SET sale_order_item_id = ? WHERE id = ?', [newItemId, b.id])
-    } else {
-      const remRes = remainingResByKey.get(key) || 0
-      if (remRes <= 1e-6) {
-        await conn.query(
-          'UPDATE sale_order_expected_bindings SET released_at = NOW() WHERE id = ? AND released_at IS NULL',
-          [b.id],
-        )
-      } else {
-        const keep = round2(Math.min(Number(b.qty), remRes))
-        remainingResByKey.set(key, round2(remRes - keep))
-        if (keep < Number(b.qty) - 1e-6) {
-          await conn.query('UPDATE sale_order_expected_bindings SET qty = ? WHERE id = ?', [keep, b.id])
-        }
-      }
-    }
-  }
 }
 
 async function adjustReservedWithinTransaction(conn, {
@@ -155,26 +108,30 @@ async function adjustReservedWithinTransaction(conn, {
   assertDiscountWithinTotal(orderRow.discount_amount, total)
   await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
 
+  // 输入已按商品精度校验，数据库列为两位小数。每步累计与相减均恢复到百分位，
+  // 避免 1.01 - 1 等合法差值携带浮点尾数进入预占引擎。
   const oldReservedByKey = new Map()
   for (const r of oldItemRows) {
     const key = `${Number(r.product_id)}:${r.warehouse_id != null ? Number(r.warehouse_id) : Number(orderRow.warehouse_id)}`
-    oldReservedByKey.set(key, (oldReservedByKey.get(key) || 0) + (Number(r.reserved_qty) || 0))
+    oldReservedByKey.set(key, round2((oldReservedByKey.get(key) || 0) + (Number(r.reserved_qty) || 0)))
   }
   const newQtyByKey = new Map()
   for (const item of folded) {
     const whId = resolveLineWhId(item)
     const key = `${Number(item.productId)}:${whId}`
-    newQtyByKey.set(key, (newQtyByKey.get(key) || 0) + Number(item.quantity))
+    newQtyByKey.set(key, round2((newQtyByKey.get(key) || 0) + Number(item.quantity)))
   }
 
   const releaseDeltas = []
   for (const [key, oldReserved] of oldReservedByKey) {
     const newQty = newQtyByKey.get(key) || 0
     const keep = Math.min(oldReserved, newQty)
-    const release = Math.max(0, oldReserved - keep)
+    const release = Math.max(0, round2(oldReserved - keep))
     if (release > 0) releaseDeltas.push({ key, productId: Number(key.split(':')[0]), warehouseId: Number(key.split(':')[1]), release })
   }
   releaseDeltas.sort((a, b) => a.productId - b.productId || a.warehouseId - b.warehouseId)
+  const bindingPlan = await lockAdjustmentStock(conn, id,
+    releaseDeltas.map(d => ({ product_id: d.productId, warehouse_id: d.warehouseId })), { rebuild: !commercial })
   for (const d of releaseDeltas) {
     await partialReleaseByProduct(conn, {
       refType: 'sale_order', refId: id,
@@ -230,7 +187,7 @@ async function adjustReservedWithinTransaction(conn, {
         [insertRows],
       )
     }
-    await syncExpectedBindingsAfterRebuild(conn, id)
+    await syncExpectedBindingsAfterRebuild(conn, id, bindingPlan)
   }
 
   await restoreItemCommitments(conn, id, deliverySnapshot)
@@ -500,10 +457,7 @@ async function adjustSingleTaskWithinTransaction(conn, {
   await buildPricingEvents(conn, id, folded, operator)
 
   const preLockDims = allProductIds.map(pid => ({ product_id: pid, warehouse_id: taskWhId }))
-  if (preLockDims.length) {
-    recordLockAcquisition(conn, 'inventory', 'stock_dimension')
-    await lockStockDimensions(conn, preLockDims)
-  }
+  const bindingPlan = await lockAdjustmentStock(conn, id, preLockDims)
 
   const descriptors = []
   for (const pid of allProductIds) {
@@ -532,7 +486,7 @@ async function adjustSingleTaskWithinTransaction(conn, {
     if (descriptor) descriptors.push(descriptor)
   }
 
-  await syncExpectedBindingsAfterRebuild(conn, id)
+  await syncExpectedBindingsAfterRebuild(conn, id, bindingPlan)
   await conn.query(
     `UPDATE sale_order_items soi SET reserved_qty = COALESCE(soi.shipped_qty, 0) + (
        SELECT COALESCE(SUM(sr.qty), 0) FROM stock_reservations sr
@@ -653,7 +607,9 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
   commercialStore.assertModel(orderRow, { commercialModel, expectedRevision, expectedEditFingerprint }, { allowEdit: true })
   commercialStore.assertRequestKey(commercialModel || orderRow.commercial_model, requestKey)
-  const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?', [id])
+  const [authRows] = await conn.query(
+    'SELECT product_id, warehouse_id, reserved_qty, shipped_qty FROM sale_order_items WHERE order_id=?', [id],
+  )
   for (const r of authRows) assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
   const action = operationAction('adjust', id, { ...orderRow, commercial_model: commercialModel || orderRow.commercial_model })
   const { operator: _operator, requestKey: _requestKey, scopeWarehouseIds: _scope, approvedByPdaRequest: _approvedFlag, ...intent } = input
@@ -723,6 +679,8 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   })
   items = hydrated.items
   assertNoDuplicateSaleItemLines(items, orderRow.warehouse_id)
+  // 新明细须先通过仓域和重复行校验。单头仍在锁内，在重建、增减预占前复核原单账本。
+  await assertReservationLedger(conn, orderRow, authRows, { checkRemovedReturns: targetTaskId != null })
   if (targetTaskId != null && !commercial) {
     return await adjustSingleTaskWithinTransaction(conn, {
       orderRow,
@@ -821,7 +779,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   const oldQtyByProduct = new Map()
   for (const r of oldItemRows) {
     const pid = Number(r.product_id)
-    oldQtyByProduct.set(pid, (oldQtyByProduct.get(pid) || 0) + Number(r.quantity))
+    oldQtyByProduct.set(pid, round2((oldQtyByProduct.get(pid) || 0) + Number(r.quantity)))
   }
   const executionWarehouseId = Number(oldItemRows.find(r => r.warehouse_id != null)?.warehouse_id ?? orderRow.warehouse_id)
   if (commercial && folded.some(item => Number(item.warehouseId) !== executionWarehouseId)) throw new AppError('执行期改单须保持原发货仓库', 400, 'SALE_ADJUSTMENT_WAREHOUSE_READ_ONLY')
@@ -829,7 +787,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
   const productMeta = new Map()
   for (const item of folded) {
     const pid = Number(item.productId)
-    newQtyByProduct.set(pid, (newQtyByProduct.get(pid) || 0) + Number(item.quantity))
+    newQtyByProduct.set(pid, round2((newQtyByProduct.get(pid) || 0) + Number(item.quantity)))
     if (!productMeta.has(pid)) {
       productMeta.set(pid, {
         productCode: item.productCode, productName: item.productName, unit: item.unit,
@@ -872,20 +830,8 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
 
   const allProductIds = [...new Set([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()])]
     .sort((a, b) => Number(a) - Number(b))
-  const [bindingDims] = !commercial
-    ? await conn.query(
-      'SELECT product_id, warehouse_id FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL',
-      [id],
-    )
-    : [[]]
-  const preLockDims = [
-    ...allProductIds.map(pid => ({ product_id: pid, warehouse_id: Number(keptWarehouseId) })),
-    ...(bindingDims || []),
-  ]
-  if (preLockDims.length) {
-    recordLockAcquisition(conn, 'inventory', 'stock_dimension')
-    await lockStockDimensions(conn, preLockDims)
-  }
+  const bindingPlan = await lockAdjustmentStock(conn, id,
+    allProductIds.map(pid => ({ product_id: pid, warehouse_id: Number(keptWarehouseId) })), { rebuild: !commercial })
   const descriptors = []
   for (const pid of allProductIds) {
     const oldQty = oldQtyByProduct.get(pid) || 0
@@ -918,7 +864,7 @@ async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransac
     })
     if (descriptor) descriptors.push(descriptor)
   }
-  if (!commercial) await syncExpectedBindingsAfterRebuild(conn, id)
+  if (!commercial) await syncExpectedBindingsAfterRebuild(conn, id, bindingPlan)
 
   await conn.query(
     `UPDATE sale_order_items soi SET reserved_qty = (

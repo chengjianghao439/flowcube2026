@@ -39,10 +39,6 @@ const ALLOWLIST = new Map([
     '每仓独立重算 ABC、创建盘点任务并记录失败，允许其余仓库继续调度'],
   ['backend/src/modules/customers/customers.service.js::for (const check of checks) {',
     '固定的多条引用校验 SQL（每条查一张表），不是按行遍历'],
-  ['backend/src/modules/products/products.service.js::for (const [, sql] of checks) {',
-    '同上：固定校验清单'],
-  ['backend/src/modules/products/products.quantity-policy.js::for (const [label, sql] of CHECKS) {',
-    '商品更新事务内，单一商品的固定 21 项依赖存在性校验；各 SQL 按商品 ID 限定并 LIMIT 1，不按业务行数查询'],
   ['backend/src/modules/suppliers/suppliers.service.js::for (const check of checks) {',
     '同上：固定校验清单'],
   ['backend/src/modules/warehouses/warehouses.service.js::for (const sql of checks) {',
@@ -127,7 +123,7 @@ function main() {
   assert.deepEqual(stale, [],
     `这些白名单条目已不再命中（代码已批量改写或删除），必须从清单里删掉：${stale.join(' | ')}`)
 
-  console.log(`扫描后端源码 ${files.length} 个文件，只读路径逐行查询 ${scanned} 处（全部在白名单内）`)
+  console.log(`扫描后端源码 ${files.length} 个文件，只读路径逐行查询 ${scanned} 处（白名单外 ${problems.length} 处）`)
 
   if (problems.length) {
     console.error('\n只读路径 N+1 违规：')

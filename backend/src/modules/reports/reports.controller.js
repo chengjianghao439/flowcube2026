@@ -1,6 +1,7 @@
 const svc = require('./reports.service')
 const AppError = require('../../utils/AppError')
 const { PERMISSIONS } = require('../../constants/permissions')
+const { requestWarehouseScope } = require('../../utils/warehouseScope')
 const { successResponse } = require('../../utils/response')
 
 const parseQuery = (q) => ({ startDate: q.startDate || null, endDate: q.endDate || null })
@@ -22,28 +23,39 @@ const parseReconciliationQuery = (q) => ({
   pageSize: q.pageSize ?? 20,
 })
 
-const purchase = async(req,res,next)=>{ try{return successResponse(res,await svc.purchaseStats({...parseQuery(req.query), scopeWarehouseIds: req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
-const sale = async(req,res,next)=>{ try{return successResponse(res,await svc.saleStats({...parseQuery(req.query), scopeWarehouseIds: req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
-const inventory = async(req,res,next)=>{ try{return successResponse(res,await svc.inventoryStats({...parseQuery(req.query), scopeWarehouseIds: req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
-const pdaPerformance = async(req,res,next)=>{ try{return successResponse(res,await svc.pdaPerformance(req.user?.warehouseIds??null),'查询成功')}catch(e){next(e)} }
-const wavePerformance = async(req,res,next)=>{ try{return successResponse(res,await svc.wavePerformance({...parseQuery(req.query), scopeWarehouseIds: req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
-const warehouseOps = async(req,res,next)=>{ try{return successResponse(res,await svc.warehouseOps(req.user?.warehouseIds??null),'查询成功')}catch(e){next(e)} }
-const roleWorkbench = async(req,res,next)=>{ try{return successResponse(res,await svc.roleWorkbench(req.user?.warehouseIds??null,req.query),'查询成功')}catch(e){next(e)} }
-const reconciliation = async(req,res,next)=>{ try{return successResponse(res,await svc.reconciliationReport({...parseReconciliationQuery(req.query), scopeWarehouseIds: req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
-const avgCostReconciliation = async(req,res,next)=>{ try{return successResponse(res,await svc.avgCostReconciliation({ scopeWarehouseIds: req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const profitAnalysis = async(req,res,next)=>{ try{return successResponse(res,await svc.profitAnalysis({...parseQuery(req.query), scopeWarehouseIds: req.user?.warehouseIds??null}),'查询成功')}catch(e){next(e)} }
-const kpi = async(req,res,next)=>{ try{return successResponse(res,await svc.kpiMetrics({ period: req.query.period || null, offsetPeriods: req.query.offset ? Number(req.query.offset) : -1, months: req.query.months ?? 12, scopeWarehouseIds: req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const purchasePriceTrend = async(req,res,next)=>{ try{return successResponse(res,await svc.purchasePriceTrend({ productId: req.query.productId || null, ...parseQuery(req.query), scopeWarehouseIds: req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const saleTrade = async (req, res, next) => {
-  try {
-    return successResponse(res, await svc.querySaleTrade({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }), '查询成功')
-  } catch (e) { next(e) }
+// 统一从认证上下文取得可查仓库。请求参数只能筛选，不能扩大服务端范围。
+function report(read) {
+  return async (req, res, next) => {
+    try {
+      const data = await read(requestWarehouseScope(req), req.query, req)
+      return successResponse(res, data, '查询成功')
+    } catch (error) { next(error) }
+  }
 }
-const purchaseTrade = async (req, res, next) => {
-  try {
-    return successResponse(res, await svc.queryPurchaseTrade({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }), '查询成功')
-  } catch (e) { next(e) }
-}
+
+const purchase = report((scopeWarehouseIds, q) => svc.purchaseStats({ ...parseQuery(q), scopeWarehouseIds }))
+const sale = report((scopeWarehouseIds, q) => svc.saleStats({ ...parseQuery(q), scopeWarehouseIds }))
+const inventory = report((scopeWarehouseIds, q) => svc.inventoryStats({ ...parseQuery(q), scopeWarehouseIds }))
+const pdaPerformance = report(scope => svc.pdaPerformance(scope))
+const wavePerformance = report((scopeWarehouseIds, q) => svc.wavePerformance({ ...parseQuery(q), scopeWarehouseIds }))
+const warehouseOps = report(scope => svc.warehouseOps(scope))
+const roleWorkbench = report((scope, q) => svc.roleWorkbench(scope, { batchPage: q.batchPage, batchSize: q.batchSize }))
+const reconciliation = report((scopeWarehouseIds, q) =>
+  svc.reconciliationReport({ ...parseReconciliationQuery(q), scopeWarehouseIds }))
+const avgCostReconciliation = report((scopeWarehouseIds, _query, req) => svc.avgCostReconciliation({
+  scopeWarehouseIds,
+  includeReserved: require('../../middleware/auth').hasPermission(req, PERMISSIONS.INVENTORY_VIEW),
+  reviewer: require('../inventory/inventory.reconciliation').reviewerOf(req),
+}))
+const profitAnalysis = report((scopeWarehouseIds, q) => svc.profitAnalysis({ ...parseQuery(q), scopeWarehouseIds }))
+const kpi = report((scopeWarehouseIds, q) => svc.kpiMetrics({
+  period: q.period || null, offsetPeriods: q.offset ? Number(q.offset) : -1, months: q.months ?? 12, scopeWarehouseIds,
+}))
+const purchasePriceTrend = report((scopeWarehouseIds, q) =>
+  svc.purchasePriceTrend({ productId: q.productId || null, ...parseQuery(q), scopeWarehouseIds }))
+const saleTrade = report((scopeWarehouseIds, q) => svc.querySaleTrade({ ...q, scopeWarehouseIds }))
+const purchaseTrade = report((scopeWarehouseIds, q) => svc.queryPurchaseTrade({ ...q, scopeWarehouseIds }))
+
 const customerProfile = async (req, res, next) => {
   try {
     const isSuper = Number(req.user?.roleId) === 1
@@ -52,7 +64,7 @@ const customerProfile = async (req, res, next) => {
       throw new AppError('当前账号缺少客户查看权限', 403, 'FORBIDDEN')
     }
     return successResponse(res, await svc.getCustomerProfile(Number(req.params.id), {
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: requestWarehouseScope(req),
       permissions: perms,
       isSuper,
     }), '查询成功')
@@ -66,7 +78,7 @@ const supplierProfile = async (req, res, next) => {
       throw new AppError('当前账号缺少供应商查看权限', 403, 'FORBIDDEN')
     }
     return successResponse(res, await svc.getSupplierProfile(Number(req.params.id), {
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: requestWarehouseScope(req),
       permissions: perms,
       isSuper,
     }), '查询成功')

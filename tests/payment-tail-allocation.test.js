@@ -18,7 +18,12 @@ function service(skipLedgerCheck = false) {
     '../../utils/decimalMoney': money,
     '../../utils/cashMoney': cash,
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
-    './party-identity': { assertAllocationParty: async () => {}, resolveReceiptParty: never },
+    './advance-refund-proof': require('../backend/src/modules/payments/advance-refund-proof'),
+    './payment-balances': require('../backend/src/modules/payments/payment-balances'),
+    './party-identity': require('../backend/src/modules/payments/party-identity'),
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
+    './payment-intent': require('../backend/src/modules/payments/payment-intent'),
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     '../../config/db': { pool: { getConnection: never, query: never } },
     '../../utils/AppError': AppError,
     '../../utils/codeGenerator': { generateDailyCode: never },
@@ -47,7 +52,7 @@ function fixture(balances, total, existingEntries = []) {
     id: i + 1, type: 2, order_no: `AR-${i + 1}`, party_name: 'synthetic party',
     total_amount: balance, paid_amount: '0.0000', balance, status: 1,
   }]))
-  const receipt = { id: 91, receipt_no: 'RC-TAIL', type: 2, party_name: 'synthetic party', amount: total, settled_amount: '0.0000', payment_date: '2026-10-14' }
+  const receipt = { id: 91, receipt_no: 'RC-TAIL', type: 2, party_name: 'synthetic party', amount: total, settled_amount: '0.0000', balance: total, status: 1, payment_date: '2026-10-14' }
   const entries = []
   let settled, directIds, lockedIds, membershipChecked = false
   const conn = { query: async (sql, args) => {
@@ -56,10 +61,11 @@ function fixture(balances, total, existingEntries = []) {
       assert.ok(directIds.every(id => records.has(id)))
       return [[]]
     }
-    if (sql === 'SELECT id FROM payment_records FORCE INDEX (PRIMARY) WHERE id IN (?) ORDER BY id FOR UPDATE') {
+    if (sql.includes('FROM payment_records FORCE INDEX (PRIMARY) WHERE id IN (?) ORDER BY id FOR UPDATE')) {
+      assert.match(sql, /SELECT id,type,order_id,order_no,party_name,total_amount,paid_amount,balance,status,confirm_status,settlement_type/)
       lockedIds = Array.from(args[0])
       assert.deepEqual(lockedIds, [...new Set(directIds)].sort((a, b) => a - b))
-      return [lockedIds.map(id => ({ id }))]
+      return [lockedIds.map(id => ({ ...records.get(id) }))]
     }
     if (sql === 'SELECT statement_id FROM reconciliation_statement_items WHERE record_id IN (?) ORDER BY record_id FOR SHARE') {
       assert.ok(lockedIds)
@@ -67,16 +73,20 @@ function fixture(balances, total, existingEntries = []) {
       membershipChecked = true
       return [[]]
     }
-    if (sql.startsWith('SELECT * FROM payment_records')) {
-      assert.ok(membershipChecked && lockedIds.includes(args[0]))
-      return [[{ ...records.get(args[0]) }]]
+    if (sql.includes('FROM payment_records pr')) {
+      assert.ok(membershipChecked)
+      assert.deepEqual(Array.from(args[0]), lockedIds)
+      assert.equal(Number(args[1]), receipt.type)
+      return [lockedIds.map(id => ({ id, party_id: records.get(id).party_id, source_party_id: records.get(id).source_party_id }))]
     }
+    if (sql.includes('FROM payment_records')) assert.fail('已预锁的账款不能在循环内重读')
     if (sql.startsWith('SELECT id, record_id, statement_id, amount FROM payment_entries')) {
       assert.equal(args[0], receipt.id)
       assert.match(sql, /ORDER BY id FOR SHARE$/)
       return [existingEntries]
     }
     if (sql.startsWith('UPDATE payment_records')) {
+      assert.ok(membershipChecked && lockedIds.includes(args[3]))
       Object.assign(records.get(args[3]), { paid_amount: args[0], balance: args[1], status: args[2] }); return [{}]
     }
     if (sql.includes('INSERT INTO payment_entries')) { entries.push(args); return [{ insertId: entries.length }] }
@@ -143,6 +153,39 @@ test('monthly direct allocation keeps pre-existing validation errors', async () 
   }
 })
 
+test('原汇款金额、状态及余量不一致时不能用核销结果覆盖差额', async () => {
+  for (const changed of [
+    { balance: '19.99' }, { balance: '20.01' }, { status: 2 },
+    { settled_amount: '-0.01', balance: '20.01' },
+    { settled_amount: '20.01', balance: '-0.01', status: 3 },
+  ]) {
+    const f = fixture(['10.0000'], '20.0000')
+    Object.assign(f.receipt, changed)
+    await assert.rejects(service().applyAllocations(f.conn, f.receipt, [{ recordId: 1, amount: 0.01 }], {}),
+      { statusCode: 409, code: 'RECEIPT_BALANCE_REVIEW_REQUIRED' })
+    assert.equal(f.entries.length, 0)
+    assert.equal(f.settled(), undefined)
+  }
+})
+
+test('一批核销内重复分配同一笔时按剩余金额校验，不能重复扣减', async () => {
+  const f = fixture(['10.0000'], '20.0000')
+  const allocations = [{ recordId: 1, amount: 6 }, { recordId: 1, amount: 4.01 }]
+  await assert.rejects(service().applyAllocations(f.conn, f.receipt, allocations, {}), /超出其余额/)
+  assert.equal(f.settled(), undefined)
+})
+
+test('批量归属逐笔检查，第二笔原单冲突时拒绝整个批次', async () => {
+  const f = fixture(['10.0000', '10.0000'], '20.0000')
+  f.receipt.party_id = 3
+  Object.assign(f.records.get(1), { party_id: 3 })
+  Object.assign(f.records.get(2), { party_id: 3, source_party_id: 4 })
+  const allocations = [{ recordId: 1, amount: 6 }, { recordId: 2, amount: 4.01 }]
+  await assert.rejects(service().applyAllocations(f.conn, f.receipt, allocations, {}),
+    { statusCode: 409, code: 'PAYMENT_PARTY_CONFLICT' })
+  assert.equal(f.entries.length, 0)
+})
+
 test('actual allocation sums original .1/.2/.01 exact cent values to .31', async () => {
   const balances=['0.1000','0.2000','0.0100'],f=fixture(balances,'0.3100')
   const result=await service().applyAllocations(f.conn,f.receipt,balances.map((b,i)=>({recordId:i+1,amount:Number(b)})).reverse(),{})
@@ -195,8 +238,11 @@ function statementService(parts, { status = 2 } = {}) {
   const queries = [], updates = []
   const conn = { query: async (sql, args = []) => {
     queries.push({ sql, args })
-    if (sql.startsWith('SELECT s.*')) return [[{ ...row, real_total: money.moneyText(total), real_paid: money.moneyText(paid) }]]
-    if (sql.startsWith('SELECT COUNT(*)')) return [[{ total: 1 }]]
+    if (sql.startsWith('WITH scoped AS')) {
+      assert.match(sql, /LIMIT \? OFFSET \?[\s\S]+FROM candidates c/)
+      assert.deepEqual(Array.from(args), [20, 0])
+      return [[{ ...row, row_count: 1, matched_item_count: parts.length, real_total: money.moneyText(total), real_paid: money.moneyText(paid) }]]
+    }
     if (sql.startsWith('SELECT * FROM reconciliation_statements')) return [[{ ...row }]]
     if (sql.startsWith('SELECT i.record_id') || sql.startsWith('SELECT r.total_amount')) return [parts.map((r, i) => ({ ...r, record_id: i + 1 }))]
     if (sql.includes('COALESCE(SUM(r.total_amount)')) return [[{ total: money.moneyText(total), paid: money.moneyText(paid) }]]
@@ -206,6 +252,7 @@ function statementService(parts, { status = 2 } = {}) {
   } }
   const file = path.resolve(__dirname, '../backend/src/modules/payments/reconciliation-statements.service.js')
   const deps = {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
     '../../utils/cashMoney': cash, '../../utils/decimalMoney': money, '../../config/db': { pool: conn },
     '../../utils/AppError': AppError, '../../utils/codeGenerator': {}, '../../constants/settlementType': {},
     '../../utils/pagination': { normalizePagination: () => ({ page: 1, pageSize: 20, offset: 0 }) },
@@ -216,7 +263,8 @@ function statementService(parts, { status = 2 } = {}) {
   if (process.env.STATEMENT_CASH_MUTANT === 'float_detail_sum') source = source.replace('const realTotal = items.reduce((a, x) => a + moneyUnits(x.total_amount ?? 0), 0n)', 'const realTotal = moneyUnits(items.reduce((a, x) => a + Number(x.total_amount || 0), 0))')
   const module = { exports: {} }
   vm.runInNewContext(source, { module, require: name => { assert.ok(Object.hasOwn(deps, name), name); return deps[name] } }, { filename: file })
-  return { api: module.exports, conn, queries, updates }
+  const snapshot = require('./helpers/readSnapshotFixture').attachReadSnapshot(conn)
+  return { api: module.exports, conn, queries, updates, snapshot }
 }
 for (const [label, parts, expected] of [
   ['.30 minus .10', [{ total_amount: '0.3000', paid_amount: '0.1000', balance: '0.2000' }], .2],
@@ -225,7 +273,11 @@ for (const [label, parts, expected] of [
 ]) test('real statement list/detail/refresh preserves exact projection: ' + label, async () => {
   for (const status of [1, 2]) {
     const f = statementService(parts, { status })
-    const list = (await f.api.findAll()).list[0], detail = await f.api.findById(7)
+    const page = await f.api.findAll()
+    assert.equal(f.queries.length, 1)
+    assert.equal(page.pagination.total, 1)
+    const list = page.list[0], detail = await f.api.findById(7)
+    f.snapshot.assertRead()
     assert.equal(list.balance, expected); assert.equal(detail.balance, expected)
     assert.equal(detail.status, status); assert.equal(list.status, status)
     if (label === 'stored subcent remains raw') assert.throws(() => cash.cashCents(detail.balance), e => e.code === 'CASH_PRECISION_INVALID')
@@ -380,4 +432,25 @@ test('完批改归 核销保留已确认分录，超额回执隔离且同收款�
   assert.deepEqual(multi.posted.map(movement => movement.id), [6])
   const otherWithNoProof = await read(2, 4, undefined, false)
   assert.deepEqual(otherWithNoProof.map(batch => batch.issue?.id), [4, 4])
+})
+
+test('历史多笔混合核销按当时的展开顺序、分配额和已知目标核对，不能仅凭合计认作原操作', () => {
+  const { settlementIntent } = require('../backend/src/modules/payments/payment-intent')
+  const applied = [
+    { recordId: 1, amount: 2.22 }, { recordId: 2, amount: 1, statementId: 8 },
+    { recordId: 3, amount: 0.01, statementId: 8 }, { recordId: 4, amount: 1.1 },
+  ]
+  const original = [
+    { recordId: 1, amount: 2.22 }, { statementId: 8, amount: 1.01 },
+    { statementId: 9, amount: 1.1, itemAllocations: [{ recordId: 4, amount: 1.1 }] },
+  ]
+  const check = (allocations, results = applied) => settlementIntent({ allocations }).matchesLegacy(null, { resource_id: 45, responseData: { id: 45, applied: results } })
+  assert.equal(check(original), true)
+  assert.equal(check([{ recordId: 5, amount: 2.22 }, ...original.slice(1)]), false)
+  assert.equal(check([original[0], { statementId: 7, amount: 1.01 }, original[2]]), false)
+  assert.equal(check([original[0], original[1], { ...original[2], itemAllocations: [{ recordId: 7, amount: 1.1 }] }]), false)
+  assert.equal(check([{ ...original[0], amount: 2.21 }, { ...original[1], amount: 1.02 }, original[2]]), false)
+  assert.equal(check(original, [...applied, { recordId: 5, amount: 0 }]), false)
+  assert.equal(check(original, [null]), false)
+  assert.equal(check(original, [{ recordId: 1, amount: '缺失' }]), false)
 })

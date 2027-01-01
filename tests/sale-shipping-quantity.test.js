@@ -125,3 +125,20 @@ test('同一商品多仓换仓按原报价分别保留来源，同价独立行�
   assert.deepEqual(result.map(item => JSON.parse(item.splitPriceOrigin)?.sourceItemId ?? null), [11, null, 10, null])
   assert.deepEqual(result.map(item => item.unitPrice), inputs.map(item => item.unitPrice))
 })
+
+test('本次派发只汇总所选商品仓，包含同仓已派未出的所有物理行，按商品和仓库取锁', () => {
+  const { dispatchPhysicalNeeds } = require('../backend/src/modules/sale/sale.shipping-quantity')
+  const row = (product_id, warehouse_id, dispatched_qty, shipped_qty) => ({ product_id, warehouse_id, dispatched_qty, shipped_qty })
+  const part = (productId, quantity) => ({ productId, productName: '货' + productId, quantity })
+  const pending = [row(8, null, '1.25', '1.10'), row(8, 7, '0.10', '0'), row(8, 4, 5, 4),
+    row(3, 7, 6, 6), row(8, 2, 99, 0), row(11, 7, 99, 0)]
+  const groups = [
+    { warehouseId: 7, items: [part(8, 0.15), part(3, 0.01), part(8, 0.10)] },
+    { warehouseId: 4, items: [part(8, 0.25)] },
+  ]
+  assert.deepEqual(dispatchPhysicalNeeds(pending, groups, 7), [
+    { productId: 3, productName: '货3', warehouseId: 7, qty: 0.01 },
+    { productId: 8, productName: '货8', warehouseId: 4, qty: 1.25 },
+    { productId: 8, productName: '货8', warehouseId: 7, qty: 0.5 },
+  ])
+})

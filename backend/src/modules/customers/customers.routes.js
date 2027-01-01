@@ -20,7 +20,10 @@ const base = partyProfileSchema('客户').extend({
     `月结账期只能是 ${MONTHLY_TERMS_OPTIONS.join(' / ')} 天`,
   ).optional(),
   // 授信额度：null=不启用信控；>=0=启用（0=现款现货）
-  creditLimit:z.number().nonnegative('授信额度不能为负').nullable().optional(),
+  creditLimit: z.number().finite().nonnegative('授信额度不能为负')
+    .max(9999999999.9999, '授信额度不能超过 9,999,999,999.9999 元')
+    .refine(value => Number(value.toFixed(4)) === value, '授信额度最多保留四位小数')
+    .nullable().optional(),
 })
 const { generateMasterCode } = require('../../utils/codeGenerator')
 const { successResponse } = require('../../utils/response')

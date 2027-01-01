@@ -1,4 +1,8 @@
 const { pool } = require('../../config/db')
+const { parsePartyScope } = require('./payment-query')
+const { lockedRecordParty } = require('./party-identity')
+const { assertRecordBalance } = require('./payment-balances')
+const { paymentIntent, conversionIntent, assertAdjustmentReplay, rethrowPaymentConflict } = require('./payment-intent')
 const AppError = require('../../utils/AppError')
 const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
@@ -53,32 +57,32 @@ function normalizeSettlementList(input) {
 }
 
 /**
- * @param settlementTypes 只看这些结算方式的账款（回溯往来方主数据判定）。
+ * @param settlementTypes 只看这些结算方式的账款（按账款保存的结算方式快照判定）。
  *        账款页传即时结算三种，对账页传月结，不传则不限。
  * @param keyword         按单号或往来方名称模糊查
  */
 async function findAll(query = {}, conn = pool) {
-  const preview = query.includeConfirmation === '1' && Number(query.type) === 1
-  if (preview && conn === pool) {
-    return require('../../utils/exportRows').withExportSnapshot(pool, tx => findAll(query, tx))
-  }
   const {
     page = 1, pageSize = 20, type = '', status = '', settlementTypes = null, keyword = '',
     orderNo = '', partyName = '', partyId = null,
     confirmStatus = '', startDate = '', endDate = '', dueStart = '', dueEnd = '',
     minAmount = '', maxAmount = '',
   } = query
+  const scope = parsePartyScope(type, partyId)
+  const preview = query.includeConfirmation === '1' && scope.type === 1
+  if (preview && conn === pool) {
+    return require('../../utils/exportRows').withExportSnapshot(pool, tx => findAll(query, tx))
+  }
   const { page: normalizedPage, pageSize: normalizedPageSize, offset } = normalizePagination({ page, pageSize })
   const conds = []
   const params = []
 
-  if (type) {
+  if (scope.type) {
     conds.push('pr.type=?')
-    params.push(Number(type))
+    params.push(scope.type)
   }
-  if (partyId != null) {
-    const id = Number(partyId), side = Number(type)
-    if (![1,2].includes(side) || !Number.isSafeInteger(id) || id < 1) throw new AppError('往来单位参数无效',400)
+  if (scope.partyId != null) {
+    const { partyId: id, type: side } = scope
     const table = side === 2 ? 'sale_orders' : 'purchase_orders'
     const column = side === 2 ? 'customer_id' : 'supplier_id'
     conds.push(`(pr.party_id=? OR EXISTS(SELECT 1 FROM ${table} po WHERE po.id=pr.order_id AND po.${column}=?))`)
@@ -106,7 +110,13 @@ async function findAll(query = {}, conn = pool) {
   }
   // 半开区间（对齐 sale/purchase 的写法）：DATE(col) 包裹会废掉 created_at 索引（审计 2026-08-30）
   if (startDate) { conds.push('pr.created_at>=?'); params.push(`${startDate} 00:00:00`) }
-  if (endDate)   { conds.push('pr.created_at<DATE_ADD(?, INTERVAL 1 DAY)'); params.push(endDate) }
+  if (endDate === '9999-12-31') {
+    conds.push('pr.created_at<=?')
+    params.push('9999-12-31 23:59:59.999999')
+  } else if (endDate) {
+    conds.push('pr.created_at<DATE_ADD(?, INTERVAL 1 DAY)')
+    params.push(endDate)
+  }
   if (dueStart)  { conds.push('pr.due_date>=?'); params.push(dueStart) }
   if (dueEnd)    { conds.push('pr.due_date<=?'); params.push(dueEnd) }
   if (minAmount !== '' && minAmount != null) { conds.push('pr.total_amount>=?'); params.push(Number(minAmount)) }
@@ -121,18 +131,23 @@ async function findAll(query = {}, conn = pool) {
   }
 
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
-  const [rows] = await conn.query(
-    `SELECT pr.* FROM payment_records pr ${where} ORDER BY pr.created_at DESC, pr.id DESC LIMIT ? OFFSET ?`,
-    [...params, normalizedPageSize, offset],
+  // 汇总始终产生一行，用它左连当前页。越界页也有完整合计，无需再查另一个时点。
+  const [result] = await conn.query(
+    `SELECT items.*, totals.*
+       FROM (
+         SELECT COUNT(*) AS row_count, COALESCE(SUM(pr.total_amount),0) AS sum_total,
+                COALESCE(SUM(pr.paid_amount),0) AS sum_paid, COALESCE(SUM(pr.balance),0) AS sum_balance
+           FROM payment_records pr ${where}
+       ) totals
+       LEFT JOIN (
+         SELECT pr.* FROM payment_records pr ${where}
+          ORDER BY pr.created_at DESC, pr.id DESC LIMIT ? OFFSET ?
+       ) items ON 1=1
+      ORDER BY items.created_at DESC, items.id DESC`,
+    [...params, ...params, normalizedPageSize, offset],
   )
-  const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total FROM payment_records pr ${where}`, params)
-  const [[summary]] = await conn.query(
-    `SELECT COALESCE(SUM(pr.total_amount),0) AS totalAmount,
-            COALESCE(SUM(pr.paid_amount),0) AS paidAmount,
-            COALESCE(SUM(pr.balance),0) AS balance
-     FROM payment_records pr ${where}`,
-    params,
-  )
+  const [summary] = result
+  const rows = summary.id == null ? [] : result
 
   const pending = preview ? rows.filter(r => Number(r.confirm_status) === 0) : []
   const sources = pending.length ? await confirmationSources(conn, pending) : null
@@ -143,11 +158,11 @@ async function findAll(query = {}, conn = pool) {
   })
   return {
     list,
-    pagination: { page: normalizedPage, pageSize: normalizedPageSize, total },
+    pagination: { page: normalizedPage, pageSize: normalizedPageSize, total: Number(summary.row_count) },
     summary: {
-      totalAmount: Number(summary.totalAmount),
-      paidAmount: Number(summary.paidAmount),
-      balance: Number(summary.balance),
+      totalAmount: Number(summary.sum_total),
+      paidAmount: Number(summary.sum_paid),
+      balance: Number(summary.sum_balance),
     },
   }
 }
@@ -291,7 +306,8 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
       userId: operator.operatorId,
       resourceType: 'payment_record',
       resourceId: id,
-    })
+      intent: paymentIntent({ amount: amountText, accountId, paymentDate, method, remark }),
+    }).catch(rethrowPaymentConflict)
     if (reqState.replay) {
       await conn.commit()
       return reqState.responseData ?? { replayed: true }
@@ -305,13 +321,16 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
       [id],
     )
     for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id=? FOR UPDATE', [s.statement_id])
+      const [[header]] = await conn.query('SELECT id FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [s.statement_id])
+      if (!header) throw statementSvc.membershipChanged()
     }
 
     const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [id])
     if (!record) throw new AppError('账款记录不存在', 404)
     assertDirectPaymentAllowed(record)
-    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
+    // 正常现结账款不能入月结单，仅历史关联需要在锁定账款后核对。
+    if (stmtRows.length) await statementSvc.assertRecordMembership(conn, id, stmtRows)
+    assertRecordBalance(record)
     if (record.status === 3) throw new AppError('该账款已付清', 400)
     if (Number(record.type) === 1 && Number(record.confirm_status) !== 1) {
       throw new AppError('该应付账款尚未财务确认，请先在往来页确认结算金额后再登记付款', 409)
@@ -323,6 +342,8 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
       throw new AppError(`付款金额超出余额 ¥${moneyText(moneyUnits(record.balance))}`, 400)
     }
 
+    // 直接登记不新建单位快照，仅在账款已有明确编号时需要复核冲突。
+    if (record.party_id != null) await lockedRecordParty(conn, record)
     const newBalanceUnits = totalUnits - newPaidUnits
     const newPaid = moneyNumber(newPaidUnits), newBalance = moneyNumber(newBalanceUnits)
     const newStatus = newBalanceUnits === 0n ? 3 : 2
@@ -560,18 +581,12 @@ async function convertExcessToAdvance(id, { amount = null, businessDate = null, 
     const reqState = await beginResourceOperationRequest(conn, {
       requestKey, action: 'payment.record.convertExcess', userId: operator?.operatorId ?? null,
       resourceType: 'payment_record', resourceId: id,
-    })
+      intent: conversionIntent({ amount, businessDate: businessDate || convertDate || null, remark }),
+    }).catch(rethrowPaymentConflict)
     if (reqState.replay) { await conn.commit(); return reqState.responseData }
-    const [stmtRows] = await conn.query(
-      'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
-      [id],
-    )
-    for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [s.statement_id])
-    }
-    const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [id])
+    const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, id)
     if (!record) throw new AppError('账款记录不存在', 404)
-    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
+    assertRecordBalance(record)
     const totalUnits = moneyUnits(record.total_amount)
     const paidUnits = moneyUnits(record.paid_amount)
     const excessUnits = paidUnits - totalUnits
@@ -582,6 +597,7 @@ async function convertExcessToAdvance(id, { amount = null, businessDate = null, 
     if (convertUnits <= 0n || convertUnits > excessUnits) {
       throw new AppError(`转入金额须在 0.01 至 ¥${moneyNumber(excessUnits).toFixed(2)} 之间`, 400)
     }
+    const resolvedPartyId = await lockedRecordParty(conn, record)
     const convertAmt = moneyNumber(convertUnits)
     const convertText = moneyText(convertUnits)
     const newPaidUnits = paidUnits - convertUnits
@@ -596,14 +612,6 @@ async function convertExcessToAdvance(id, { amount = null, businessDate = null, 
        VALUES (?, ?, ?, 'excess_to_advance', ?, ?, ?)`,
       [id, moneyText(-convertUnits), bizDate, remark || `多收/多付转预收预付款（原单 ${record.order_no}）`, operator?.operatorId ?? null, operator?.operatorName ?? null],
     )
-    // 解析稳定往来单位 party_id（单据或原账款 party_id）
-    let resolvedPartyId = record.party_id ? Number(record.party_id) : null
-    if (!resolvedPartyId && record.order_id) {
-      const tbl = Number(record.type) === 2 ? 'sale_orders' : 'purchase_orders'
-      const col = Number(record.type) === 2 ? 'customer_id' : 'supplier_id'
-      const [[ord]] = await conn.query(`SELECT ${col} AS pid FROM ${tbl} WHERE id = ?`, [record.order_id])
-      if (ord?.pid) resolvedPartyId = Number(ord.pid)
-    }
     const prefix = Number(record.type) === 1 ? 'PY' : 'RC'
     const receiptNo = await generateDailyCode(conn, prefix, 'payment_receipts', 'receipt_no')
     const [r] = await conn.query(
@@ -663,6 +671,8 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
   const adjUnits = moneyUnits(amount)
   if (adjUnits <= 0n) throw new AppError('调整核销金额必须大于 0', 400)
   const adjText = moneyText(adjUnits)
+  const finalCode = String(accountCode || adjustType).trim()
+  const note = reason || String(adjustType)
   const bizDate = businessDate || happenedAt || beijingTodayYmd()
   const conn = await pool.getConnection()
   try {
@@ -671,22 +681,22 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
       requestKey, action: 'payment.record.adjust', userId: operator?.operatorId ?? null,
       resourceType: 'payment_record', resourceId: id,
     })
-    if (reqState.replay) { await conn.commit(); return reqState.responseData }
-    const [stmtRows] = await conn.query(
-      'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
-      [id],
-    )
-    for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [s.statement_id])
+    if (reqState.replay) {
+      await assertAdjustmentReplay(conn, reqState.responseData, {
+        recordId: id, userId: operator?.operatorId ?? null, amount: adjText, adjustType, accountCode: finalCode,
+        businessDate: businessDate || happenedAt, reason: note,
+      })
+      await conn.commit()
+      return reqState.responseData
     }
-    const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [id])
+    const { record, stmtRows } = await statementSvc.lockStatementRecord(conn, id)
     if (!record) throw new AppError('账款记录不存在', 404)
-    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
+    assertRecordBalance(record)
     const balanceUnits = moneyUnits(record.balance)
     if (adjUnits > balanceUnits) {
       throw new AppError(`调整金额 ¥${moneyNumber(adjUnits).toFixed(2)} 超出账款未结余额 ¥${moneyNumber(balanceUnits).toFixed(2)}`, 400)
     }
-    const finalCode = String(accountCode || adjustType).trim()
+    const resolvedPartyId = await lockedRecordParty(conn, record)
     const newTotalUnits = moneyUnits(record.total_amount) - adjUnits
     const newBalanceUnits = balanceUnits - adjUnits
     const newStatus = newBalanceUnits === 0n ? 3 : moneyUnits(record.paid_amount) > 0n ? 2 : 1
@@ -700,8 +710,8 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
          (adjust_no, company_id, party_type, party_id, party_name, payment_record_id, adjust_type, amount, account_code, business_date, reason, status, operator_id, operator_name)
        VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       [
-        adjustNo, Number(record.type), record.party_id || null, record.party_name, Number(id),
-        String(adjustType), adjText, finalCode, bizDate, reason || String(adjustType),
+        adjustNo, Number(record.type), resolvedPartyId, record.party_name, Number(id),
+        String(adjustType), adjText, finalCode, bizDate, note,
         operator?.operatorId ?? null, operator?.operatorName ?? null,
       ],
     )

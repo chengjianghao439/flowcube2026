@@ -268,6 +268,10 @@ function makeGoLiveRuntimeFixture({ assistant = false } = {}) {
       assert.deepEqual(verified.verifiedBarcodes, [container.containerCode])
       assert.equal(verified.allVerified, true, '[BUSINESS] 采购退货须逐箱核实全部已拣容器')
     }
+    await ctx.uploadShipPhoto(taskId)
+    return ctx.finishShip(taskId)
+  }
+  ctx.uploadShipPhoto = async taskId => {
     const photoForm = new FormData()
     photoForm.append('file', new Blob([require('./smokeTestKit').SMOKE_JPEG_BUFFER], { type: 'image/jpeg' }), 'ship.jpg')
     const photoResp = await fetch(`http://127.0.0.1:${ctx.server.address().port}/api/warehouse-tasks/${taskId}/ship-photos`, {
@@ -277,7 +281,8 @@ function makeGoLiveRuntimeFixture({ assistant = false } = {}) {
       signal: AbortSignal.timeout(45000),
     })
     assert.ok(photoResp.ok, `[BUSINESS] 出库前上传留证照片必须成功: HTTP ${photoResp.status}`)
-    const key = randomUUID()
+  }
+  ctx.finishShip = async (taskId, key = randomUUID()) => {
     const ack = await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ship`, {}, { user: 'operator', key })
     assert.deepEqual(await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ship`, {}, { user: 'operator', key }), ack, '[BUSINESS] 出库原键回执变化')
     assert.equal(Number((await ctx.one('SELECT status FROM warehouse_tasks WHERE id=?', [taskId])).status), 7)

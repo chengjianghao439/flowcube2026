@@ -1,4 +1,6 @@
+const { creditBalance, creditSnapshotAmount } = require('../../utils/creditAmounts')
 const { pool } = require('../../config/db')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { getSaleCreditExposure } = require('../../utils/creditExposure')
@@ -35,9 +37,9 @@ function fmt(row) {
     customerId: Number(row.customer_id),
     customerName: row.customer_name,
     creditLimit: Number(row.credit_limit),
-    usedCredit: Number(row.used_credit),
+    usedCredit: creditSnapshotAmount(row.used_credit),
     thisAmount: Number(row.this_amount),
-    overAmount: Number(row.over_amount),
+    overAmount: creditSnapshotAmount(row.over_amount),
     reason: row.reason,
     applicantId: Number(row.applicant_id),
     applicantName: row.applicant_name,
@@ -77,10 +79,12 @@ async function create({ saleOrderId, reason, expiresAt }, operator, scopeWarehou
       conn, Number(order.customer_id), order.id, getNetOrderAmount(order.total_amount, order.discount_amount),
     )
     const limit = Number(customer.credit_limit)
-    const overAmount = Math.max(0, Math.round((used + thisAmount - limit) * 100) / 100)
+    const { overAmount } = creditBalance(used, thisAmount, customer.credit_limit)
     if (overAmount <= 0) {
       throw new AppError('该销售单当前未超授信额度，无需放行申请', 400)
     }
+    creditSnapshotAmount(used)
+    creditSnapshotAmount(overAmount)
     const basisHash = await policy.orderBasis(conn,order)
     const current = {order,basisHash,customerId:order.customer_id,creditLimit:limit,thisAmount,overAmount}
     if (active.some(r=>Number(r.status)===3 && validity.evaluate(r,current).valid)) {
@@ -119,7 +123,7 @@ async function submit(id, operator) {
     const inst = await approvalEngine.startApproval(conn, {
       bizType: 'sale_credit_override',
       bizId: id,
-      amount: Number(row.over_amount),
+      amount: creditSnapshotAmount(row.over_amount),
       applicantId: Number(row.applicant_id),
       applicantName: row.applicant_name,
     })
@@ -157,7 +161,7 @@ async function assertOwner(row, operator) {
   if (Number(row.applicant_id) !== Number(operator?.userId ?? operator?.operatorId)) throw new AppError('只能操作本人发起的放行申请', 403)
 }
 
-async function findAll({ page = 1, pageSize = 20, status = '', keyword = '', saleOrderId = '', startDate = '', endDate = '', scopeWarehouseIds = null, actorId = null } = {}) {
+async function findAll({ page = 1, pageSize = 20, status = '', keyword = '', saleOrderId = '', startDate = '', endDate = '', scopeWarehouseIds = null, actorId = null, validityAt = null } = {}, conn = pool) {
   const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['c.deleted_at IS NULL']
   const params = []
@@ -170,21 +174,27 @@ async function findAll({ page = 1, pageSize = 20, status = '', keyword = '', sal
   const scope = saleDocumentScopeFilter(scopeWarehouseIds, 'c.sale_order_id')
   params.push(...scope.params)
   const where = `WHERE ${conds.join(' AND ')}${scope.sql}`
-  const [rows] = await pool.query(
-    `SELECT * FROM sale_credit_overrides c ${where} ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
-  )
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM sale_credit_overrides c ${where}`, params)
-  return { list: await validity.decorate(pool,await actions.decorate(pool, rows.map(fmt), actorId)), pagination: { page: p, pageSize: ps, total } }
+  const read = async db => {
+    const [rows] = await db.query(
+      `SELECT * FROM sale_credit_overrides c ${where} ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const [[{ total }]] = await db.query(`SELECT COUNT(*) AS total FROM sale_credit_overrides c ${where}`, params)
+    const withActions = await actions.decorate(db, rows.map(fmt), actorId)
+    const list = await validity.decorate(db, withActions, conn === pool ? null : validityAt)
+    return { list, pagination: { page: p, pageSize: ps, total } }
+  }
+  // 导出传入已开启的快照连接，整份文件共用一个读取时点。
+  return conn === pool ? withReadSnapshot(pool, read) : read(conn)
 }
 
 async function findById(id, scopeWarehouseIds = null, actorId = null) {
-  const [[row]] = await pool.query('SELECT * FROM sale_credit_overrides WHERE id=? AND deleted_at IS NULL', [Number(id)])
-  if (!row) throw new AppError('放行申请单不存在', 404)
-  await assertSaleDocumentInScope(pool, scopeWarehouseIds, row.sale_order_id, { entityName: '放行申请单' })
-  const [detail] = await validity.decorate(pool,await actions.decorate(pool, [fmt(row)], actorId))
-  const conn = await pool.getConnection()
-  try {
+  return withReadSnapshot(pool, async conn => {
+    const [[row]] = await conn.query('SELECT * FROM sale_credit_overrides WHERE id=? AND deleted_at IS NULL', [Number(id)])
+    if (!row) throw new AppError('放行申请单不存在', 404)
+    await assertSaleDocumentInScope(conn, scopeWarehouseIds, row.sale_order_id, { entityName: '放行申请单' })
+    const withActions = await actions.decorate(conn, [fmt(row)], actorId)
+    const [detail] = await validity.decorate(conn, withActions)
     const got = await approvalEngine.getLatestInstanceByBiz(conn, { bizType: 'sale_credit_override', bizId: Number(id) })
     if (got) {
       detail.approval = {
@@ -202,8 +212,8 @@ async function findById(id, scopeWarehouseIds = null, actorId = null) {
         })),
       }
     }
-  } finally { conn.release() }
-  return detail
+    return detail
+  })
 }
 
 /** 供 sale.service 占库放行判断：已批准申请的客户、额度和金额快照仍覆盖当前超额敞口。 */
@@ -215,11 +225,24 @@ async function hasApprovedOverride(saleOrderId, current = {}) {
   if (!order || ![1,2,3,6].includes(Number(order.status)) || Number(order.id)!==Number(saleOrderId)) return null
   const basisHash = await policy.orderBasis(db,order)
   const state = validity.evaluate(row,{...current,basisHash})
-  if (!state.valid && current.explainInvalid) throw validity.invalidError(row,state)
-  return state.valid ? Number(row.id) : null
+  if (!state.valid) {
+    if (current.explainInvalid) throw validity.invalidError(row, state)
+    return null
+  }
+  if (row.expires_at != null) {
+    const error = await validity.deadlineError(db, saleOrderId, row.id)
+    if (error && current.explainInvalid) throw error
+    if (error) return null
+  }
+  return Number(row.id)
+}
+
+async function assertApprovalDeadline(conn, saleOrderId, approvalId) {
+  const error = await validity.deadlineError(conn, saleOrderId, approvalId)
+  if (error) throw error
 }
 
 module.exports = {
   STATUS, STATUS_NAME,
-  create, submit, approve, reject, cancel, findAll, findById, hasApprovedOverride,
+  create, submit, approve, reject, cancel, findAll, findById, hasApprovedOverride, assertApprovalDeadline,
 }

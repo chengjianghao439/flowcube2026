@@ -1,118 +1,97 @@
-import { ReportRefresh } from '@/components/shared/ReportRefresh'
-import { qty } from '@/lib/format'
-import { ProductIdentitySummary } from '@/components/shared/ProductIdentitySummary'
-import { money } from '@/lib/format'
+import { useState } from 'react'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { ContentTabs } from '@/components/shared/ContentTabs'
 import PageHeader from '@/components/shared/PageHeader'
-import DataTable from '@/components/shared/DataTable'
-import ListSummary from '@/components/shared/ListSummary'
-import { Button } from '@/components/ui/button'
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import { ReportQueryFeedback } from './ReportQueryFeedback'
-import { useAvgCostReconciliation, type AvgCostRow } from '@/hooks/useAvgCostReconciliation'
+import { Button } from '@/components/ui/button'
+import { useAvgCostReconciliation } from '@/hooks/useAvgCostReconciliation'
+import { useOperatorReadScope, type OperatorReadScope } from '@/hooks/useOperatorReadScope'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { resyncStockApi } from '@/api/inventory'
-import { confirmAction } from '@/lib/confirm'
-import { toast } from '@/lib/toast'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import type { TableColumn } from '@/types'
-import { CurrentValuationCost } from './CurrentValuationCost'
-
-const fmtQty = (v: unknown) => qty(v as number | null | undefined)
+import { ReportQueryFeedback } from './ReportQueryFeedback'
+import { PhysicalTable, ReservedTable } from './StockReconciliationTable'
+import { useStockCorrection } from './useStockCorrection'
 
 export default function AvgCostReconciliationPage() {
-  const { data, isLoading, isFetching, isError, error, refetch } = useAvgCostReconciliation()
-  const queryClient = useQueryClient()
-  // 「校正账面」是写操作（重算 inventory_stock 与预占账），后端已改为要求 inventory.adjust；
-  // 这里同步按权限隐藏按钮，避免只有报表查看权限的用户点出一个静默 403。
+  const scope = useOperatorReadScope()
+  const active = useSectionActive()
+  return active ? <Reconciliation key={scope.key} scope={scope} /> : null
+}
+
+type View = 'stock' | 'reserved'
+
+function Reconciliation({ scope }: { scope: OperatorReadScope }) {
+  const report = useAvgCostReconciliation(scope)
+  const { data, isLoading, isFetching, isError, error, isPaused, refetch } = report
+  const [selected, setSelected] = useState<View>()
   const { can } = usePermission()
-  const canAdjustInventory = can(PERMISSIONS.INVENTORY_ADJUST)
-
-  const resyncMut = useMutation({
-    mutationFn: () => resyncStockApi(),
-    onSuccess: (r) => {
-      if (r?.fixed > 0) {
-        toast.success(`已校正 ${r.fixed} 项账面差异`)
-      } else {
-        toast.warning('账面与实际库存一致，无需校正')
-      }
-      void refetch()
-      void queryClient.invalidateQueries({ queryKey: ['avg-cost-reconciliation'] })
-    },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : '校正失败'),
-  })
-
-  function handleResync() {
-    confirmAction({
-      title: '校正账面差异',
-      description: '将按实际库存重算账面数量（仅涉及存在差异的 SKU + 仓库）。实际库存为准，此操作只校正账面数字，不影响实物。',
-      confirmText: '确认校正',
-      onConfirm: () => resyncMut.mutate(),
-    })
+  const canAdjust = can(PERMISSIONS.INVENTORY_ADJUST)
+  const action = useStockCorrection(scope, report, canAdjust)
+  const { review, pending } = action
+  const busy = isFetching || pending
+  function refresh() {
+    if (busy || !scope.isCurrent()) return
+    action.clearResult()
+    void refetch()
   }
-
-  const columns: TableColumn<AvgCostRow>[] = [
-    { key: 'productId', title: '商品', width: 248, render: (_, row) => <ProductIdentitySummary product={row} /> },
-    { key: 'warehouseName', title: '仓库', width: 120, render: (v, row) => String(v || `仓库 #${row.warehouseId}`) },
-    { key: 'unitCost', title: '单位成本', width: 90, align: 'right', render: (v, row) => <CurrentValuationCost value={v as number | null | undefined} source={row.unitCostSource} productName={row.productName} /> },
-    { key: 'cacheQty', title: '账面数量', width: 100, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
-    { key: 'containerQty', title: '实际库存', width: 100, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
-    { key: 'diffQty', title: '数量差异', width: 100, align: 'right', render: (_, r) => <span className={`tabular-nums ${r.diffQty !== 0 ? 'text-destructive-ink font-semibold' : 'text-muted-foreground'}`}>{r.diffQty}</span> },
-    { key: 'diffValue', title: '价值差异', width: 110, align: 'right', render: (_, r) => <span className={`tabular-nums ${r.diffValue !== 0 ? 'text-destructive-ink font-semibold' : 'text-muted-foreground'}`}>{money(r.diffValue)}</span> },
-    {
-      key: 'drifted',
-      title: '状态',
-      width: 100,
-      render: (_, r) => <SoftStatusLabel label={r.drifted ? '账面差异' : '一致'} tone={r.drifted ? 'danger' : 'success'} />,
-    },
-  ]
+  const state = { loading: isLoading, isFetching }
+  const physical = <PhysicalTable {...state} list={data?.list ?? []} />
+  const view = selected ?? (review.stock ? 'stock' : 'reserved')
+  const limited = view === 'reserved' && data?.reservedTruncated
+  const status = review.checkedReserved ? '库存与预占一致' : '库存数量一致'
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="成本对账"
-        description={(data && data.driftedCount > 0) || (data?.truncated && typeof data.matchedRows === 'number' && data.matchedRows > data.totalRows) ? <>
-          {data && data.driftedCount > 0 && <span role="alert" className="text-destructive-ink tabular-nums">检测到 {data.driftedCount} 项账面差异，总价值差 {money(data.totalDiffValue)}。请点击「立即刷新」重新比对，或联系管理员执行校正。 </span>}
-          {data?.truncated && typeof data.matchedRows === 'number' && data.matchedRows > data.totalRows && <span className="tabular-nums">当前显示 {data.totalRows} / {data.matchedRows} 行，价值差合计为已显示范围。</span>}
-        </> : '对比实际库存与账面数量的差异，发现差异后可执行校正。'}
+        description={<>
+          <span className={review.changed ? 'text-destructive-ink tabular-nums' : undefined}>{review.description} </span>
+          {review.range && <span className="tabular-nums">{review.range}</span>}
+        </>}
         actions={
-          <div className="flex items-center gap-2">
-            {data && (
-              <SoftStatusLabel
-                label={data.ok ? `一致 · ${data.totalRows} 行` : `${data.driftedCount} 项差异`}
-                tone={data.ok ? 'success' : 'danger'}
-              />
+          <div className="flex flex-wrap items-center gap-2">
+            {data && !isError && !isPaused && !review.changed && !busy && (
+              <SoftStatusLabel label={status} tone="success" />
             )}
-            {canAdjustInventory && (
-              <Button variant="outline" disabled={!data || data.driftedCount === 0 || resyncMut.isPending} onClick={handleResync}>
-                {resyncMut.isPending ? '校正中…' : '校正账面'}
+            {canAdjust && (
+              <Button variant="outline" disabled={action.disabled} onClick={action.open}>
+                {pending ? '校正中…' : '校正账面'}
               </Button>
             )}
-            <ReportRefresh busy={isFetching} onRefresh={() => void refetch()} />
+            <ReportRefresh busy={isFetching} disabled={pending} onRefresh={refresh} />
           </div>
         }
       />
-
-
-      <ReportQueryFeedback
-        title="平均成本核对"
-        hasData={!!data}
-        isError={isError}
-        isFetching={isFetching}
-        error={error}
-        onRetry={() => void refetch()}
-      />
-      {(!isError || !!data) && (
-        <DataTable
-          columns={columns}
-          data={data?.list ?? []}
-          loading={isLoading}
-          isFetching={isFetching}
-          rowKey="rowKey"
-          emptyText="无可对账数据"
-        />
+      {action.message && !report.revoked && (
+        <p role={action.failed ? 'alert' : 'status'}
+          className={`rounded-lg border px-4 py-3 text-sm ${action.failed
+            ? 'border-warning/30 bg-warning/5 text-warning-ink' : 'border-success/30 bg-success/5 text-success-ink'}`}>
+          {action.message}
+        </p>
       )}
-      {data && !isLoading && <ListSummary total={data.list.length} unit="条" />}
+      {canAdjust && review.changed && !review.validVersion && (
+        <p role="alert" className="text-sm text-warning-ink">缺少对账版本，请刷新。若仍无法校正，请先更新系统。</p>
+      )}
+      {isPaused && <p role="alert" className="text-sm text-warning-ink">网络不可用，恢复连接后请重新核对。</p>}
+      <ReportQueryFeedback title="成本对账" hasData={!!data} isError={isError} isFetching={isFetching}
+        error={error} onRetry={refresh} />
+      {((!isError && !isPaused) || data) && (data?.reservedList?.length ? (
+        <ContentTabs<View>
+          value={view} onValueChange={setSelected} label="核对明细"
+          rightSlot={<span className="text-xs text-muted-foreground tabular-nums">
+            {limited && `显示前 ${data.reservedList.length} 项 · `}
+            {view === 'stock' ? '数量差异 = 账面数量 − 实际库存' : '预占差额 = 账面预占 − 有效预占'}
+          </span>}
+          tabs={[
+            { value: 'stock', label: '库存数量', content: physical },
+            { value: 'reserved', label: `预占差异 · ${review.reserved}`,
+              content: <ReservedTable {...state} list={data.reservedList} /> },
+          ]}
+        />
+      ) : physical)}
+      <ConfirmDialog {...action.dialog} title="校正账面差异" description={review.confirmDescription} confirmText="确认校正" />
     </div>
   )
 }

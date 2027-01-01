@@ -43,6 +43,7 @@ async function syncPurchaseReturnShipped(conn, returnId, { taskId, taskNo, opera
     await adjustPaymentRecordForReturn(conn, {
       recordType: 1,
       orderId: Number(retRow.purchase_order_id),
+      sourcePartyId: retRow.supplier_id,
       orderNo: retRow.purchase_order_no,
       returnNo: retRow.return_no,
       returnType: 'purchase',

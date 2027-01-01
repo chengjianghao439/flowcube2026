@@ -101,6 +101,10 @@ function draftMasterFixture({ disabled, replay = false } = {}) {
         assert.deepEqual([...params], [12])
         return [[master('carrier', 12, '承运商')]]
       }
+      if (sql.includes('AS has_open_work')) {
+        assert.deepEqual([...params], [81, 81, 81, 1, 81])
+        return [[{ has_open_work: 0 }]]
+      }
       if (sql.startsWith('SELECT * FROM sale_order_items')) return [[]]
       if (/^(INSERT INTO|UPDATE|DELETE FROM) sale_order/.test(sql)) {
         writes.push({ sql, params })
@@ -117,6 +121,7 @@ function draftMasterFixture({ disabled, replay = false } = {}) {
     '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../../utils/backendTime': { beijingTodayYmd: () => '2027-01-02' },
     '../../utils/warehouseScope': realScope,
+    './sale.reservation-ledger': require('../backend/src/modules/sale/sale.reservation-ledger'),
     '../../utils/statusTransition': { lockStatusRow: async () => order },
     '../../constants/documentStatusRules': require('../backend/src/constants/documentStatusRules'),
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),

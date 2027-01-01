@@ -27,10 +27,10 @@
  */
 
 const AppError = require('../utils/AppError')
-const logger = require('../utils/logger')
+const { lockedPhysicalCoverage, reservationMismatch } = require('./reservationCoverage')
 const { assertQtyScale } = require('../utils/qtyPrecision')
 const { roundQty } = require('../utils/unitConversion')
-const { markFulfilled } = require('./reservationEngine')
+const { markFulfilled, deductReserved } = require('./reservationEngine')
 const { deductFromContainers, deductFromTaskLockedContainers, syncStockFromContainers, getStockProjection } = require('./containerEngine')
 
 /**
@@ -92,37 +92,17 @@ const MIGRATED_GUIDE = {
 async function assertOutboundPhysicalAvailable(conn, { productId,productName,warehouseId,qty,reservationRefType,reservationRefId }) {
   // 预计预占不能借用其它销售的现货份额；未绑定部分才是本单已承诺的现货。
   const projection = await getStockProjection(conn, { productId, warehouseId, lock: true })
-  const before = projection.quantity
-  const reservedBefore = projection.reserved
-  const [bindings] = await conn.query(
-    `SELECT sale_order_id,qty FROM sale_order_expected_bindings
-     WHERE product_id=? AND warehouse_id=? AND released_at IS NULL FOR UPDATE`,
-    [productId, warehouseId],
-  )
-  const boundTotal = bindings.reduce((sum, row) => sum + Number(row.qty), 0)
-  const ownBound = reservationRefType === 'sale_order'
-    ? bindings.filter(row => Number(row.sale_order_id) === Number(reservationRefId)).reduce((sum, row) => sum + Number(row.qty), 0)
-    : 0
-  let ownReserved = 0
-  if (reservationRefType && reservationRefId) {
-    const [[own]] = await conn.query(
-      `SELECT COALESCE(SUM(qty),0) AS qty FROM stock_reservations
-       WHERE ref_type=? AND ref_id=? AND product_id=? AND warehouse_id=? AND status=1 FOR UPDATE`,
-      [reservationRefType, reservationRefId, productId, warehouseId],
-    )
-    ownReserved = Number(own.qty)
-  }
-  const physicalReserved = Math.max(0, reservedBefore - boundTotal)
-  const ownPhysicalReserved = Math.max(0, ownReserved - ownBound)
-  const physicalAvailable = Math.max(0, before - physicalReserved) + ownPhysicalReserved
+  const { physicalAvailable, ownReserved } = await lockedPhysicalCoverage(conn, {
+    productId, warehouseId, projection, refType: reservationRefType, refId: reservationRefId,
+  })
   if (Number(qty) > physicalAvailable + 1e-6) {
     const msg = reservationRefType === 'purchase_return'
       ? `商品「${productName}」可用现货不足，无法完成采购退货出库`
       : `商品「${productName}」现货不足以履行本单预占，请等待采购上架后再出库`
-    throw new AppError(msg, 409)
+    throw new AppError(msg, 409, reservationRefType === 'sale_order' ? 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT' : null)
   }
 
-  return { projection, physicalAvailable }
+  return { projection, physicalAvailable, ownReserved }
 }
 
 /**
@@ -164,7 +144,7 @@ async function moveStock(conn, {
   refType, refId, refNo,
   remark = null, operatorId, operatorName,
   reservationRefType = null, reservationRefId = null,
-  lockedByTaskId = null,
+  lockedByTaskId = null, pickedContainers = null,
 }) {
   // ── 拦截所有已迁移类型，防止误调用 ─────────────────────────────────────────
   if (MIGRATED_TYPES.has(moveType)) {
@@ -181,7 +161,7 @@ async function moveStock(conn, {
     assertQtyScale(qty, '出库数量')
     if (!(Number(qty) > 0)) throw new AppError('出库数量必须大于零', 400, 'INVALID_DEDUCTION_QTY')
     const shipQty = roundQty(Number(qty))
-    const { projection } = await assertOutboundPhysicalAvailable(conn, {
+    const { projection, ownReserved } = await assertOutboundPhysicalAvailable(conn, {
       productId, productName, warehouseId, qty: shipQty, reservationRefType, reservationRefId,
     })
     const before = projection.quantity
@@ -190,7 +170,7 @@ async function moveStock(conn, {
     // 2. 仍只扣本任务锁定的实物容器，不允许靠预计量实际出库。
     const deducted = lockedByTaskId
       ? await deductFromTaskLockedContainers(conn, {
-        productId, productName, warehouseId, qty: shipQty, taskId: lockedByTaskId,
+        productId, productName, warehouseId, qty: shipQty, taskId: lockedByTaskId, pickedContainers,
       })
       : await deductFromContainers(conn, { productId, productName, warehouseId, qty: shipQty })
 
@@ -221,18 +201,11 @@ async function moveStock(conn, {
     // 无预占的出库或超出本单在册预占的部分只扣实物。缓存跟随本单实际履约量。
     if (reservationRefType && reservationRefId) {
       const fulfilled = await markFulfilled(conn, reservationRefType, reservationRefId, productId, warehouseId, shipQty)
-      if (reservedBefore < fulfilled) {
-        logger.error(
-          '[GUARD] reserved 收敛截断：缓存小于本次核销量',
-          null, { moveType, productId, warehouseId, refNo, shipQty, fulfilled, reserved: reservedBefore },
-          'StockClampGuard',
-        )
+      if (fulfilled !== Math.min(ownReserved, shipQty)) {
+        throw reservationMismatch(productId, warehouseId, 'fulfillment')
       }
       if (fulfilled > 0) {
-        await conn.query(
-          'UPDATE inventory_stock SET reserved=GREATEST(0, reserved-?) WHERE product_id=? AND warehouse_id=?',
-          [fulfilled, productId, warehouseId],
-        )
+        await deductReserved(conn, { productId, warehouseId, reserved: reservedBefore, qty: fulfilled })
       }
     }
 
@@ -244,31 +217,30 @@ async function moveStock(conn, {
     const logSourceType = lockedByTaskId ? 'sale_task' : refType
     const logSourceRefId = lockedByTaskId ? lockedByTaskId : refId
 
-    if (lockedByTaskId && deducted.length > 1) {
-      let runningBefore = before
-      for (const d of deducted) {
-        const chunkAfter = runningBefore - d.taken
-        await writeInventoryLog(conn, {
-          moveType, type: 2,
-          productId, warehouseId, supplierId,
-          quantity: d.taken, beforeQty: runningBefore, afterQty: chunkAfter, unitPrice,
-          refType, refId, refNo,
-          containerId: d.containerId, sourceType: logSourceType, sourceRefId: logSourceRefId,
-          remark: logRemark, operatorId, operatorName,
-        })
-        runningBefore = chunkAfter
+    const changes = []
+    if (lockedByTaskId) {
+      for (const { containerId, taken } of deducted) {
+        if (!pickedContainers) {
+          changes.push({ type: 2, containerId, quantity: taken })
+          continue
+        }
+        // 同一箱若有多条来源明细，逐行记价。流水顺序仍以锁定容器的先后为准。
+        let left = movementUnits(taken)
+        for (const line of pickedContainers.get(Number(containerId)).lines.values()) {
+          left -= line.units
+          changes.push({ type: 2, containerId, quantity: line.units / 100, unitPrice: line.unitPrice })
+        }
+        if (left !== 0) throw movementMismatch()
       }
     } else {
-      const primaryContainerId = deducted[0]?.containerId ?? null
-      await writeInventoryLog(conn, {
-        moveType, type: 2,
-        productId, warehouseId, supplierId,
-        quantity: shipQty, beforeQty: before, afterQty: after, unitPrice,
-        refType, refId, refNo,
-        containerId: primaryContainerId, sourceType: logSourceType, sourceRefId: logSourceRefId,
-        remark: logRemark, operatorId, operatorName,
-      })
+      changes.push({ type: 2, containerId: deducted[0]?.containerId ?? null, quantity: shipQty })
     }
+    if (movementUnits(before) - movementUnits(after) !== movementUnits(shipQty)) throw movementMismatch()
+    await writeStockMovementLogs(conn, {
+      moveType, productId, warehouseId, supplierId, unitPrice, beforeQty: before, afterQty: after,
+      refType, refId, refNo, sourceType: logSourceType, sourceRefId: logSourceRefId,
+      remark: logRemark, operatorId, operatorName,
+    }, changes)
 
     return { before, after }
   }
@@ -298,7 +270,17 @@ async function moveStock(conn, {
  *   remark, operatorId, operatorName
  * }
  */
-async function writeInventoryLog(conn, {
+async function writeInventoryLog(conn, entry) {
+  await conn.query(`INSERT INTO inventory_logs ${LOG_COLUMNS} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, inventoryLogValues(entry))
+}
+
+const LOG_COLUMNS = `(move_type, type, product_id, warehouse_id, supplier_id,
+        quantity, before_qty, after_qty, unit_price,
+        ref_type, ref_id, ref_no,
+        container_id, log_source_type, log_source_ref_id,
+        remark, operator_id, operator_name)`
+
+function inventoryLogValues({
   moveType, type,
   productId, warehouseId,
   quantity, beforeQty, afterQty,
@@ -308,26 +290,80 @@ async function writeInventoryLog(conn, {
   sourceType, sourceRefId,
   remark, operatorId, operatorName,
 }) {
-  await conn.query(
-    `INSERT INTO inventory_logs
-       (move_type, type, product_id, warehouse_id, supplier_id,
-        quantity, before_qty, after_qty, unit_price,
-        ref_type, ref_id, ref_no,
-        container_id, log_source_type, log_source_ref_id,
-        remark, operator_id, operator_name)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [
-      moveType, type,
-      Number(productId), Number(warehouseId),
-      supplierId != null ? Number(supplierId) : null,
-      Number(quantity), beforeQty != null ? Number(beforeQty) : null, afterQty != null ? Number(afterQty) : null,
-      unitPrice != null ? Number(unitPrice) : null,
-      refType || null, refId != null ? Number(refId) : null, refNo || null,
-      containerId != null ? Number(containerId) : null,
-      sourceType || null, sourceRefId != null ? Number(sourceRefId) : null,
-      remark || null, operatorId != null ? Number(operatorId) : null, operatorName || null,
-    ],
-  )
+  return [
+    moveType, type,
+    Number(productId), Number(warehouseId),
+    supplierId != null ? Number(supplierId) : null,
+    Number(quantity), beforeQty != null ? Number(beforeQty) : null, afterQty != null ? Number(afterQty) : null,
+    unitPrice != null ? Number(unitPrice) : null,
+    refType || null, refId != null ? Number(refId) : null, refNo || null,
+    containerId != null ? Number(containerId) : null,
+    sourceType || null, sourceRefId != null ? Number(sourceRefId) : null,
+    remark || null, operatorId != null ? Number(operatorId) : null, operatorName || null,
+  ]
 }
 
-module.exports = { assertOutboundPhysicalAvailable, moveStock, writeInventoryLog, MOVE_TYPE, MOVE_TYPE_LABEL }
+function movementMismatch() {
+  return new AppError('逐箱变动数量与整仓库存不一致，请核对原单和库存流水', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+}
+
+function movementUnits(qty) {
+  assertQtyScale(qty, '库存变动数量')
+  const units = Math.round(Number(qty) * 100)
+  if (!Number.isSafeInteger(units) || units < 0) throw movementMismatch()
+  return units
+}
+
+/**
+ * 同一商品、同一仓库的一组实际出入库。调用方已锁库存维度并同步 ACTIVE 合计。
+ * 按传入的箱序写全仓结余，完整核对后才分批落库。拆分或移库等不改变整仓数量的记录仍走单行入口。
+ */
+async function writeStockMovementLogs(conn, head, changes) {
+  let balance = movementUnits(head.beforeQty)
+  const expected = movementUnits(head.afterQty)
+  const receiptVoid = head.moveType === MOVE_TYPE.RECEIPT_VOID
+  if (receiptVoid && head.refType !== 'inbound_task') throw movementMismatch()
+  const rows = changes.map(({ type, containerId, quantity, remark, unitPrice = head.unitPrice }) => {
+    const units = movementUnits(quantity)
+    // 旧账将撤回收货记为类型 3，只有这类冲销可按出库计算。拆分、移位等同类型流水不可混入。
+    if (!units || (receiptVoid ? type !== 3 : type !== 1 && type !== 2)) throw movementMismatch()
+    const before = balance
+    balance += type === 1 ? units : -units
+    if (!Number.isSafeInteger(balance) || balance < 0) throw movementMismatch()
+    return inventoryLogValues({
+      ...head, type, containerId, unitPrice, quantity: units / 100, beforeQty: before / 100, afterQty: balance / 100,
+      remark: remark ?? head.remark,
+    })
+  })
+  if (balance !== expected) throw movementMismatch()
+  await insertLogRows(conn, rows)
+}
+
+// 一条申请明细一条出库流水。按原明细顺序写入，不能按商品排序后丢失不同单价或供应商。
+async function writeOutboundItemLogs(conn, entries) {
+  const balances = new Map()
+  const rows = entries.map(entry => {
+    const before = movementUnits(entry.beforeQty)
+    const after = movementUnits(entry.afterQty)
+    const units = movementUnits(entry.quantity)
+    const key = `${entry.productId}:${entry.warehouseId}`
+    if (![MOVE_TYPE.MANUAL_OUT, MOVE_TYPE.DISPOSAL].includes(entry.moveType) || entry.type !== 2 ||
+        !units || before - after !== units || (balances.has(key) && balances.get(key) !== before)) {
+      throw movementMismatch()
+    }
+    balances.set(key, after)
+    return inventoryLogValues(entry)
+  })
+  if (!rows.length) throw movementMismatch()
+  await insertLogRows(conn, rows)
+}
+
+async function insertLogRows(conn, rows) {
+  for (let offset = 0; offset < rows.length; offset += 500) {
+    const batch = rows.slice(offset, offset + 500)
+    const [result] = await conn.query(`INSERT INTO inventory_logs ${LOG_COLUMNS} VALUES ?`, [batch])
+    if (result.affectedRows !== batch.length) throw movementMismatch()
+  }
+}
+
+module.exports = { assertOutboundPhysicalAvailable, moveStock, writeInventoryLog, writeStockMovementLogs, writeOutboundItemLogs, movementMismatch, MOVE_TYPE, MOVE_TYPE_LABEL }

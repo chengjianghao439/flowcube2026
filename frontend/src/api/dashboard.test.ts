@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, test, vi } from 'vitest'
 import api, { payloadClient } from './client'
-import { getCreditRiskPageApi, getLowStockPageApi } from './dashboard'
+import { getCreditRiskPageApi, getLowStockPageApi, getLowStockApi } from './dashboard'
 import { listPendingApprovalsApi } from './approvals'
 import { getBarcodePrintRecordsApi } from './print-jobs'
 
@@ -105,3 +105,21 @@ for (const category of ['inbound', 'outbound', 'logistics'] as const) {
     expect((await getBarcodePrintRecordsApi({ category, page: 1, pageSize: 1 })).list).toHaveLength(2)
   })
 }
+
+test('低库存卡及通知只请求首 20 行与全量计数，不用全部取齐', async () => {
+  const list = Array.from({ length: 20 }, (_, i) => ({ id: 7, warehouseId: i + 1 }))
+  const requests = paginatedAdapter(() => list, 20, 35)
+  api.defaults.adapter = requests
+  const page = await getLowStockApi(10)
+  expect(requests).toHaveBeenCalledOnce()
+  expect(requests.mock.calls[0][0].params).toMatchObject({ page: 1, pageSize: 20, threshold: 10 })
+  expect(page).toMatchObject({ list, pagination: { total: 35 } })
+})
+
+test('摘要栏拒绝重复的同仓商品和残缺第一页，不能以成功的空库存代替', async () => {
+  const row = { id: 7, warehouseId: 1 }
+  api.defaults.adapter = paginatedAdapter(() => [row, row], 20, 2)
+  await expect(getLowStockApi()).rejects.toThrow(/重复/)
+  api.defaults.adapter = paginatedAdapter(() => [row], 20, 2)
+  await expect(getLowStockApi()).rejects.toThrow(/不完整/)
+})

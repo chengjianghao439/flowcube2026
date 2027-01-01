@@ -19,7 +19,14 @@ function stockImportOwner(operator) {
 
 function authorizedRun(row, scopeWarehouseIds) {
   if (!row) return null
-  const warehouseIds = Array.isArray(row.warehouse_ids) ? row.warehouse_ids : JSON.parse(row.warehouse_ids)
+  let warehouseIds = row.warehouse_ids
+  if (typeof warehouseIds === 'string') {
+    try { warehouseIds = JSON.parse(warehouseIds) } catch { warehouseIds = null }
+  }
+  if (!Array.isArray(warehouseIds) || warehouseIds.some(id => !Number.isSafeInteger(id) || id < 1)
+    || new Set(warehouseIds).size !== warehouseIds.length || Number(row.inconsistent_scope)) {
+    throw new AppError('原库存导入批次的仓库记录异常，请核对后再操作', 409, 'STOCK_IMPORT_SCOPE_INVALID')
+  }
   if (Array.isArray(scopeWarehouseIds) && warehouseIds.some(id => !scopeWarehouseIds.includes(id))) {
     throw new AppError('原批次涉及已无权限的仓库', 403, 'WAREHOUSE_SCOPE_DENIED')
   }
@@ -28,7 +35,15 @@ function authorizedRun(row, scopeWarehouseIds) {
 
 async function findRun(userId, requestKey) {
   const [[row]] = await pool.query(
-    'SELECT batch_id, body_sha256, warehouse_ids, total_rows FROM inventory_stock_import_runs WHERE user_id=? AND request_key=?',
+    // 迁移 300 前成功行没有仓库字段，保留原批次范围。新行的仓库必须属于原导入范围。
+    `SELECT batch_id, body_sha256, warehouse_ids, total_rows,
+            EXISTS (
+              SELECT 1 FROM inventory_stock_import_rows s
+               WHERE s.batch_id = r.batch_id AND s.applied = 1
+                 AND (JSON_LENGTH(r.warehouse_ids) = 0
+                   OR (s.warehouse_id IS NOT NULL AND NOT JSON_CONTAINS(r.warehouse_ids, CAST(s.warehouse_id AS JSON))))
+            ) AS inconsistent_scope
+       FROM inventory_stock_import_runs r WHERE user_id=? AND request_key=?`,
     [userId, requestKey],
   )
   return row

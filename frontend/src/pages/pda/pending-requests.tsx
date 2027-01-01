@@ -45,6 +45,7 @@ import { reloadSplitRecovery, splitEndpoint } from '@/lib/pdaSplitRecovery'
 import { notifyKitQueryChange } from '@/lib/kitOperationRecovery'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { formatPdaActionError } from '@/utils/displayFormatters'
+import { assertInitFailure, isInitAction, readInitWork } from '@/lib/pdaStockInitRecovery'
 import { outboundTarget, readOutboundBody } from '@/lib/pdaMiscOutboundRecovery'
 import { assertShortageFailure, isShortageAction, readShortageBody } from '@/lib/pdaShortageRecovery'
 
@@ -55,6 +56,7 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
     if (!original) return null
     return original.fromSku ? `/pda/picking/sku/${original.productId}` : `/pda/task/${original.taskId}`
   }
+  if (isInitAction(action)) return readInitWork(record) ? '/pda/stock-init' : null
   if (outboundTarget(action)) return '/pda/misc-outbound'
   const taskId = Number(record.metadata?.taskId ?? 0)
   const checkId = Number(record.metadata?.checkId ?? 0)
@@ -132,6 +134,11 @@ export function resolveQuerySpec(record: PendingRequestRecord): {
       ? { queryAction: record.action }
       : { queryAction: '', blockedMessage: '原报缺记录缺少明细，请保留记录并核对' }
   }
+  if (isInitAction(record.action)) {
+    return readInitWork(record)
+      ? { queryAction: record.action }
+      : { queryAction: '', blockedMessage: '原期初记录缺少批次、明细或作业仓，请保留记录核对' }
+  }
   if (outboundTarget(record.action)) {
     return readOutboundBody(record)
       ? { queryAction: record.action }
@@ -188,6 +195,8 @@ export default function PdaPendingRequestsPage() {
   const canPick = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PICK)
   const hiddenShortage = (record: PendingRequestRecord) => isShortageAction(record.action)
     && (!canPick || !sameBoundWarehouse(record))
+  const hiddenInit = (record: PendingRequestRecord) => isInitAction(record.action)
+    && (!sameBoundWarehouse(record) || !readInitWork(record))
   const hiddenOutbound = (record: PendingRequestRecord) => !!outboundTarget(record.action) && !sameBoundWarehouse(record)
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const splitRecords = splitRecovery.records.filter(r => r.endpoint === splitEndpoint())
@@ -209,7 +218,7 @@ export default function PdaPendingRequestsPage() {
   const totalCount = records.length + splitRecords.length + kitRecords.length
 
   async function handleCheck(record: PendingRequestRecord) {
-    if (checkingKey !== null || hiddenCheck(record) || hiddenOutbound(record) || hiddenShortage(record)) return
+    if (checkingKey !== null || hiddenCheck(record) || hiddenInit(record) || hiddenOutbound(record) || hiddenShortage(record)) return
     if (networkStatus !== 'online') {
       warn('当前网络未恢复，请先等待网络恢复后再查询')
       return
@@ -233,7 +242,7 @@ export default function PdaPendingRequestsPage() {
     const resultLabel = stockcheck ? '盘点' : record.label
     const sameOwner = () => inboundEditOwnerCurrent(owner) && sameReceiptDevice(record)
       && (!stockcheck || (bindingGen === getDeviceBindingGeneration() && !hiddenCheck(record)))
-      && (!outboundTarget(record.action) || bindingGen === getDeviceBindingGeneration())
+      && (!(outboundTarget(record.action) || isInitAction(record.action)) || bindingGen === getDeviceBindingGeneration())
       && (!isShortageAction(record.action) || (bindingGen === getDeviceBindingGeneration() && !hiddenShortage(record)))
     const isStillCurrent = () => sameOwner() && (!isPendingCurrent || isPendingCurrent(record))
 
@@ -268,6 +277,10 @@ export default function PdaPendingRequestsPage() {
         return
       }
       if (status.status === 'failed') {
+        if (isInitAction(record.action)) {
+          await assertInitFailure(record, status, bodyFingerprint)
+          if (!isStillCurrent()) return
+        }
         const shortage = isShortageAction(record.action)
         if (shortage) {
           await assertShortageFailure(record, status, bodyFingerprint)
@@ -371,6 +384,9 @@ export default function PdaPendingRequestsPage() {
           records.map(record => {
             if (hiddenShortage(record)) {
               return <PdaCard key={record.requestKey} className="text-sm text-muted-foreground">报缺结果待确认，请在原设备和原仓库使用有拣货权限的账号核对。</PdaCard>
+            }
+            if (hiddenInit(record)) {
+              return <PdaCard key={record.requestKey} className="text-sm text-muted-foreground">期初结果待确认，请在原设备和原仓库核对。</PdaCard>
             }
             if (hiddenOutbound(record)) {
               return <PdaCard key={record.requestKey} className="text-sm text-muted-foreground">出库结果待确认，请在原设备和原仓库核对。</PdaCard>

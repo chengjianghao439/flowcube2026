@@ -35,18 +35,45 @@ const changeAudit = loadReceiptModule('modules/document-activity/document-change
   'node:crypto': require('node:crypto'), '../../utils/AppError': AppError, '../../utils/operationRequest': requests,
 })
 
-function fixture({ receiptFingerprint = null, responseData = null, status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, replay = false, creditLimit = null, creditUsed = 0, frozenNet = null, code = source() } = {}) {
+function fixture({ receiptFingerprint = null, responseData = null, status = 3, quantity = 10, reserved = 4, shipped = 4, ledger, allowDecimal = 0, pending = false, fault = false, missedLine = false, replay = false, creditLimit = null, creditUsed = 0, frozenNet = null, code = source() } = {}) {
   const order = { id: 9, order_no: '合成续量单', status, customer_id: 5, warehouse_id: 2, total_amount: 200, discount_amount: 0 }
   const item = { id: 19, order_id: 9, product_id: 7, product_name: '合成商品', warehouse_id: 2, unit: '个', quantity, reserved_qty: reserved, dispatched_qty: reserved, shipped_qty: shipped }
   const calls = [], reserves = [], events = []
   let fingerprint = receiptFingerprint
+  let readStart = null
   const initial = JSON.stringify({ order, item })
   const conn = {
     async beginTransaction() { calls.push('begin') },
-    async rollback() { calls.push('rollback'); fingerprint = receiptFingerprint; const old = JSON.parse(initial); Object.assign(order, old.order); Object.assign(item, old.item) },
+    async commit() {
+      assert.equal(JSON.stringify({ order, item }), readStart)
+      readStart = null
+      calls.push('read-commit')
+    },
+    async rollback() {
+      calls.push('rollback')
+      if (readStart != null) {
+        // 旧账差异存在于只读事务开始之前，回滚不得更改它。
+        assert.equal(JSON.stringify({ order, item }), readStart)
+        readStart = null
+        return
+      }
+      fingerprint = receiptFingerprint
+      const old = JSON.parse(initial)
+      Object.assign(order, old.order)
+      Object.assign(item, old.item)
+    },
     release() { calls.push('release') },
     async query(sql, params = []) {
       calls.push(sql)
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') return [[]]
+      if (sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') {
+        readStart = JSON.stringify({ order, item })
+        return [[]]
+      }
+      if (sql.includes('FROM sale_order_items i LEFT JOIN product_items p')) {
+        assert.match(sql, /p.allow_decimal_qty/)
+        return [[{ ...item, allow_decimal_qty: allowDecimal }]]
+      }
       if (sql === 'SELECT id,request_fingerprint FROM operation_requests WHERE id=? FOR SHARE') {
         assert.deepEqual([...params], [1])
         return [[{ id: 1, request_fingerprint: fingerprint }]]
@@ -73,12 +100,14 @@ function fixture({ receiptFingerprint = null, responseData = null, status = 3, q
         assert.deepEqual([...params], [9])
         assert.match(sql, /status\s*=\s*1/)
         assert.match(sql, /ref_type\s*=\s*'sale_order'/)
-        return [ledger ?? [{ product_id: 7, warehouse_id: 2, active_qty: Math.max(0, reserved - shipped) }]]
+        return [(ledger ?? (reserved > shipped ? [{ product_id: 7, warehouse_id: 2, active_qty: reserved - shipped }] : []))
+          .map(row => ({ minimum_qty: row.active_qty, ...row }))]
       }
       if (sql.includes('SELECT id FROM sale_order_events')) return [[]]
       if (sql.includes('FROM sale_order_expected_bindings')) return [[]]
       if (sql.includes('FROM inventory_warehouses')) return [[{ id: 2, name: '合成仓', is_active: 1 }, { id: 3, name: '第二合成仓', is_active: 1 }]]
       if (sql.includes('UPDATE sale_order_items SET warehouse_id')) { item.warehouse_id = params[0]; return [{ affectedRows: 1 }] }
+      if (missedLine && sql.includes('UPDATE sale_order_items SET reserved_qty = reserved_qty')) return [{ affectedRows: 0 }]
       if (sql.includes('UPDATE sale_order_items SET reserved_qty = reserved_qty +')) { item.reserved_qty += params[0]; return [{ affectedRows: 1 }] }
       if (sql.includes('UPDATE sale_order_items SET reserved_qty = reserved_qty -')) { item.reserved_qty -= params[0]; return [{ affectedRows: 1 }] }
       if (sql.includes('SUM(reserved_qty)')) return [[{ remaining: item.reserved_qty }]]
@@ -91,6 +120,7 @@ function fixture({ receiptFingerprint = null, responseData = null, status = 3, q
     '../disposal/disposal.handling.target-guards': { readLink: async () => null, assertSaleItems() {}, assertWarehouse() {} },
     './sale.commercial-store': { assertModel() {}, assertRequestKey() {}, assertRevision() {} },
     '../fulfillment/fulfillment.refresh': { captureDimensions: async () => [], commitFulfillment: async current => { assert.equal(current, conn); calls.push('commit') } },
+    '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
     '../../config/db': { pool: { getConnection: async () => conn, query: (...args) => conn.query(...args) } },
     '../../utils/warehouseScope': { assertInScope },
     '../../utils/AppError': AppError,
@@ -100,6 +130,7 @@ function fixture({ receiptFingerprint = null, responseData = null, status = 3, q
     '../../constants/documentStatusRules': rules,
     '../../constants/saleOrderStatus': { SALE_STATUS },
     '../../constants/settlementType': require('../backend/src/constants/settlementType'),
+    '../../utils/creditAmounts': require('../backend/src/utils/creditAmounts'),
     '../../utils/creditExposure': { getSaleCreditExposure: async (_conn, customerId, orderId, nominalNet) => { assert.equal(customerId, 5); assert.equal(orderId, 9); return { used: creditUsed, thisAmount: frozenNet ?? nominalNet } }, hasCreditOverridePermission: async () => false },
     '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => null },
     '../document-activity/document-change-audit': changeAudit,
@@ -110,13 +141,14 @@ function fixture({ receiptFingerprint = null, responseData = null, status = 3, q
       reserve: async (current, args) => { assert.equal(current, conn); reserves.push(args) },
       partialReleaseByProduct: async current => { assert.equal(current, conn); calls.push('partial-release') },
     },
-    './sale.contracts': { getNetOrderAmount: (total, discount) => total - discount, saleOperationAction: (action, id) => `sale.${action}:${id}` },
+    './sale.contracts': { remainingSaleQty: require('../backend/src/modules/sale/sale.contracts').remainingSaleQty, getNetOrderAmount: (total, discount) => total - discount, saleOperationAction: (action, id) => `sale.${action}:${id}` },
     './sale.edit-baseline': require('../backend/src/modules/sale/sale.edit-baseline'),
     './sale.events': require('../backend/src/modules/sale/sale.events'),
     './sale.items': require('../backend/src/modules/sale/sale.items'),
     './sale.shipping-quantity': require('../backend/src/modules/sale/sale.shipping-quantity'),
+    './sale.reservation-ledger': require('../backend/src/modules/sale/sale.reservation-ledger'),
     '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
-    '../inventory/inventory.service': { getAvailabilityByProducts: async () => { calls.push('availability'); return [] } },
+    '../inventory/inventory.service': { getAvailabilityByProducts: async (_options, current) => { assert.equal(current, conn); calls.push('availability'); return [] } },
   }
   const mod = { exports: {} }
   vm.runInNewContext(code, { module: mod, require: name => mocks[name] || {} }, { filename: file })
@@ -203,6 +235,7 @@ test('部分实发后旧单仅记录活动预占，预览、显式补占和整�
     f.item.dispatched_qty = shipped
     const conflict = { code: 'SALE_RESERVATION_LEDGER_MISMATCH' }
     await assert.rejects(f.svc.getReservePreview(9, [2]), conflict)
+    assert.equal(f.item.reserved_qty, 9 - shipped)
     await assert.rejects(reserve(f, 1), conflict)
     assert.equal(f.reserves.length, 0)
     assert.equal(f.events.length, 0)
@@ -224,6 +257,31 @@ test('旧单活动量缺失、串仓、串商品或多出账本行都阻止补�
   f.item.warehouse_id = null
   await reserve(f, 0.7)
   assert.equal(f.item.reserved_qty, 1)
+})
+test('无实发也逐商品仓核对，拒绝草稿错记、缺失和负数抵消', async () => {
+  const held = { product_id: 7, warehouse_id: 2, active_qty: 4 }
+  for (const [status, reserved, ledger] of [
+    [1, 0, [held]], [1, 4, [{ ...held, active_qty: 3 }]], [6, 4, []], [6, 4, [{ ...held, minimum_qty: -1 }]],
+    [3, 4, [{ ...held, warehouse_id: 3 }]],
+  ]) {
+    const f = fixture({ status, reserved, shipped: 0, ledger })
+    const conflict = { statusCode: 409, code: 'SALE_RESERVATION_LEDGER_MISMATCH' }
+    await assert.rejects(f.svc.getReservePreview(9, [2]), conflict)
+    await assert.rejects(reserve(f, 1), conflict)
+    assert.equal(f.reserves.length, 0)
+    assert.equal(f.events.length, 0)
+  }
+})
+test('补占或按行释放时累计数量丢写，业务、事件和回执不得提交', async () => {
+  for (const increase of [false, true]) {
+    const f = fixture({ status: 6, reserved: 4, shipped: 0, missedLine: true })
+    const attempt = increase ? reserve(f, 1) : f.svc.releaseStock(9, actor, [{ id: 19, qty: 1 }], [2])
+    await assert.rejects(attempt, { statusCode: 409, code: 'SALE_RESERVATION_LEDGER_MISMATCH' })
+    assert.ok(f.calls.includes('rollback'))
+    assert.ok(!f.calls.includes('commit') && !f.calls.includes('receipt'))
+    assert.equal(f.events.length, 0)
+    assert.equal(f.item.reserved_qty, 4)
+  }
 })
 test('部分实发后保留原未派预占，只补确实剩余的一件', async () => {
   const f = fixture({ quantity: 10, reserved: 9, shipped: 6 })
@@ -532,4 +590,53 @@ test('旧箱分仓和再次分仓保留首次报价来源，金额与录入规�
   assert.deepEqual(root, { sourceItemId: 19, unit: '个', entryUnit: '箱', quantity: 12, entryQty: 1, conversionRate: 12 })
   assert.deepEqual(await split(11, root), root)
   assert.equal((await split(10)).conversionRate, 10)
+})
+
+test('额度刚好用满时预览和占库不误报超限，万分之一真实超额仍须批准', async () => {
+  const equal = fixture({ creditLimit: '0.3000', creditUsed: 0.1, frozenNet: 0.2 })
+  const { credit } = await equal.svc.getReservePreview(9, [2])
+  assert.equal(credit.willExceed, false)
+  assert.equal(credit.overAmount, 0)
+  await reserve(equal)
+  assert.equal(equal.item.reserved_qty, 10)
+  const exceeded = fixture({ creditLimit: '0.2999', creditUsed: 0.1, frozenNet: 0.2 })
+  const live = await exceeded.svc.getReservePreview(9, [2])
+  assert.equal(live.credit.willExceed, true)
+  assert.equal(live.credit.overAmount, 0.0001)
+  await assert.rejects(reserve(exceeded), { code: 'CREDIT_LIMIT_EXCEEDED' })
+  assert.equal(exceeded.reserves.length, 0)
+  assert.ok(exceeded.calls.includes('rollback'))
+})
+
+test('预览和整单补占的 0.30−0.10 都传递 0.20，原始超精度仍拒绝', async () => {
+  const input = { status: 6, quantity: 0.3, reserved: 0.1, shipped: 0, allowDecimal: 1 }
+  const f = fixture(input)
+  const preview = await f.svc.getReservePreview(9, [2])
+  assert.equal(preview.items[0].remainToReserve, 0.2)
+  const full = fixture(input)
+  await full.svc.reserveStock(9, actor, [], options)
+  assert.equal(full.reserves[0].qty, 0.2)
+  assert.equal(full.reserves.length, 1)
+  assert.ok(full.calls.some(sql => /FROM inventory_warehouses WHERE id IN \(\?\).*ORDER BY id FOR SHARE/.test(sql)))
+  await assert.rejects(reserve(fixture(input), 0.199), { code: 'QTY_DECIMALS_EXCEEDED' })
+})
+
+test('占库预览在一个只读事务内完成，成功提交，跨仓回滚释放且不读取库存', async () => {
+  for (const denied of [false, true]) {
+    const f = fixture()
+    if (denied) f.item.warehouse_id = 3
+    const read = f.svc.getReservePreview(9, [2])
+    if (denied) await assert.rejects(read, { code: 'WAREHOUSE_SCOPE_DENIED' })
+    else {
+      const result = await read
+      assert.equal(result.items[0].allowDecimalQty, false)
+    }
+    assert.deepEqual(f.calls.slice(0, 2), [
+      'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',
+      'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY',
+    ])
+    assert.deepEqual(f.calls.slice(-2), [denied ? 'rollback' : 'read-commit', 'release'])
+    assert.equal(f.calls.filter(call => call === 'availability').length, denied ? 0 : 1)
+    assert.ok(!f.calls.some(sql => /FOR (?:UPDATE|SHARE)|^UPDATE |^INSERT |^DELETE /.test(sql)))
+  }
 })

@@ -91,7 +91,10 @@ async function removeMyAvatar(req, res, next) {
 }
 
 async function myWarehouseScope(req, res, next) {
-  try { return successResponse(res, await usersService.getWarehouseScope(req.user.userId), '查询成功') } catch (err) { next(err) }
+  try {
+    const scope = await usersService.getWarehouseScope(req.user.userId, req.user, req.query?.review === '1')
+    return successResponse(res, scope, '查询成功')
+  } catch (err) { next(err) }
 }
 
 async function create(req, res, next) {
@@ -130,8 +133,19 @@ async function remove(req, res, next) {
   }
 }
 
-const warehouseScope = async(req,res,next)=>{ try{return successResponse(res,await usersService.getWarehouseScope(+req.params.id),'查询成功')}catch(e){next(e)} }
-const setWarehouseScope = async(req,res,next)=>{ try{return successResponse(res,await usersService.setWarehouseScope(+req.params.id,req.body.warehouseIds,req.user),'仓库数据权限已更新')}catch(e){next(e)} }
+async function warehouseScope(req, res, next) {
+  try {
+    return successResponse(res, await usersService.getWarehouseScope(req.params.id, req.user, req.query.review === '1'), '查询成功')
+  } catch (error) { next(error) }
+}
+
+async function setWarehouseScope(req, res, next) {
+  try {
+    const { warehouseIds, unrestricted, reviewVersion } = req.body
+    const result = await usersService.setWarehouseScope(req.params.id, warehouseIds, req.user, { unrestricted, reviewVersion })
+    return successResponse(res, result, '仓库数据权限已更新')
+  } catch (error) { next(error) }
+}
 
 module.exports = {
   assignableRoles,

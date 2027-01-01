@@ -1,6 +1,7 @@
 'use strict'
 
-const { collectExportRows, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
+const { pool } = require('../../config/db')
+const { collectSnapshotExportRows, collectExportRows, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
 const { normalizeExportDateTime } = require('../../utils/excelExport')
 const disposalService = require('../disposal/disposal.service')
 const stockcheckCycleService = require('../stockcheck/stockcheck.cycle')
@@ -63,22 +64,21 @@ async function getDisposalsExportPayload(query = {}) {
 /** ABC 分类结果 */
 async function getAbcExportPayload(query = {}) {
   const list = await stockcheckCycleService.listAbc({
-    warehouseId: query.warehouseId || null,
-    abcClass: query.abcClass || null,
+    warehouseId: query.warehouseId, abcClass: query.abcClass, keyword: query.keyword, snapshotId: query.snapshotId,
     scopeWarehouseIds: query.scopeWarehouseIds ?? null,
-  })
+  }, { exporting: true })
   const rows = list.map(a => ({
     warehouse_name: a.warehouseName,
     product_code: a.productCode,
     product_name: a.productName,
     abc_class: a.abcClass,
-    metric_type_name: a.metricType === 'sold_value' ? '销售额'
+    metric_type_name: a.metricType === 'sold_value' ? '出库消耗金额'
       : a.metricType === 'sold_qty' ? '销量'
-      : a.metricType === 'stock_value' ? '库存价值'
+      : a.metricType === 'stock_value' ? '库存占用金额'
       : a.metricType || '—',
     metric_value: a.metricValue,
     cumulative_pct: a.cumulativePct != null ? Math.round(Number(a.cumulativePct) * 10000) / 100 : '',
-    window_days: a.windowDays,
+    window_days: a.metricType === 'stock_value' ? null : a.windowDays,
     computed_at: normalizeExportDateTime(a.computedAt),
   }))
   return buildExportPayload({
@@ -261,7 +261,7 @@ async function getPlasticBoxesExportPayload(query = {}) {
 
 /** 库位 / 货架 / 分拣格 */
 async function getLocationsExportPayload(query = {}) {
-  const { list } = await collectExportRows(locationsService.findAll, query)
+  const { list } = await collectSnapshotExportRows(pool, locationsService.findAll, query)
   const rows = list.map(l => ({
     code: l.code,
     barcode: l.barcode || '—',
@@ -274,6 +274,8 @@ async function getLocationsExportPayload(query = {}) {
     position: l.position != null ? l.position : '',
     is_active: Number(l.status) === 1 ? '启用' : '停用',
     remark: l.remark || '',
+    capacity: l.capacity,
+    ...(query.includeContainerCount ? { container_count: l.containerCount } : {}),
   }))
   return buildExportPayload({
     filenamePrefix: '库位列表',
@@ -290,13 +292,15 @@ async function getLocationsExportPayload(query = {}) {
       { header: '位', key: 'position', width: 8 },
       { header: '状态', key: 'is_active', width: 8 },
       { header: '备注', key: 'remark', width: 24 },
+      { header: '容量', key: 'capacity', width: 12 },
+      ...(query.includeContainerCount ? [{ header: '在库条码数', key: 'container_count', width: 14 }] : []),
     ],
     rows,
   })
 }
 
 async function getRacksExportPayload(query = {}) {
-  const { list } = await collectExportRows(racksService.findAll, query)
+  const { list } = await collectSnapshotExportRows(pool, racksService.findAll, query)
   const rows = list.map(r => ({
     code: r.code,
     barcode: r.barcode || '—',

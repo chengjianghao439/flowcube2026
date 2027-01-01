@@ -131,3 +131,19 @@ test('循环盘同日部分失败可重启补齐，两个调度器只提交一�
     }
   }
 })
+
+test('ABC 商品分档和导出使用相同来源、范围及总数', { timeout: 45000 }, async t => {
+  await require('./helpers/stockcheckAbc').verifyAbcRows(t, pool, restart())
+})
+
+test('ABC 重算先锁本仓，精确判档并整批发布', { timeout: 30000 }, async t => {
+  await require('./helpers/stockcheckRecompute').verifyRecompute(t, pool, restart())
+})
+
+test('循环盘规则的本仓优先、手工候选、覆盖率与并发保存', { timeout: 30000 }, async t => {
+  await require('./helpers/stockcheckRules').verifyRules(t, pool, restart())
+})
+
+test('盘点按实际下发时生效的规则和范围验证商品', { timeout: 30000 }, async t => {
+  await require('./helpers/stockcheckCandidateCreation')(t, pool, restart(), stockcheck)
+})

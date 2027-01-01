@@ -31,7 +31,11 @@ async function collectExportRows(findPage, query = {}) {
 }
 
 async function collectSnapshotExportRows(pool, findPage, query) {
-  return withExportSnapshot(pool, conn => collectExportRows(options => findPage(options, conn), query))
+  return withExportSnapshot(pool, async conn => {
+    // 会随数据库时间变化的条件在快照开始后仅求值一次，所有页面共用。
+    const filters = typeof query === 'function' ? await query(conn) : query
+    return collectExportRows(options => findPage(options, conn), filters)
+  })
 }
 
 module.exports = { collectExportRows, collectSnapshotExportRows, withExportSnapshot, assertExportLimit, EXPORT_MAX_ROWS }

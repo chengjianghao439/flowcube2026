@@ -7,9 +7,11 @@ interface SettingsData { list: SettingItem[]; map: Record<string, { value: strin
 
 export const getSettingsApi = (config?: AxiosRequestConfig) => config === undefined ? client.get<SettingsData>('/settings') : client.get<SettingsData>('/settings', config)
 export const updateSettingsApi = (data: Record<string, string>) => client.put<null>('/settings', data)
-export const getRolesApi = () => client.get<{ id: number; code: string; name: string; remark: string; is_system: number }[]>('/roles')
-export const createRoleApi = (d: { code: string; name: string; remark?: string }) => client.post<{ id: number }>('/roles', d)
-export const deleteRoleApi = (id: number) => client.delete<null>(`/roles/${id}`)
+type SettingRole = { id: number; code: string; name: string; remark: string; is_system: number }
+export const getRolesApi = (config?: AxiosRequestConfig) => config === undefined
+  ? client.get<SettingRole[]>('/roles') : client.get<SettingRole[]>('/roles', config)
+export const createRoleApi = (d: { code: string; name: string; remark?: string }, config?: AxiosRequestConfig) => client.post<{ id: number }>('/roles', d, config)
+export const deleteRoleApi = (id: number, config?: AxiosRequestConfig) => client.delete<null>(`/roles/${id}`, config)
 
 // ─── 品牌 Logo ────────────────────────────────────────────────────────────
 // 后端返回相对路径 /api/settings/logo/image?v=<时间戳>。resolveApiFetchUrl 会自带

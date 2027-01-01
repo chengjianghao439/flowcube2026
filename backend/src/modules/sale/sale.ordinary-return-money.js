@@ -8,6 +8,7 @@ const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 
 const CASH_POLICY='cash-cents-v1'
 const cash=require('../../utils/cashMoney')
+const { hasValidNetBalance } = require('../payments/payment-balances')
 function cashBasis(basis){
   const gross=cash.storedCashCents(basis.gross_basis,'原销售合计'),discount=cash.storedCashCents(basis.discount_basis,'原整单折扣'),net=cash.storedCashCents(basis.net_basis,'原净成交额')
   if(gross<0n||discount<0n||discount>gross||net!==gross-discount)review('原分位净成交预算不闭合')
@@ -15,10 +16,18 @@ function cashBasis(basis){
   if([...budgets.values()].some(n=>n<0n)||[...budgets.values()].reduce((n,a)=>n+a,0n)!==gross)review('原行分位预算与整单不闭合')
   return {...basis,cashGross:gross,cashNet:net,budgets,cashPolicy:CASH_POLICY}
 }
-function vector(basis,entries){
-  const map=new Map(),byId=new Map(basis.snapshot.items.map(s=>[s.id,s]))
-  for(const entry of entries){const id=Number(entry.id),q=decimalUnits(entry.quantity,2);if(map.has(id)||!byId.has(id)||q<0n||q>decimalUnits(byId.get(id).quantity,2))review('执行时原行已发向量无效');map.set(id,q)}
-  if(map.size!==byId.size)review('执行时已发向量缺少原行')
+function vector(basis, entries) {
+  if (!Array.isArray(entries)) review('执行时已发向量缺少原行')
+  const map = new Map(), byId = new Map(basis.snapshot.items.map(s => [s.id, s]))
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) review('执行时原行已发向量无效')
+    const id = Number(entry.id), q = decimalUnits(entry.quantity, 2)
+    if (map.has(id) || !byId.has(id) || q < 0n || q > decimalUnits(byId.get(id).quantity, 2)) {
+      review('执行时原行已发向量无效')
+    }
+    map.set(id, q)
+  }
+  if (map.size !== byId.size) review('执行时已发向量缺少原行')
   return map
 }
 function vectorData(basis,values){return basis.snapshot.items.map(s=>({id:s.id,quantity:textAt(values.get(s.id)||0n,2)}))}
@@ -79,7 +88,7 @@ function parseSnapshot(row) {
   const seen = new Set()
   let originalGross = 0n
   for (const item of snapshot.items) {
-    if (!Number.isSafeInteger(item.id) || item.id <= 0 || seen.has(item.id)
+    if (!item || typeof item !== 'object' || !Number.isSafeInteger(item.id) || item.id <= 0 || seen.has(item.id)
       || !Number.isSafeInteger(item.productId) || item.productId <= 0
       || !Number.isSafeInteger(item.warehouseId) || item.warehouseId <= 0) review('原销售明细身份不唯一')
     seen.add(item.id)
@@ -423,15 +432,17 @@ async function complete(conn, returnId, taskId, context=null) {
   return cash.cashNumber(total)
 }
 function priorReceivable(basis){return cash.cashNumber(cashTarget(basis,basis.shipped)-basis.previous.financial)}
-function assertReceivableRow(basis,row){
-  const expected=cash.storedCashCents(priorReceivable(basis),'原已发净应收')
+function assertReceivableRow(basis,row,adjusted=0n){
+  const expected=cash.storedCashCents(priorReceivable(basis),'原已发净应收') - adjusted
+  if (expected < 0n) review('生效调整金额超出已发净应收')
   if(!row){if(expected!==0n)review('缺少原已发正额应收');return}
   const total=cash.storedCashCents(row.total_amount,'原应收总额'),paid=cash.storedCashCents(row.paid_amount,'原已收金额'),balance=cash.storedCashCents(row.balance,'原应收余额')
-  if(total!==expected||balance!==(total>paid?total-paid:0n))review('原应收量额与已发及已退实际分位事实不一致')
+  if (total !== expected || !hasValidNetBalance(total, paid, balance)) review('原应收量额与已发及已退实际分位事实不一致')
 }
 async function assertCurrentReceivable(conn,basis){
-  const [[row]]=await conn.query('SELECT total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR SHARE',[basis.orderId])
-  assertReceivableRow(basis,row)
+  const [[row]]=await conn.query('SELECT id,party_id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR SHARE',[basis.orderId])
+  const { activeAdjustmentCents } = require('../payments/record-adjustments')
+  assertReceivableRow(basis, row, row ? await activeAdjustmentCents(conn, row, 2) : 0n)
 }
 async function orderMoney(conn, orderId, context=null) {
   let basis = context

@@ -1,6 +1,8 @@
 import type { AxiosRequestConfig } from 'axios'
 import type { ProcurementSupply } from './procurement-supply'
 import { payloadClient as apiClient } from './client'
+import { pendingPage } from './pendingLabelPages'
+import { inventoryLogQuantity } from '@/lib/inventoryLogQuantity'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { PaginatedData, QueryParams } from '@/types'
 import type { InventoryLog, StockChangeParams, InventoryOverviewParams, InventoryOverviewResult, InventoryContainer } from '@/types/inventory'
@@ -15,8 +17,25 @@ export const getInventoryReservationSnapshotApi = (params: InventoryReservationS
 
 export const getLogsApi     = async (p: QueryParams, signal?: AbortSignal) => apiClient.get<PaginatedData<InventoryLog>>('/inventory/logs', { params: p, signal })
 
-/** 修复缓存漂移（成本对账页按钮）：仅重算存在漂移的 SKU+仓库,返回修复明细 */
-export const resyncStockApi = async () => apiClient.post<{ ok: boolean; fixed: number; total: number; rows: Array<{ productId: number; warehouseId: number; before: number; after: number }> }>('/inventory/resync-stock')
+interface StockCorrectionRow { productId: number; warehouseId: number; before: number; after: number }
+export interface StockCorrectionReceipt {
+  ok: boolean
+  fixed: number
+  total: number
+  reservedFixed: number
+  affectedDimensions: number
+  rows: StockCorrectionRow[]
+  reservedRows: StockCorrectionRow[]
+}
+
+// 只提交操作员已确认的版本。超时后以新对账为准，不能自动重放。
+export async function resyncStockApi(reviewVersion: string, config?: AxiosRequestConfig) {
+  if (typeof reviewVersion !== 'string' || !/^[a-f0-9]{64}$/.test(reviewVersion)) throw Error('对账版本无效，请重新核对')
+  return apiClient.post<StockCorrectionReceipt>('/inventory/resync-stock', { reviewVersion }, {
+    ...config, automaticReplay: false, skipGlobalError: true,
+  })
+}
+
 // 手动出库是 changeStock 唯一还活着的分支（inbound/adjust 后端已 403 关闭，见
 // inventory.service.js 的 type !== 2 分支），其幂等键由后端 extractRequestKey 消费，
 // 故此处必须带 X-Request-Key，否则网络重试会重复扣减容器库存（2026-09-26 一致性审查 · 任务 4）。
@@ -47,8 +66,10 @@ export interface ContainerLogItem {
 /** 单容器流水（库存条码/散件盒通用），个体条码的追溯时间线 */
 export const getContainerLogsApi = async (containerId: number) => {
   const logs = await apiClient.get<ContainerLogItem[]>(`/inventory/containers/${containerId}/logs`)
-  // 出库日志可以存正数量，按变动方向展示；调整日志的原始符号有业务意义。
-  return logs.map(log => log.type === 2 && log.qty > 0 ? { ...log, qty: -log.qty } : log)
+  return logs.map(log => {
+    const qty = inventoryLogQuantity(log.type, log.qty)
+    return log.qty === qty ? log : { ...log, qty }
+  })
 }
 
 export const getContainerByBarcodeApi = async (barcode: string, config?: Parameters<typeof apiClient.get>[1]) =>
@@ -96,6 +117,23 @@ export const getInventoryProductByBarcodeApi = async (
 
 // ─── PDA 只读库存查询（无副作用）──────────────────────────────────────────
 
+export interface InventoryPageParams { page: number; pageSize: number }
+export interface InventoryContainerPage extends InventoryPageParams { total: number }
+export interface InventoryUnitTotal {
+  unit: string | null
+  containerCount: number
+  skuCount: number
+  totalQty: number | null
+}
+export interface InventoryPlaceSummary {
+  containerCount: number
+  skuCount: number
+  totalQty: number | null
+  unitTotals?: InventoryUnitTotal[]
+}
+
+export const inventoryFirstPage: InventoryPageParams = Object.freeze({ page: 1, pageSize: 10 })
+
 export interface InventoryQueryContainer {
   containerId: number
   barcode: string
@@ -113,6 +151,7 @@ export interface InventoryQueryContainer {
   /** 旧服务缺省。查询页只展示调拨在途状态，不读取调拨单号。 */
   inTransit?: boolean
   individual: boolean
+  locked?: boolean
   lockedByTaskId: number | null
   lockedByTaskNo: string | null
   isLegacy?: boolean
@@ -120,10 +159,11 @@ export interface InventoryQueryContainer {
   productBindings?: InventoryProductBindingSummary[]
 }
 
-export const queryInventoryByBarcodeApi = async (barcode: string) =>
+export const queryInventoryByBarcodeApi = async (barcode: string, signal?: AbortSignal) =>
   apiClient.get<InventoryQueryContainer[]>(`/inventory/query-by-barcode`, {
-    params: { barcode },
+    params: { barcode }, signal,
     skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
   })
 
 export interface InventoryLocationQueryResult {
@@ -135,17 +175,16 @@ export interface InventoryLocationQueryResult {
     warehouseName: string
     status: number
   }
-  summary: {
-    containerCount: number
-    skuCount: number
-    totalQty: number
-  }
+  summary: InventoryPlaceSummary
+  containerPage?: InventoryContainerPage
   containers: InventoryQueryContainer[]
 }
 
-export const queryInventoryByLocationApi = async (code: string) =>
+export const queryInventoryByLocationApi = async (
+  code: string, signal?: AbortSignal, paging = inventoryFirstPage, config?: AxiosRequestConfig,
+) =>
   apiClient.get<InventoryLocationQueryResult>('/inventory/query-by-location', {
-    params: { code },
+    ...config, params: { code, ...paging }, signal, listMode: 'paged',
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })
@@ -172,6 +211,7 @@ export interface ProductInventoryContainer {
   remainingQty: number
   containerKind: 'inventory' | 'plastic_box'
   individual: boolean
+  locked?: boolean
   lockedByTaskId: number | null
   lockedByTaskNo: string | null
 }
@@ -189,6 +229,8 @@ export interface ProductInventoryQueryGroup {
   availableQty: number
   lockedQty: number
   bindings: InventoryProductBindingSummary[]
+  containerPage?: InventoryContainerPage
+  hasMoreProducts?: boolean
   containers: ProductInventoryContainer[]
 }
 
@@ -203,12 +245,8 @@ export interface InventoryRackQueryResult {
     warehouseName: string
     activeLocationCount: number
   }
-  summary: {
-    containerCount: number
-    skuCount: number
-    totalQty: number
-    bindingCount: number
-  }
+  summary: InventoryPlaceSummary & { bindingCount: number }
+  containerPage?: InventoryContainerPage
   bindings: Array<{
     id: number
     productId: number
@@ -225,16 +263,23 @@ export interface InventoryRackQueryResult {
   containers: InventoryQueryContainer[]
 }
 
-export const queryInventoryByProductKeywordApi = async (keyword: string) =>
+export const queryInventoryByProductKeywordApi = async (keyword: string, signal?: AbortSignal) =>
   apiClient.get<ProductInventoryQueryGroup[]>('/inventory/query-by-product', {
-    params: { keyword },
+    params: { keyword, ...inventoryFirstPage }, signal, listMode: 'paged',
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })
 
-export const queryInventoryByRackApi = async (code: string) =>
+export const queryInventoryProductPageApi = async (productId: number, paging: InventoryPageParams, signal: AbortSignal) =>
+  apiClient.get<ProductInventoryQueryGroup | []>('/inventory/query-by-product', {
+    params: { productId, ...paging }, signal, listMode: 'paged',
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
+
+export const queryInventoryByRackApi = async (code: string, signal?: AbortSignal, paging = inventoryFirstPage) =>
   apiClient.get<InventoryRackQueryResult>('/inventory/query-by-rack', {
-    params: { code },
+    params: { code, ...paging }, signal, listMode: 'paged',
     skipGlobalError: true,
     headers: { 'X-Client': 'pda' },
   })
@@ -447,6 +492,8 @@ export interface PendingConfirmContainerPage {
   list: PendingConfirmContainer[]
   total: number
   awaitingPrintTotal?: number
+  revision?: string
+  legacyLimited?: boolean
   page: number
   pageSize: number
 }
@@ -464,25 +511,30 @@ export const getPendingConfirmContainersPagedApi = async (
   config?: AxiosRequestConfig,
 ): Promise<PendingConfirmContainerPage> => {
   const page = params?.page ?? 1
-  const pageSize = params?.pageSize ?? 100
+  const pageSize = Math.min(params?.pageSize ?? 100, 200)
   const res = await apiClient.get<PendingConfirmContainerPage | PendingConfirmContainer[]>(
     '/inventory/containers/pending-confirm',
     {
       ...config,
-      params: { page, pageSize },
+      headers: { ...config?.headers, 'X-Client': 'pda' },
+      params: { page, pageSize, includeRevision: 1 },
       listMode: 'paged',
       skipGlobalError: true,
     },
   )
-  if (Array.isArray(res)) {
-    return { list: res, total: res.length, page: 1, pageSize: res.length || pageSize }
-  }
-  return res ?? { list: [], total: 0, page, pageSize }
+  return pendingPage(res, page, pageSize, config?._pdaWarehouseId)
+}
+
+export interface SplitBarcodeConfirmation {
+  barcode: string
+  expectedContainer?: { containerId: number; productId?: number; qty?: number }
+  locationId?: number | null
+  expectedLocation?: { code: string; scan: string }
 }
 
 /** 扫码确认拆合/还原生成的新条码（待确认 → 正式生效在库，仅限 PDA） */
 export const confirmSplitBarcodeApi = async (
-  body: { barcode: string; locationId?: number | null },
+  body: SplitBarcodeConfirmation,
   config?: AxiosRequestConfig,
 ) =>
   apiClient.post<ConfirmSplitBarcodeResult>('/inventory/containers/confirm-barcode', body, {
@@ -628,10 +680,19 @@ export const saveStockPoliciesApi = async (items: Array<{ productId: number; war
 
 // ─── 存放时长与滞销报表（文档 09）──────────────────────────────────────────────────
 
-export interface AgingBucket { bucket: string; skuCount: number; totalQty: number; totalValue: number }
+export interface AgingBucket {
+  bucket: string
+  skuCount: number
+  totalQty: number | null
+  totalValue: number
+  unitTotals?: Array<{ unit: string | null; skuCount: number; totalQty: number | null }>
+  zeroCostSkuCount?: number
+}
 export interface AgingItem {
   id: string
-  productId: number; productCode: string; productName: string; unit: string
+  productId: number; productCode: string; productName: string; unit: string | null
+  unitCost?: number
+  unitCostSource?: 'avg_cost' | 'cost_price' | 'zero_fallback'
   articleNumber: string | null; spec: string | null; color: string | null
   warehouseId: number; warehouseName: string
   qty0_30: number; qty30_60: number; qty60_90: number; qty90p: number
@@ -639,14 +700,19 @@ export interface AgingItem {
   lastOutboundAt: string | null; daysSinceOutbound: number | null; isStale: boolean
 }
 interface InventoryAgingReport {
+  asOfDate?: string | null
+  snapshotId?: string
+  truncated?: boolean
   buckets: AgingBucket[]
   list: AgingItem[]
   pagination: { page: number; pageSize: number; total: number }
   staleDays: number
 }
 
-export const getInventoryAgingApi = (p: { page?: number; pageSize?: number; keyword?: string; warehouseId?: number | null; staleDays?: number }) =>
-  apiClient.get<InventoryAgingReport>('/inventory/aging', { params: p })
+export const getInventoryAgingApi = (p: { page?: number; pageSize?: number; keyword?: string; warehouseId?: number | null; staleDays?: number }, signal?: AbortSignal) =>
+  apiClient.get<InventoryAgingReport>('/inventory/aging', {
+    params: { ...p, readMode: 'snapshot' }, signal, listBatchSize: 500, skipGlobalError: true,
+  })
 
 // ─── 库存初始化导入（POST /import/stock）────────────────────────────────────────────────
 

@@ -13,7 +13,11 @@ const vParams = s => (req,res,next) => {
   if (!r.success) return res.status(400).json({success:false,message:r.error.issues.map(e=>e.message).join('；'),data:null})
   req.params = r.data; next()
 }
-const idSchema = z.object({ roleId: z.coerce.number().int().positive('roleId 必须为正整数') })
+const idSchema = z.object({ roleId: z.string().regex(/^[1-9]\d*$/, '角色编号无效').transform(Number).refine(Number.isSafeInteger, '角色编号无效') })
+const permissionsSchema = z.object({
+  permissions: z.array(z.string().min(1).max(100)),
+  reviewVersion: z.string().regex(/^[a-f0-9]{64}$/, '原权限版本无效').optional(),
+}).strict()
 
 const duplicateSchema = z.object({
   code:   z.string().trim().min(1, '角色编码不能为空').max(50, '角色编码最长 50 字符'),
@@ -52,7 +56,7 @@ router.post('/:roleId/duplicate',
 
 // 更新角色权限（仅超管，2026-08-22 加固）：role.assign 是提权链的根——
 // 持该权限者可给任意角色（含自己）授 user.update/role.assign/settings.update 等
-// 管理权限。权限码本身可被授予，故在路由层再加「仅超管」硬校验。
+// 管理权限。历史角色可能保留该权限码，路由与写事务均要求系统管理员身份。
 router.put('/:roleId/permissions',
   requirePermission(PERMISSIONS.ROLE_ASSIGN),
   (req, res, next) => {
@@ -62,17 +66,8 @@ router.put('/:roleId/permissions',
     return next()
   },
   vParams(idSchema),
-  async (req, res, next) => {
-    try {
-      const roleId = req.params.roleId
-      if (roleId === 1) throw new AppError('管理员权限不可修改', 400)
-      const { permissions } = req.body
-      if (!Array.isArray(permissions)) throw new AppError('permissions 格式错误', 400)
-      req.params.roleId = roleId
-      req.body.permissions = permissions
-      return ctrl.updatePermissions(req, res, next)
-    } catch (e) { next(e) }
-  },
+  validateBody(permissionsSchema),
+  ctrl.updatePermissions,
 )
 
 // 新增角色（仅超管，同 updatePermissions/duplicate 的提权链防护）

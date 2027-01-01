@@ -102,7 +102,7 @@ export function QueryErrorState({
       action={
         <div className="space-y-3">
           <div className="flex flex-wrap justify-center gap-2">
-            <Button onClick={onRetry} disabled={retryDisabled}>{retryLabel}</Button>
+            <Button type="button" onClick={onRetry} disabled={retryDisabled}>{retryLabel}</Button>
             {extraAction}
             {hasDetail && (
               <Button type="button" variant="outline" aria-expanded={showDetail} onClick={() => setShowDetail(v => !v)}>

@@ -8,7 +8,7 @@ export const getRefundListApi = (params: object) =>
   client.get<PaginatedData<RefundOrder>>('/refunds', { params })
 
 export const getRefundDetailApi = (id: number) =>
-  client.get<RefundOrder>(`/refunds/${id}`)
+  client.get<RefundOrder>(`/refunds/${id}`, { params: { trace: 1 } })
 
 export const createRefundApi = (data: CreateRefundParams, requestKey: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; refundNo: string }>('/refunds', data, {
@@ -25,10 +25,11 @@ export const executeRefundApi = (
   id: number,
   requestKey?: string,
   config?: AxiosRequestConfig,
+  expectedVersion?: string,
 ) =>
   client.post<{ id: number; refundNo: string; amount: number }>(
     `/refunds/${id}/execute`,
-    undefined,
+    expectedVersion == null ? undefined : { expectedVersion },
     { ...config, automaticReplay: false, ...(requestKey && { headers: withRequestKeyHeaders(requestKey) }) },
   )
 

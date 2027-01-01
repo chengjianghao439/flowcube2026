@@ -250,7 +250,11 @@ test('真实引擎拒绝目标为来源自身，拒绝前没有任何库存写�
   const source = { id: 11, barcode: 'B11', product_id: 3, warehouse_id: 8, remaining_qty: 30, status: 1, container_type: 2, initial_qty: 30 }
   const target = { ...source, id: 12, barcode: 'B12', remaining_qty: 0 }
   const conn = { async query(sql, params) {
-    if (sql.includes('SUM(remaining_qty)')) return [[{ total: 30 }]]
+    if (sql.includes('allow_decimal_qty')) {
+      assert.match(sql, /FOR SHARE/)
+      return [[{ id: 3, allow_decimal_qty: 0 }]]
+    }
+    if (sql.includes('SUM(remaining_qty)')) return [[{ total: 30, smallest: 30, fractional: null }]]
     if (sql.includes('SELECT quantity FROM inventory_stock')) return [[{ quantity: 30 }]]
     if (/^SELECT/.test(sql.trim())) {
       if (sql.includes('id IN (?, ?)')) return [params.map(id => (id === 12 ? target : source))]
@@ -258,7 +262,7 @@ test('真实引擎拒绝目标为来源自身，拒绝前没有任何库存写�
     }
     writes.push({ sql, params }); return [{ affectedRows: 1, insertId: 22 }]
   } }
-  const engine = load('engine/containerEngine.js', { '../utils/logger': {}, '../utils/codeGenerator': {}, '../utils/expectedStock': {}, '../utils/qtyPrecision': { assertQtyScale: () => {}, assertQtyPrecision: async () => {} }, './inventoryEngine': { MOVE_TYPE: { CONTAINER_SPLIT: 9 } } })
+  const engine = load('engine/containerEngine.js', { '../utils/logger': {}, '../utils/codeGenerator': {}, '../utils/expectedStock': {}, '../utils/qtyPrecision': require('../backend/src/utils/qtyPrecision'), './inventoryEngine': { MOVE_TYPE: { CONTAINER_SPLIT: 9 } } })
   await assert.rejects(engine.splitContainer(conn, { containerId: 11, targetContainerId: 11, qty: 20 }), e => e.code === 'CONTAINER_SELF_MERGE_FORBIDDEN')
   assert.equal(writes.length, 0)
   const data = await engine.splitContainer(conn, { containerId: 11, targetContainerId: 12, qty: 30 })
@@ -381,7 +385,21 @@ test('真实split路由保留写权限并委派原键、完整body、设备仓�
   const req = { params: { id: '11' }, body: { qty: 3, remark: '原备注', printLabel: true, targetContainerId: 12 }, headers: { 'x-client': 'pda', 'x-pda-session': 'offline-ticket', 'x-request-key': ' original ' }, user: { userId: 9, roleId: 5, roleCode: 'preset_warehouse_operator', realName: '离线员工', warehouseIds: [8] } }
   assert.equal((await invoke(req)).data.sourceBarcode, 'I11')
   assert.deepEqual(delegated[0], [11, { qty: 3, remark: '原备注', printLabel: true, targetContainerId: 12, userId: 9, userName: '离线员工', requestKey: 'original', isPda: true, pdaWarehouseId: 8 }, [8]])
+  grants.push(permissions.INVENTORY_CONTAINER_MOVE)
+  for (const [path, key] of [
+    ['/containers/:id/split', 'id'], ['/containers/:id/split-cases', 'id'], ['/containers/:containerId/location', 'containerId'],
+  ]) {
+    const route = router.stack.find(layer => layer.route?.path === path).route.stack
+    for (const raw of ['11e0', '11.0', '0', '011', '-1', '9007199254740993']) {
+      const bad = { ...req, params: { [key]: raw }, body: {} }
+      await assert.rejects(async () => {
+        for (const { handle } of route.slice(0, -1)) await runMiddleware(handle, bad)
+      }, e => e.statusCode === 400 && e.code === 'INVALID_ID', path + ' ' + raw)
+    }
+  }
   grants.pop()
+  grants.pop()
+  await assert.rejects(invoke({ ...req, params: { id: '11e0' } }), e => e.code === 'PERMISSION_DENIED')
   await assert.rejects(invoke({ ...req }), e => e.code === 'PERMISSION_DENIED')
   grants.splice(0, 1, permissions.INVENTORY_CONTAINER_SPLIT)
   await assert.rejects(invoke({ ...req }), e => e.code === 'WAREHOUSE_OPERATOR_REQUIRED')

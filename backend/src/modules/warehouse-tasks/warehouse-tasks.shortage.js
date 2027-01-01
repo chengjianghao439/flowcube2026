@@ -448,6 +448,16 @@ async function convertShortagesToStockcheckDraft({
       },
     }) : null
     if (requestState?.replay) {
+      const receipt = await require('../../utils/creationReplay').readCreationBinding(conn, requestState)
+      await require('./warehouse-shortage-receipt').assertWorkReceipt(
+        conn, { ...receipt, status: 'success' }, scopeWarehouseIds,
+        { matchedAction: requestState.action, replayWarehouseId: warehouseId },
+      )
+      // 旧版裸动作不能证明请求里的异常集合。已锁的每条异常都应转到这张单，且没有漏掉其他行。
+      if (Number(receipt.data?.shortageCount) !== rows.length || rows.some(r =>
+        Number(r.status) !== SHORTAGE_STATUS.CONVERTED || Number(r.stockcheck_id) !== Number(receipt.resourceId))) {
+        throw require('./warehouse-work-receipt').invalid()
+      }
       await conn.rollback()
       return requestState.responseData
     }

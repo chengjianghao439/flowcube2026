@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios'
 import { payloadClient as client } from './client'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 
@@ -57,6 +58,7 @@ export interface StockInitItem {
   itemMode: 'opening' | 'reconcile'
   status: number
   verifiedAt: string | null
+  evidenceInvalid?: boolean
   bookContainers?: StockInitBookContainer[]
   verifiedSnapshot?: StockInitBookContainer[]
   changedBoxes?: StockInitChangedBox[]
@@ -66,6 +68,7 @@ export interface StockInitItem {
 
 export interface StockInitBatch {
   id: number
+  reviewVersion: string
   batchNo: string
   warehouseId: number
   warehouseName: string
@@ -87,19 +90,25 @@ export interface StockInitBatch {
   items: StockInitItem[]
 }
 
-export const getErpStockInitBatchesApi = (params?: { status?: number }) =>
-  client.get<StockInitBatch[]>('/import/stock-batches', { params })
+export const getErpStockInitBatchesApi = (params?: { status?: number }, config?: AxiosRequestConfig) =>
+  client.get<StockInitBatch[]>('/import/stock-batches', { ...config, params })
 
-export const getPendingStockInitBatchesApi = () =>
-  client.get<StockInitBatch[]>('/import/stock-batches/pending')
+export const getPendingStockInitBatchesApi = (config?: AxiosRequestConfig) =>
+  client.get<StockInitBatch[]>('/import/stock-batches/pending', config)
 
 export const getStockInitBatchApi = (id: number) =>
   client.get<StockInitBatch>(`/import/stock-batches/${id}`)
 
-export const cancelStockInitBatchApi = (id: number) =>
-  client.post<null>(`/import/stock-batches/${id}/cancel`, {}, { skipGlobalError: true, automaticReplay: false })
+export const cancelStockInitBatchApi = (id: number, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
+  client.post<null>(`/import/stock-batches/${id}/cancel`, { expectedReviewVersion }, { ...config, skipGlobalError: true, automaticReplay: false })
 
-export const verifyStockInitItemApi = (
+function requireStockInitKey(requestKey: string) {
+  const key = requestKey?.trim()
+  if (!key || key.length > 128) throw new Error('期初请求键无效，请核对原操作')
+  return key
+}
+
+export const verifyStockInitItemApi = async (
   batchId: number,
   itemId: number,
   body: {
@@ -111,7 +120,8 @@ export const verifyStockInitItemApi = (
     confirmZero?: boolean
     zeroReason?: string | null
   },
-  requestKey?: string,
+  requestKey: string,
+  config?: AxiosRequestConfig,
 ) =>
   client.post<{
     batchId: number
@@ -120,14 +130,14 @@ export const verifyStockInitItemApi = (
     zeroConfirmed?: boolean
     createdBarcodes: Array<{ containerId: number; barcode: string; qty: number; locationCode: string; printJobId?: number | null }>
     printJobIds: number[]
-  }>(`/import/stock-batches/${batchId}/items/${itemId}/verify`, body, {
-    headers: requestKey
-      ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-      : { 'X-Client': 'pda' },
+  }>(`/import/stock-batches/${batchId}/items/${itemId}/verify`, { ...body, receiptVersion: 1 }, {
+    ...config,
+    automaticReplay: false,
+    headers: withRequestKeyHeaders(requireStockInitKey(requestKey), { 'X-Client': 'pda' }),
     skipGlobalError: true,
   })
 
-export const confirmStockInitScanBarcodeApi = (batchId: number, scanId: number, barcode: string) =>
+export const confirmStockInitScanBarcodeApi = (batchId: number, scanId: number, barcode: string, config?: AxiosRequestConfig) =>
   client.post<{
     scanId: number
     barcode: string
@@ -137,43 +147,47 @@ export const confirmStockInitScanBarcodeApi = (batchId: number, scanId: number, 
   }>(
     `/import/stock-batches/${batchId}/scans/${scanId}/confirm-barcode`,
     { barcode },
-    { headers: { 'X-Client': 'pda' }, skipGlobalError: true },
+    { ...config, headers: { 'X-Client': 'pda' }, skipGlobalError: true },
   )
 
-export const requestStockInitApprovalApi = (batchId: number) =>
+export const requestStockInitApprovalApi = (batchId: number, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/request-approval`,
-    {},
-    { headers: { 'X-Client': 'pda' }, skipGlobalError: true },
+    { expectedReviewVersion },
+    { ...config, headers: { 'X-Client': 'pda' }, skipGlobalError: true, automaticReplay: false },
   )
 
-export const approveStockInitBatchApi = (batchId: number) =>
+export const approveStockInitBatchApi = (batchId: number, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/approve`,
-    {},
-    { skipGlobalError: true },
+    { expectedReviewVersion },
+    { ...config, skipGlobalError: true, automaticReplay: false },
   )
 
-export const rejectStockInitBatchApi = (batchId: number, reason: string) =>
+export const rejectStockInitBatchApi = (batchId: number, reason: string, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; batchNo: string; status: number; rejectReason: string }>(
     `/import/stock-batches/${batchId}/reject`,
-    { reason },
-    { skipGlobalError: true },
+    { reason, expectedReviewVersion },
+    { ...config, skipGlobalError: true, automaticReplay: false },
   )
 
-export const revokeStockInitApprovalApi = (batchId: number, reason?: string) =>
+export const revokeStockInitApprovalApi = (batchId: number, reason: string | undefined, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; batchNo: string; status: number; rejectReason: string }>(
     `/import/stock-batches/${batchId}/revoke-approval`,
-    { reason: reason?.trim() || undefined },
-    { skipGlobalError: true },
+    { reason: reason?.trim() || undefined, expectedReviewVersion },
+    { ...config, skipGlobalError: true, automaticReplay: false },
   )
 
-export const completeStockInitBatchApi = (batchId: number, requestKey: string) =>
+export const completeStockInitBatchApi = async (
+  batchId: number, requestKey: string, expectedReviewVersion: string, config?: AxiosRequestConfig,
+) =>
   client.post<{ id: number; batchNo: string; status: number }>(
     `/import/stock-batches/${batchId}/complete`,
-    {},
+    { expectedReviewVersion, receiptVersion: 1 },
     {
+      ...config,
       skipGlobalError: true,
-      headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
+      automaticReplay: false,
+      headers: withRequestKeyHeaders(requireStockInitKey(requestKey), { 'X-Client': 'pda' }),
     },
   )

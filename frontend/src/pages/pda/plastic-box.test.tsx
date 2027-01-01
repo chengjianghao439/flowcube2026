@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { AxiosError } from 'axios'
 import type { AxiosResponse, InternalAxiosRequestConfig } from 'axios'
 import api, { setApiClientBaseURL } from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
@@ -18,7 +19,11 @@ import PdaFillPage from './fill'
 vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' }))
 vi.mock('@/hooks/usePdaTodoCounts', () => ({ usePdaTodoCounts: () => ({ data: {} }) }))
 vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), warning: vi.fn(), success: vi.fn() } }))
-vi.mock('@/lib/pdaDeviceBinding', () => ({ getDeviceCredential: () => ({ deviceCode: 'offline-device' }), getDeviceBindingGeneration: () => 0, getPendingWarehouseChoice: () => null, getDeviceSession: () => ({ token: 'offline-ticket', warehouseId: 8, warehouseName: '测试仓' }) }))
+const binding = vi.hoisted(() => ({ warehouse: 8, generation: 0, subscribers: new Set<() => void>() }))
+vi.mock('@/lib/pdaDeviceBinding', () => ({
+  getDeviceBindingSnapshot: () => binding.generation,
+  subscribeDeviceBinding: (fn: () => void) => { binding.subscribers.add(fn); return () => binding.subscribers.delete(fn) },
+  getDeviceCredential: () => ({ deviceCode: 'offline-device' }), getDeviceBindingGeneration: () => binding.generation, getPendingWarehouseChoice: () => null, getDeviceSession: () => ({ token: 'offline-ticket', warehouseId: binding.warehouse, warehouseName: '测试仓' }) }))
 const scans = new Set<(barcode: string) => void>()
 vi.mock('@/components/pda/PdaScanner', () => ({ default: function OfflineScanner({ onScan, disabled, placeholder }: { placeholder: string; onScan: (code: string) => void; disabled?: boolean }) {
   useEffect(() => { scans.add(onScan); return () => { scans.delete(onScan) } }, [onScan])
@@ -35,6 +40,7 @@ const seed = () => localStorage.setItem(key(), JSON.stringify({ version: 1, reco
 beforeEach(() => {
  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto }); Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_name: string, options: unknown, fn?: (lock: object) => unknown) => (typeof options === 'function' ? options : fn!)({}) } })
 
+  binding.warehouse = 8
   owner++; localStorage.clear(); requests.length = 0; scans.clear(); postResult = null
   setApiClientBaseURL('https://plastic.invalid/api')
   useAuthStore.getState().login('offline', null, { id: owner, roleId: 5, username: 'offline', permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] } as User)
@@ -640,4 +646,246 @@ test('整件拆分和还原按商品选键盘，逐箱清单用下一箱或回�
   await act(async () => { list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
   expect(list.value).toBe('2.5 3，4 ')
   expect(requests.filter(r => r.method === 'post')).toHaveLength(0)
+})
+
+test('切仓立即隔离待确认条码、打印任务和旧扫码回调，不能复用原仓缓存', async () => {
+  const post = vi.fn()
+  const original = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async config => {
+    if (config.url === '/inventory/containers/confirm-barcode') post()
+    if (config.url !== '/inventory/containers/pending-confirm') return original(config)
+    const warehouseId = binding.warehouse
+    const list = [{ containerId: 300 + warehouseId, barcode: 'IX' + warehouseId, productId: 3,
+      productName: '测试商品', warehouseId, unit: '米', qty: 2, latestPrintJobId: 700 + warehouseId, latestPrintStatus: 4 }]
+    return { status: 200, statusText: 'OK', headers: {}, config, data: {
+      success: true, data: { list, total: 1, awaitingPrintTotal: 1, page: 1, pageSize: 100 },
+    } }
+  }
+  await draw(<PdaCaseOpsPage />)
+  await vi.waitFor(() => expect(host.textContent).toContain('有 1 个拆合新条码'))
+  await click('有 1 个拆合新条码')
+  expect(host.textContent).toContain('IX8')
+  const previous = [...scans]
+  expect(previous).toHaveLength(1)
+  await act(async () => {
+    binding.generation++
+    binding.warehouse = 9
+    binding.subscribers.forEach(fn => fn())
+    previous[0]('IX8')
+  })
+  expect(post).not.toHaveBeenCalled()
+  expect(host.textContent).not.toContain('IX8')
+  await vi.waitFor(() => expect(host.textContent).toContain('有 1 个拆合新条码'))
+  await click('有 1 个拆合新条码')
+  expect(host.textContent).toContain('IX9')
+  expect(host.textContent).not.toContain('IX8')
+})
+
+const visibleText = (prefix: string) => [...host.querySelectorAll('button')].some(el => visible(el) && el.textContent?.startsWith(prefix))
+const pendingBox = (n: number) => ({
+  containerId: n, barcode: 'I' + n, productId: 3, productName: '样品', containerKind: 'inventory',
+  warehouseId: 8, unit: '米', qty: 2, latestPrintJobId: 1000 + n, latestPrintStatus: 4,
+})
+const pendingPage = (page = 1, rev = 'A', total = 101) => ({
+  page, pageSize: 100, total, awaitingPrintTotal: total, revision: rev.repeat(64),
+  list: Array.from({ length: Math.min(100, Math.max(0, total - (page - 1) * 100)) },
+    (_, i) => pendingBox((rev === 'C' ? 800 : 500) - i - (page - 1) * 100)),
+})
+
+async function openPending(reply: (page: number) => unknown) {
+  const seen: number[] = []
+  const adapter = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async config => {
+    if (config.url !== '/inventory/containers/pending-confirm') return adapter(config)
+    const page = config.params.page
+    seen.push(page)
+    const raw = reply(page)
+    if (typeof raw === 'number') {
+      const data = { success: false, code: raw === 403 ? 'WAREHOUSE_SCOPE_DENIED' : 'UNAVAILABLE', message: '读取失败' }
+      throw new AxiosError('Request failed', 'ERR_BAD_REQUEST', config, undefined, { config, status: raw, statusText: 'Rejected', headers: {}, data })
+    }
+    return { status: 200, statusText: 'OK', headers: {}, config, data: { success: true, data: raw } }
+  }
+  await draw(<PdaCaseOpsPage />)
+  await flushPending()
+  await click('有 ')
+  await flushPending()
+  return seen
+}
+
+async function flushPending() {
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 12)) })
+}
+
+test.each(['换码', '总数', '待打印', '重复容器', '重复条码', '重复打印', '漏页', '旧版改版'])('续页出现%s时不拼接、不打印旧页，刷新回到首页', async action => {
+  let refreshed = false
+  const seen = await openPending(page => {
+    if (refreshed) return pendingPage(page, 'C', 1)
+    const chunk = pendingPage(page)
+    if (action === '旧版改版' && page === 1) return { ...chunk, revision: undefined }
+    if (page === 1) return chunk
+    if (action === '换码') return pendingPage(page, 'B')
+    if (action === '总数') return pendingPage(page, 'A', 102)
+    if (action === '待打印') return { ...chunk, awaitingPrintTotal: 100 }
+    if (action === '重复容器') chunk.list[0].containerId = 500
+    if (action === '重复条码') chunk.list[0].barcode = 'i500'
+    if (action === '重复打印') chunk.list[0].latestPrintJobId = 1500
+    if (action === '漏页') return { ...chunk, page: 3 }
+    return chunk
+  })
+  expect(visibleText('打印已加载')).toBe(true)
+  await click('加载更多')
+  await flushPending()
+  expect(host.textContent).toMatch(/清单已变化|不完整/)
+  expect(host.textContent).not.toContain('I400')
+  expect(visibleText('打印')).toBe(false)
+  expect(visibleText('加载更多')).toBe(false)
+  refreshed = true
+  await click('刷新清单')
+  await flushPending()
+  expect(seen).toEqual([1, 2, 1])
+  expect(host.textContent).toContain('I800')
+  expect(host.textContent).not.toContain('I500')
+  expect(visibleText('打印')).toBe(true)
+})
+
+test.each(['刷新', '续页'])('%s被拒后清除上一批容器与打印操作，重试失败也不再带出旧仓', async action => {
+  let denied = 0
+  const seen = await openPending(page => denied || pendingPage(page))
+  const original = [...scans]
+  expect(original).toHaveLength(1)
+  denied = 403
+  await click(action === '刷新' ? '刷新' : '加载更多')
+  await flushPending()
+  expect(host.textContent).toContain('无权')
+  expect(host.textContent).not.toContain('I500')
+  expect(host.textContent).not.toContain('101 个')
+  expect(visibleText('打印')).toBe(false)
+  expect(scans.size).toBe(0)
+  act(() => { original[0]('I500') })
+  expect(requests.some(r => r.method === 'post')).toBe(false)
+  denied = 503
+  await click('刷新')
+  await flushPending()
+  expect(host.textContent).not.toContain('I500')
+  expect(visibleText('打印')).toBe(false)
+  expect(seen.at(-1)).toBe(1)
+})
+
+test('临时网络失败保留已读内容，续页和刷新分别重试，刷新失败不能点旧打印任务', async () => {
+  let offline = false
+  const seen = await openPending(page => offline ? 503 : pendingPage(page))
+  offline = true
+  await click('加载更多')
+  await flushPending()
+  expect(host.textContent).toContain('下一页加载失败')
+  expect(host.textContent).toContain('I500')
+  offline = false
+  await click('重试下一页')
+  await flushPending()
+  expect(host.textContent).toContain('I400')
+  expect(seen).toEqual([1, 2, 2])
+  offline = true
+  await click('刷新')
+  await flushPending()
+  expect(host.textContent).toContain('刷新失败')
+  expect(host.textContent).toContain('I400')
+  expect(visibleText('打印')).toBe(false)
+  offline = false
+  await click('重新刷新')
+  await flushPending()
+  expect(seen.slice(-2)).toEqual([1, 2])
+  expect(visibleText('打印')).toBe(true)
+})
+
+test('旧接口达到 200 条提醒上限，不能显示全仓剩余或打印全部', async () => {
+  await openPending(() => Array.from({ length: 200 }, (_, i) => pendingBox(700 - i)))
+  expect(host.textContent).toContain('仅显示前 200')
+  expect(host.textContent).not.toContain('剩余 200')
+  expect(visibleText('打印全部')).toBe(false)
+  expect(visibleText('打印已加载')).toBe(true)
+})
+
+test('最后一个确认后以重新读取的空清单显式收尾，保留本次确认数量', async () => {
+  let reads = 0
+  const start = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async config => config.url === '/inventory/containers/confirm-barcode'
+    ? { status: 200, statusText: 'OK', headers: {}, config, data: {
+        success: true, data: { ...pendingBox(500), alreadyConfirmed: false, locationId: null, locationCode: null },
+      } } : start(config)
+  await openPending(page => ++reads === 1 ? pendingPage(page, 'A', 1) : pendingPage(page, 'B', 0))
+  await scan('I500')
+  await flushPending()
+  expect(reads).toBe(2)
+  expect(host.textContent).toContain('本次确认 1 个')
+  expect(host.textContent).toContain('当前仓库没有待扫码确认的新条码')
+  expect(scans.size).toBe(0)
+  expect(visibleText('完成并返回')).toBe(true)
+})
+
+test('权限拒绝后遇到后台自动重读失败，不能重新显示旧页或扫码入口', async () => {
+  let status = 0
+  await openPending(page => status || pendingPage(page, 'A', 1))
+  status = 403
+  await click('刷新')
+  await flushPending()
+  expect(host.textContent).toContain('无权')
+  status = 503
+  await act(async () => { await qc.invalidateQueries({ queryKey: ['pda-pending-confirm-containers'] }) })
+  await flushPending()
+  expect(host.textContent).not.toContain('I500')
+  expect(scans.size).toBe(0)
+  expect(visibleText('打印')).toBe(false)
+  status = 0
+  await click('刷新清单')
+  await flushPending()
+  expect(host.textContent).toContain('I500')
+  expect(scans.size).toBe(1)
+})
+
+test('打印入口和码表同页变化时，仅允许操作与当前清单匹配的打印任务', async () => {
+  let calls = 0
+  const start = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async config => config.url === '/inventory/containers/confirm-barcode'
+    ? { status: 200, statusText: 'OK', headers: {}, config, data: {
+        success: true, data: { ...pendingBox(500), alreadyConfirmed: false, locationId: null, locationCode: null },
+      } } : start(config)
+  await openPending(page => pendingPage(page, ++calls < 3 ? 'A' : 'C', 1))
+  await scan('I500')
+  await flushPending()
+  expect(host.textContent).toContain('本次 +1')
+  expect(visibleText('打印')).toBe(false)
+  await click('刷新')
+  await flushPending()
+  expect(host.textContent).toContain('I800')
+  expect(visibleText('打印')).toBe(true)
+})
+
+test.each(['warehouse', 'server'])('拆合入口切换后提示核对并重新扫码，下一次扫描清除提示 %s', async kind => {
+  await draw()
+  await click('整件拆出散件盒')
+  await scan('I11')
+  await setQty('3')
+  act(() => {
+    if (kind === 'warehouse') {
+      binding.generation++
+      binding.warehouse = 9
+      binding.subscribers.forEach(fn => fn())
+    } else {
+      setApiClientBaseURL('https://plastic-b.invalid/api')
+      setApiClientBaseURL('https://plastic.invalid/api')
+    }
+  })
+  const reset = () => [...host.querySelectorAll('[role="status"]')].filter(visible)
+    .some(node => node.textContent?.includes('请先核对原作业，再重新扫码'))
+  expect(reset()).toBe(true)
+  expect(host.textContent).not.toContain('离线商品')
+  expect(host.querySelector('input[type="number"]')).toBeNull()
+  expect(requests.some(r => r.method === 'post')).toBe(false)
+  if (kind === 'warehouse') return
+  await scan('I11')
+  expect(reset()).toBe(false)
+  const number = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(visible)
+  expect(number).toBeDefined()
+  expect(number?.value).not.toBe('3')
 })

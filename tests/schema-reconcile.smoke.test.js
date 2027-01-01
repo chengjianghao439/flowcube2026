@@ -428,3 +428,118 @@ test('365 在操作前拒绝异形和异名重复索引，允许缺一项补一�
     try { if (tables.length) await conn.query('DROP TABLE ??', [tables]) } finally { await conn.end() }
   }
 })
+
+test('367 先完整核对两张表，再补有效预占和在途绑定索引，重复执行不动历史记录', async () => {
+  const config = validateTestEnvironment()
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection(config)
+  const suffix = '_' + require('node:crypto').randomBytes(5).toString('hex')
+  const tables = []
+  const names = ['stock_reservations', 'sale_order_expected_bindings']
+  const keys = ['idx_sr_wh_active_ref', 'idx_seb_wh_live_sale']
+  const columns = ['product_id,warehouse_id,status,ref_type,ref_id', 'product_id,warehouse_id,released_at,sale_order_id']
+  const shape = async (table, index) => {
+    const [rows] = await conn.query(
+      `SELECT COLUMN_NAME col, INDEX_TYPE kind, NON_UNIQUE nonUnique, IS_VISIBLE visible, COLLATION dir, SUB_PART prefixLength
+       FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=? ORDER BY SEQ_IN_INDEX`,
+      [table, index])
+    assert.ok(rows.every(r => r.kind === 'BTREE' && r.nonUnique === 1 && r.visible === 'YES' && r.dir === 'A' && r.prefixLength == null))
+    return rows.map(r => r.col).join(',')
+  }
+  let holder
+  try {
+    for (const [i, name] of names.entries()) {
+      assert.equal(await shape(name, keys[i]), columns[i])
+      const table = name + suffix
+      await conn.query('CREATE TABLE ?? LIKE ??', [table, name])
+      tables.push(table)
+      await conn.query('ALTER TABLE ?? DROP INDEX ??', [table, keys[i]])
+    }
+    const [ledger, bindings] = tables
+    await conn.query(`INSERT INTO ?? (id,product_id,warehouse_id,qty,ref_type,ref_id,ref_no,status)
+      VALUES (1,9,6,2.35,'sale_order',1,'S1',2),(2,9,6,1.27,'sale_order',2,'S2',1)`, [ledger])
+    await conn.query(`INSERT INTO ?? (id,sale_order_id,sale_order_item_id,purchase_order_id,purchase_item_id,product_id,warehouse_id,qty,released_at)
+      VALUES (1,1,1,5,5,9,6,2.35,'2026-01-01'),(2,2,2,5,5,9,6,0.25,NULL)`, [bindings])
+    const snapshot = () => Promise.all(tables.map(async table => (await conn.query('SELECT * FROM ?? ORDER BY id', [table]))[0]))
+    const before = await snapshot()
+    const file = '367_reservation_active_indexes.sql'
+    const { executeMigrationStatements } = require('../backend/src/database/migrate')
+    let script = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database', file), 'utf8')
+    for (const [i, name] of names.entries()) script = script.replaceAll(name, tables[i])
+    const apply = () => executeMigrationStatements(conn, script, file)
+    for (const [index, ddl] of [
+      [keys[1], '(warehouse_id,product_id,released_at,sale_order_id)'],
+      [keys[1], '(product_id,warehouse_id,released_at,sale_order_id) INVISIBLE'],
+      ['already_indexed', '(product_id,warehouse_id,released_at,sale_order_id)'],
+    ]) {
+      await conn.query('ALTER TABLE ?? ADD INDEX ?? ' + ddl, [bindings, index])
+      await assert.rejects(apply(), /__reservation_index_shape_367__/)
+      assert.equal(await shape(ledger, keys[0]), '', '第二表异常时首表不得改写')
+      await conn.query('ALTER TABLE ?? DROP INDEX ??', [bindings, index])
+    }
+    await conn.query('ALTER TABLE ?? MODIFY released_at DATETIME(3) NULL', [bindings])
+    await assert.rejects(apply(), /__reservation_index_shape_367__/)
+    assert.equal(await shape(ledger, keys[0]), '')
+    await conn.query('ALTER TABLE ?? MODIFY released_at DATETIME NULL', [bindings])
+    await apply()
+    await conn.query('ALTER TABLE ?? DROP INDEX ??', [bindings, keys[1]])
+    await apply()
+    await apply()
+    assert.deepEqual(await snapshot(), before)
+    holder = await mysql.createConnection(config)
+    for (const [i, table] of tables.entries()) {
+      assert.equal(await shape(table, keys[i]), columns[i])
+      const sql = i === 0
+        ? 'SELECT ref_type,ref_id,SUM(qty) qty FROM ?? FORCE INDEX (??) WHERE product_id=9 AND warehouse_id=6 AND status=1 GROUP BY ref_type,ref_id FOR UPDATE NOWAIT'
+        : 'SELECT sale_order_id,SUM(qty) qty FROM ?? FORCE INDEX (??) WHERE product_id=9 AND warehouse_id=6 AND released_at IS NULL GROUP BY sale_order_id FOR UPDATE NOWAIT'
+      for (const id of [1, 2]) {
+        await holder.beginTransaction()
+        try {
+          await holder.query('SELECT id FROM ?? WHERE id=? FOR UPDATE', [table, id])
+          const read = conn.query(sql, [table, keys[i]])
+          if (id === 2) await assert.rejects(read, { code: 'ER_LOCK_NOWAIT' })
+          else assert.deepEqual((await read)[0].map(r => +r.qty), [i === 0 ? 1.27 : 0.25])
+        } finally { await holder.rollback() }
+      }
+    }
+  } finally {
+    try {
+      await holder?.end()
+      if (tables.length) await conn.query('DROP TABLE ??', [tables])
+    } finally { await conn.end() }
+  }
+})
+
+test('368 给期初批次补审批轮次，错列即停，原状态和已有轮次重跑不变', async () => {
+  const config = validateTestEnvironment()
+  const mysql = require('../backend/node_modules/mysql2/promise')
+  const conn = await mysql.createConnection(config)
+  const name = 'stock_init_batches_' + require('node:crypto').randomBytes(5).toString('hex')
+  const file = '368_stock_init_approval_round.sql'
+  const query = 'SELECT COLUMN_TYPE kind, IS_NULLABLE nullable, COLUMN_DEFAULT initial, EXTRA extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=\'approval_round\''
+  const expected = [{ kind: 'int unsigned', nullable: 'NO', initial: '0', extra: '' }]
+  const rows = async () => (await conn.query('SELECT id, status, approval_round FROM ?? ORDER BY id', [name]))[0]
+  try {
+    assert.deepEqual((await conn.query(query, ['stock_init_batches']))[0], expected)
+    const { executeMigrationStatements } = require('../backend/src/database/migrate')
+    const sql = require('node:fs').readFileSync(path.resolve(__dirname, '../backend/src/database', file), 'utf8')
+    const apply = () => executeMigrationStatements(conn, sql.replaceAll('stock_init_batches', name), file)
+    await assert.rejects(apply(), /__stock_init_approval_round_368__/)
+    await conn.query('CREATE TABLE ?? LIKE stock_init_batches', [name])
+    await conn.query('INSERT INTO ?? (id,batch_no,warehouse_id,status,approval_round) VALUES (1,?,1,5,7)', [name, 'S368'])
+    for (const type of ['INT NOT NULL DEFAULT 0', 'INT UNSIGNED NULL DEFAULT 0', 'INT UNSIGNED NOT NULL DEFAULT 1']) {
+      await conn.query('ALTER TABLE ?? MODIFY approval_round ' + type, [name])
+      await assert.rejects(apply(), /__stock_init_approval_round_368__/)
+      assert.deepEqual(await rows(), [{ id: 1, status: 5, approval_round: 7 }])
+    }
+    await conn.query('ALTER TABLE ?? DROP COLUMN approval_round', [name])
+    await apply()
+    assert.deepEqual((await conn.query(query, [name]))[0], expected)
+    assert.deepEqual(await rows(), [{ id: 1, status: 5, approval_round: 0 }])
+    await conn.query('UPDATE ?? SET approval_round=8 WHERE id=1', [name])
+    await apply()
+    assert.deepEqual(await rows(), [{ id: 1, status: 5, approval_round: 8 }])
+  } finally {
+    try { await conn.query('DROP TABLE IF EXISTS ??', [name]) } finally { await conn.end() }
+  }
+})

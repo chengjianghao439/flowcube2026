@@ -1,4 +1,8 @@
-const { cashCents, storedCashCents, cashNumber } = require('../../utils/cashMoney')
+const { cashCents, storedCashCents, cashNumber, cashText } = require('../../utils/cashMoney')
+const { confirmationVersion, refundCheck } = require('./refund-orders.proof')
+const { advanceRefundJoins } = require('../payments/advance-refund-proof')
+const { checkedPartyId } = require('../payments/party-identity')
+const { assertRecordBalance } = require('../payments/payment-balances')
 /**
  * 已收款退货退款单（P2-6）：专用红冲退款链路。
  *
@@ -32,9 +36,28 @@ const { getRequestId } = require('../../utils/requestContext')
 const { PAYMENT_EVENT, record: recordPaymentEvent } = require('../payments/payment-events.service')
 const statementSvc = require('../payments/reconciliation-statements.service')
 const accountSvc = require('../finance/finance-accounts.service')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
+const { normalizeDateRange } = require('../../utils/dateRange')
 const { normalizePagination } = require('../../utils/pagination')
 const { saleDocumentScopeFilter, assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { assertNotSelfApproval } = require('../../utils/selfApprove')
+
+function checkedRefundCents(amount) {
+  const cents = storedCashCents(amount, '原退款金额')
+  if (cents <= 0n) throw new AppError('原退款金额必须大于零，请先核对退款单', 409, 'REFUND_AMOUNT_REVIEW_REQUIRED')
+  return cents
+}
+
+function refundSourceMismatch() {
+  return new AppError('退款单、原销售单与应收账款不一致，请先核对退款来源', 409, 'REFUND_SOURCE_MISMATCH')
+}
+
+function assertRefundRecord(sale, record) {
+  if (!sale || Number(record.type) !== 2 || String(record.order_id) !== String(sale.sale_order_id)
+      || record.order_no !== sale.order_no) throw refundSourceMismatch()
+  checkedPartyId(record.party_id, sale.customer_id)
+  assertRecordBalance(record)
+}
 
 const STATUS = { 1: '草稿', 2: '已确认', 3: '已完成', 4: '已取消' }
 const genNo = conn => generateDailyCode(conn, 'RF', 'refund_orders', 'refund_no')
@@ -74,32 +97,60 @@ const fmt = r => ({
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = '', status = null, startDate = null, endDate = null, scopeWarehouseIds = null } = {}) {
   const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const hasStatus = status != null && status !== ''
+  if (typeof keyword !== 'string' || typeof saleOrderNo !== 'string'
+    || (hasStatus && ((typeof status !== 'string' && typeof status !== 'number') || !Object.hasOwn(STATUS, status)))) {
+    throw new AppError('请核对退款单号、销售单号和退款状态', 400, 'INVALID_REFUND_FILTER')
+  }
+  const { start, end } = normalizeDateRange(startDate, endDate, 'INVALID_REFUND_DATE_RANGE')
   const conds = ['ro.deleted_at IS NULL']
   const params = []
   if (keyword) { conds.push('(ro.refund_no LIKE ? OR ro.sale_order_no LIKE ? OR ro.customer_name LIKE ?)'); const k = `%${keyword}%`; params.push(k, k, k) }
   if (saleOrderNo) { conds.push('ro.sale_order_no = ?'); params.push(saleOrderNo) }
-  if (status) { conds.push('ro.status = ?'); params.push(Number(status)) }
-  if (startDate) { conds.push('ro.created_at >= ?'); params.push(`${startDate} 00:00:00`) }
-  if (endDate) { conds.push('ro.created_at <= ?'); params.push(`${endDate} 23:59:59`) }
+  if (hasStatus) { conds.push('ro.status = ?'); params.push(Number(status)) }
+  if (start) { conds.push('ro.created_at >= ?'); params.push(`${start} 00:00:00`) }
+  if (end) { conds.push('ro.created_at <= ?'); params.push(`${end} 23:59:59.999999`) }
   // 列表与COUNT均先核关联SO头仓及全部保存明细仓，再分页。
   const scope = saleDocumentScopeFilter(scopeWarehouseIds, 'ro.sale_order_id')
   params.push(...scope.params)
   const where = conds.join(' AND ') + scope.sql
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM refund_orders ro WHERE ${where}`, params)
-  const [rows] = await pool.query(
-    `SELECT ro.*, fa.name AS account_name
-       FROM refund_orders ro
-       LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
-      WHERE ${where}
-      ORDER BY ro.created_at DESC, ro.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
+  return withReadSnapshot(pool, async db => {
+    const [[{ total }]] = await db.query(`SELECT COUNT(*) AS total FROM refund_orders ro WHERE ${where}`, params)
+    const [rows] = await db.query(
+      `SELECT ro.*, fa.name AS account_name
+         FROM refund_orders ro
+         LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
+        WHERE ${where}
+        ORDER BY ro.created_at DESC, ro.id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total: Number(total) } }
+  })
+}
+
+// 退货退款单与预收款单独立编号，预收退款也写 REFUND。只有与收款单和唯一往来事件
+// 全部对上的他单支出才可排除。锁定模式只锁流水，避免反向锁收款单及往来事件。
+async function refundFunds(db, row, { lock = false } = {}) {
+  const [funds] = await db.query(
+    `SELECT f.id, f.amount, f.account_id, f.direction, f.biz_no, f.happened_at, e.id AS advance_event_id
+       FROM finance_account_transactions f
+       ${advanceRefundJoins}
+      WHERE f.biz_type=? AND f.biz_id=? ORDER BY f.id${lock ? ' FOR SHARE OF f' : ''}`,
+    [accountSvc.BIZ_TYPE.REFUND, row.id],
   )
-  return { list: rows.map(fmt), pagination: { page: currentPage, pageSize: ps, total: Number(total) } }
+  return funds.filter(fund => !fund.advance_event_id || fund.biz_no === row.refund_no)
+}
+
+async function assertNoPriorRefundFunds(conn, row, expectedPreview = null) {
+  const funds = await refundFunds(conn, row, { lock: true })
+  if (funds.length === 0) return
+  if (expectedPreview) throw refundPreviewConflict()
+  throw new AppError('该退款单已有出账或存在待核对的资金流水，请先核对原单', 409, 'REFUND_FUND_CONFLICT')
 }
 
 async function readRefund(db, id, scopeWarehouseIds, trace) {
   const [[row]] = await db.query(
-    `SELECT ro.*, fa.name AS account_name
+    `SELECT ro.*, fa.name AS account_name, IF(fa.deleted_at IS NULL,fa.is_active,0) AS account_active
        FROM refund_orders ro
        LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
       WHERE ro.id = ? AND ro.deleted_at IS NULL`,
@@ -114,18 +165,17 @@ async function readRefund(db, id, scopeWarehouseIds, trace) {
      UNION SELECT COALESCE(i.warehouse_id, s.warehouse_id) FROM sale_order_items i
        JOIN sale_orders s ON s.id=i.order_id WHERE i.order_id=?`, [row.sale_order_id, row.sale_order_id],
   )
-  const [funds] = await db.query(
-    'SELECT id,amount,account_id,direction,biz_no,happened_at FROM finance_account_transactions WHERE biz_type=? AND biz_id=? ORDER BY id',
-    [accountSvc.BIZ_TYPE.REFUND, id],
-  )
+  const funds = await refundFunds(db, row)
   const matching = funds.filter(fund => Number(fund.direction) === accountSvc.DIRECTION.OUT && fund.biz_no === row.refund_no
     && Number(fund.account_id) === Number(row.account_id))
   const effectiveDate = ymdOf(row.refund_date) || beijingTodayYmd()
+  const check = refundCheck(row, funds, matching, effectiveDate, ymdOf(matching[0]?.happened_at))
   const businessPeriod = effectiveDate.replaceAll('-', '').slice(0, 6)
   return { ...data, trace: {
     warehouseIds: warehouses.map(item => Number(item.warehouse_id)),
     effectiveDate, businessPeriod, periodClosed: false,
-    outgoing: matching.map(fund => Number(fund.amount)), fundConflict: matching.length !== funds.length,
+    ...check,
+    outgoing: matching.map(fund => Number(fund.amount)), fundConflict: check.fundState === 'fund_conflict',
     fundTransactions: matching.map(fund => ({
       id: Number(fund.id), businessDate: ymdOf(fund.happened_at),
       postingDate: ymdOf(fund.happened_at),
@@ -135,36 +185,27 @@ async function readRefund(db, id, scopeWarehouseIds, trace) {
 }
 
 async function findById(id, scopeWarehouseIds = null, { trace = false } = {}) {
-  if (!trace) return readRefund(pool, id, scopeWarehouseIds, false)
-  const conn = await pool.getConnection()
-  try {
-    await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const result = await readRefund(conn, id, scopeWarehouseIds, true)
-    await conn.commit()
-    return result
-  } catch (error) {
-    await conn.rollback()
-    throw error
-  } finally {
-    conn.release()
-  }
+  // 无范围限制的普通详情只读一次，保留单查询。校验整单仓或读取资金凭据时固定同一时点。
+  if (!trace && !Array.isArray(scopeWarehouseIds)) return readRefund(pool, id, scopeWarehouseIds, false)
+  return withReadSnapshot(pool, db => readRefund(db, id, scopeWarehouseIds, trace))
 }
 
 /**
  * 新建退款单（草稿）。
  * @param {object} d - { saleOrderId?, saleOrderNo?, amount, accountId, refundDate, remark }
- *   saleOrderId 与 saleOrderNo 二选一（前端弱关联输入单号，后端按单号反查）。
+ *   按 saleOrderId 或 saleOrderNo 定位，同时提供时核对是否同一销售单。
  * 金额校验：≤ 该销售单已收金额（paid_amount，FOR UPDATE 读，避免并发下超退）。
  */
 async function create(d, operator, scopeWarehouseIds = null, requestKey = null) {
   const saleOrderId = Number(d.saleOrderId)
   const saleOrderNo = String(d.saleOrderNo ?? '').trim()
-  const amount = cashNumber(cashCents(d.amount, { label: '实际退款金额' }))
+  const amountCents = cashCents(d.amount, { label: '实际退款金额' })
+  const amount = cashNumber(amountCents)
   const accountId = Number(d.accountId)
   if (!(Number.isInteger(saleOrderId) && saleOrderId > 0) && !saleOrderNo) {
     throw new AppError('请选择关联销售单', 400)
   }
-  if (!Number.isFinite(amount) || amount <= 0) throw new AppError('退款金额必须大于 0', 400)
+  if (amountCents <= 0n) throw new AppError('退款金额必须大于 0', 400)
 
   const conn = await pool.getConnection()
   try {
@@ -174,7 +215,7 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
     const cond = Number.isInteger(saleOrderId) && saleOrderId > 0 ? 'so.id = ?' : 'so.order_no = ?'
     const condParam = Number.isInteger(saleOrderId) && saleOrderId > 0 ? saleOrderId : saleOrderNo
     const [[sale]] = await conn.query(
-      `SELECT so.id AS sale_order_id, so.order_no, so.warehouse_id, so.customer_name
+      `SELECT so.id AS sale_order_id, so.order_no, so.warehouse_id, so.customer_name, so.customer_id
          FROM sale_orders so
         WHERE ${cond} AND so.deleted_at IS NULL
         FOR UPDATE`,
@@ -203,6 +244,7 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
       await conn.commit()
       return requestState.responseData
     }
+    if (saleOrderId > 0 && saleOrderNo && sale.order_no !== saleOrderNo) throw refundSourceMismatch()
     const [[accountRow]] = await conn.query('SELECT id, is_active FROM finance_accounts WHERE id = ? AND deleted_at IS NULL', [accountId])
     if (!accountRow || Number(accountRow.is_active) === 0) {
       throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
@@ -217,23 +259,21 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
       [sale.sale_order_id],
     )
     const [[prRow]] = await conn.query(
-      `SELECT id AS payment_record_id, total_amount, paid_amount, balance
+      `SELECT id AS payment_record_id, type, order_id, order_no, party_id, total_amount, paid_amount, balance
          FROM payment_records
         WHERE type = 2 AND order_id = ?
         FOR UPDATE`,
       [sale.sale_order_id],
     )
-    if (prRow?.payment_record_id) {
-      for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(prRow[field], `原账款${field}`)
-    }
-    const paid = Number(prRow?.paid_amount || 0)
-    const pendingRefund = pendingRows.reduce((s, r) => s + Number(r.amount || 0), 0)
-    const availableRefund = Math.max(0, Math.round((paid - pendingRefund) * 100) / 100)
-    if (amount > availableRefund + 1e-6) {
+    if (prRow?.payment_record_id) assertRefundRecord(sale, prRow)
+    const paidCents = prRow ? storedCashCents(prRow.paid_amount, '原账款已收金额') : 0n
+    const pendingCents = pendingRows.reduce((sum, row) => sum + checkedRefundCents(row.amount), 0n)
+    const availableCents = paidCents > pendingCents ? paidCents - pendingCents : 0n
+    if (amountCents > availableCents) {
       throw new AppError(
-        pendingRefund > 0
-          ? `退款金额 ¥${amount.toFixed(2)} 超过剩余可退金额 ¥${availableRefund.toFixed(2)}（已收 ¥${paid.toFixed(2)}，另有在途退款单 ¥${pendingRefund.toFixed(2)}）`
-          : `退款金额 ¥${amount.toFixed(2)} 超过该销售单已收金额 ¥${paid.toFixed(2)}`,
+        pendingCents > 0n
+          ? `退款金额 ¥${cashText(amountCents)} 超过剩余可退金额 ¥${cashText(availableCents)}（已收 ¥${cashText(paidCents)}，另有在途退款单 ¥${cashText(pendingCents)}）`
+          : `退款金额 ¥${cashText(amountCents)} 超过该销售单已收金额 ¥${cashText(paidCents)}`,
         400,
         'REFUND_EXCEED_PAID',
       )
@@ -284,12 +324,14 @@ async function submit(id, operator, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, status, operator_id', entityName: '退款单' })
+    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, refund_no, status, amount, operator_id', entityName: '退款单' })
     await assertRefundInScope(conn, scopeWarehouseIds, id)
     if (row.operator_id != null && operator?.userId != null) {
       await assertNotSelfApproval(row.operator_id, operator.userId, '不能确认自己创建的退款单，请由他人确认')
     }
     const rule = assertStatusAction('refundOrder', 'submit', row.status)
+    checkedRefundCents(row.amount)
+    await assertNoPriorRefundFunds(conn, row)
     await compareAndSetStatus(conn, { table: 'refund_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '退款单' })
     await conn.query(
       'UPDATE refund_orders SET confirmed_by=?, confirmed_by_name=?, confirmed_at=NOW() WHERE id=?',
@@ -317,11 +359,13 @@ function assertRefundPreviewIdentity(row, expected) {
     || storedCashCents(row.amount) !== BigInt(expected.amountCents))) throw refundPreviewConflict()
 }
 
-async function execute(id, operator, scopeWarehouseIds = null, requestKey = null, { expectedPreview = null } = {}) {
-  if (expectedPreview && !requestKey) throw new AppError('退款预览须使用原请求键', 400)
+async function execute(id, operator, scopeWarehouseIds = null, requestKey = null, { expectedPreview = null, expectedVersion = null } = {}) {
+  if ((expectedPreview || expectedVersion != null) && !requestKey) throw new AppError('退款预览须使用原请求键', 400)
 
   const conn = await pool.getConnection()
   try {
+    // 锁住本张退款单串行出账，避免查无同号流水时锁住其他退款即将插入的索引间隙。
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
     const row = await lockStatusRow(conn, {
       table: 'refund_orders', id,
@@ -335,6 +379,7 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       userId: operator?.userId ?? null,
       resourceType: 'refund_order',
       resourceId: id,
+      intent: expectedVersion == null ? undefined : { body: { expectedVersion, expectedPreview } },
     })
     if (requestState.replay) {
       await conn.rollback()
@@ -343,9 +388,8 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
     const rule = assertStatusAction('refundOrder', 'execute', row.status)
     assertRefundPreviewIdentity(row, expectedPreview)
 
-    const amountCents = storedCashCents(row.amount, '原退款金额')
+    const amountCents = checkedRefundCents(row.amount)
     const amount = cashNumber(amountCents)
-    const bizDate = row.refund_date || beijingTodayYmd()
     if (!row.account_id) {
       throw new AppError('该退款单未指定退款资金账户，无法执行退款（请取消后重新创建并选择退款账户）', 400, 'REFUND_ACCOUNT_REQUIRED')
     }
@@ -354,19 +398,23 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       throw new AppError('该退款单未关联账款记录，无法执行退款', 400)
     }
     // 统一加锁顺序：finance_accounts → reconciliation_statements → payment_records
-    await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [row.account_id])
-    if (expectedPreview) {
-      const [funds] = await conn.query(
-        'SELECT id FROM finance_account_transactions WHERE biz_type=? AND biz_id=? FOR SHARE', [accountSvc.BIZ_TYPE.REFUND, id],
-      )
-      if (funds.length) throw refundPreviewConflict()
+    const [[account]] = await conn.query(
+      'SELECT id,name,is_active FROM finance_accounts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [row.account_id],
+    )
+    const bizDate = ymdOf(row.refund_date) || beijingTodayYmd()
+    if (expectedPreview && bizDate !== expectedPreview.effectiveDate) throw refundPreviewConflict()
+    if (expectedVersion != null && (!account || Number(account.is_active) !== 1
+        || expectedVersion !== confirmationVersion(row, amountCents, bizDate, account.name))) {
+      throw new AppError('退款内容或账户已变化，请刷新并重新核对后再执行', 409, 'REFUND_CONFIRMATION_CHANGED')
     }
+    await assertNoPriorRefundFunds(conn, row, expectedPreview)
     const [stmtRows] = await conn.query(
       'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
       [row.payment_record_id],
     )
     for (const s of stmtRows) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id=? FOR UPDATE', [s.statement_id])
+      const [[header]] = await conn.query('SELECT id FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [s.statement_id])
+      if (!header) throw expectedPreview ? refundPreviewConflict() : statementSvc.membershipChanged()
     }
 
     const [[record]] = await conn.query(
@@ -375,18 +423,30 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
     if (!record) throw new AppError('关联账款记录不存在，无法执行退款', 404)
     for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     if (expectedPreview) await assertRefundPreviewLedger(conn, record, stmtRows, expectedPreview)
-    const paid = Number(record.paid_amount)
-    if (amount > paid + 1e-6) {
-      throw new AppError(`退款金额 ¥${amount.toFixed(2)} 超过该账款已收金额 ¥${paid.toFixed(2)}，无法退款`, 409, 'REFUND_EXCEED_PAID')
+    else await statementSvc.assertRecordMembership(conn, record.id, stmtRows)
+    // 旧请求也必须核实来源。销售单在建账后不能换客户，不在持有应收锁时反向加锁销售单。
+    const [[sale]] = await conn.query(
+      'SELECT id AS sale_order_id, order_no, customer_id FROM sale_orders WHERE id=? AND deleted_at IS NULL',
+      [row.sale_order_id],
+    )
+    if (!sale || sale.order_no !== row.sale_order_no || String(record.id) !== String(row.payment_record_id)) {
+      throw refundSourceMismatch()
+    }
+    assertRefundRecord(sale, record)
+    const paidCents = storedCashCents(record.paid_amount)
+    if (amountCents > paidCents) {
+      throw new AppError(`退款金额 ¥${cashText(amountCents)} 超过该账款已收金额 ¥${cashText(paidCents)}，无法退款`, 409, 'REFUND_EXCEED_PAID')
     }
 
-    const newPaidCents = storedCashCents(record.paid_amount) - amountCents
+    const paid = cashNumber(paidCents)
+    const newPaidCents = paidCents - amountCents
     const newPaid = cashNumber(newPaidCents)
-    const newBalance = cashNumber(storedCashCents(record.total_amount) - newPaidCents)
-    const newStatus = newBalance <= 1e-6 ? 3 : newPaid > 0 ? 2 : 1
+    const remainingCents = storedCashCents(record.total_amount) - newPaidCents
+    const newBalance = cashNumber(remainingCents > 0n ? remainingCents : 0n)
+    const newStatus = remainingCents <= 0n ? 3 : newPaidCents > 0n ? 2 : 1
     await conn.query(
       'UPDATE payment_records SET paid_amount=?, balance=?, status=? WHERE id=?',
-      [newPaid, Math.max(0, newBalance), newStatus, row.payment_record_id],
+      [newPaid, newBalance, newStatus, row.payment_record_id],
     )
 
     await conn.query(
@@ -478,9 +538,10 @@ async function cancel(id, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, status', entityName: '退款单' })
+    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, refund_no, status', entityName: '退款单' })
     await assertRefundInScope(conn, scopeWarehouseIds, id)
     const rule = assertStatusAction('refundOrder', 'cancel', row.status)
+    await assertNoPriorRefundFunds(conn, row)
     await compareAndSetStatus(conn, { table: 'refund_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '退款单' })
     await conn.commit()
   } catch (e) {

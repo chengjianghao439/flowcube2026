@@ -13,10 +13,11 @@ import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 
 const state = vi.hoisted(() => ({ saved: { widgets: [] } as DashboardLayout, save: vi.fn(), permissions: null as Set<string> | null }))
+const stock = vi.hoisted(() => ({ value: {} as Record<string, unknown> }))
 vi.mock('@/hooks/useDashboard', () => ({
   useDashboardLayout: () => ({ data: state.saved, isLoading: false }),
   useSaveDashboardLayout: () => ({ mutateAsync: state.save, isPending: false }),
-  useLowStock: () => ({ data: [] }),
+  useLowStock: () => stock.value,
   useDashboardSummary: () => ({ data: { pendingPurchaseOrders: 3 }, isLoading: false }),
 }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ roleId: state.permissions === null ? 1 : 5, can: (permission: string | readonly string[]) => {
@@ -40,7 +41,7 @@ beforeEach(() => {
   state.save.mockReset().mockImplementation(async (layout: DashboardLayout) => { state.saved = structuredClone(layout); return state.saved })
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
 })
-afterEach(() => { act(() => root.unmount()); host.remove(); state.permissions = null })
+afterEach(() => { act(() => root.unmount()); host.remove(); state.permissions = null; stock.value = {}; vi.unstubAllGlobals() })
 
 test('采购权限能查看待处理采购，销售卡片仅对有销售查看权限的岗位显示', async () => {
   state.saved = { widgets: ['kpi-pending-sale', 'kpi-pending-purchase'].map(id => ({ id, visible: true, w: 1 })) }
@@ -245,4 +246,62 @@ test('键盘可将卡片上移，焦点与排序播报仍对应该卡片并可�
   await click('保存')
   expect(state.saved.widgets.filter(widget => widget.visible).map(widget => widget.id)).toEqual(ids())
   expect(isDirty()).toBe(false)
+})
+
+function installNotices(authorization: NotificationPermission, permission?: () => Promise<NotificationPermission>) {
+  const messages: string[] = []
+  class FakeNotice {
+    static permission = authorization
+    static requestPermission = permission
+    constructor(_title: string, options: NotificationOptions) { messages.push(options.body ?? '') }
+  }
+  vi.stubGlobal('Notification', FakeNotice)
+  return messages
+}
+
+const riskPage = {
+  list: Array.from({ length: 20 }, (_, i) => ({ id: 1, warehouseId: i + 1 })),
+  pagination: { page: 1, pageSize: 20, total: 25 },
+}
+
+test('低库存通知按商品和仓库计项，使用完整数量，仅在可见有效数据上通知一次', async () => {
+  const messages = installNotices('granted')
+  const render = () => act(async () => root.render(<MemoryRouter initialEntries={['/dashboard']}><DashboardPage /></MemoryRouter>))
+  for (const flag of ['isFetching', 'isPaused', 'error']) {
+    stock.value = { data: riskPage, [flag]: true }
+    await render()
+    expect(messages).toEqual([])
+  }
+  stock.value = { data: riskPage }
+  await render()
+  await render()
+  expect(messages).toHaveLength(1)
+  expect(messages[0]).toContain('25 项')
+  expect(messages[0]).toContain('仓库')
+  expect(messages[0]).not.toContain('种商品')
+})
+
+test('切换账号或离开仪表盘后，刚完成授权也不弹出上一个范围的数量', async () => {
+  const { useAuthStore } = await import('@/store/authStore')
+  const generation = useAuthStore.getState().sessionGeneration
+  const requests: Array<(value: NotificationPermission) => void> = []
+  const messages = installNotices('default', () => new Promise(resolve => requests.push(resolve)))
+  stock.value = { data: riskPage }
+  try {
+    const draw = (key: string) => act(async () => root.render(<MemoryRouter key={key} initialEntries={['/dashboard']}><DashboardPage /></MemoryRouter>))
+    await draw('first')
+    expect(requests).toHaveLength(1)
+    await act(async () => {
+      useAuthStore.setState({ sessionGeneration: generation + 1 })
+      requests[0]('granted')
+    })
+    expect(messages).toEqual([])
+    await draw('second')
+    expect(requests).toHaveLength(2)
+    await act(async () => root.render(null))
+    await act(async () => requests[1]('granted'))
+    expect(messages).toEqual([])
+  } finally {
+    useAuthStore.setState({ sessionGeneration: generation })
+  }
 })

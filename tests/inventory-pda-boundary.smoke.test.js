@@ -19,6 +19,7 @@
  */
 
 const assert = require('node:assert/strict')
+const { reviewBody } = require('./helpers/stockInitReview')
 const ExcelJS = require('../backend/node_modules/exceljs')
 const {
   prepareSmokeContext,
@@ -124,6 +125,25 @@ async function seedStockViaInbound(ctx, token, { product, qtyList, locationId })
     }
   }
   return { poId, taskId, containers }
+}
+
+// 用两个独立采购单验证撤回只能影响本单，且流转要从整仓在库数量开始。
+async function prepareVoidReceipt(ctx, token, product, qtyList) {
+  const { http, pdaHeaders, location } = ctx
+  const task = await seedStockViaInbound(ctx, token, { product, qtyList, locationId: location.id })
+  const base = '/api/inbound-tasks/' + task.taskId
+  const request = () => http.post(base + '/request-void', { token, json: { reason: '合成批次核实' } })
+  assert.equal((await request()).status, 200)
+  for (const { barcode } of task.containers) {
+    const verified = await http.post(base + '/void-verify-container', { token, headers: pdaHeaders(), json: { barcode } })
+    assert.equal(verified.status, 200)
+  }
+  const execute = () => http.post(base + '/void-receipt', { token, headers: pdaHeaders(), json: {} })
+  const logs = async () => (await ctx.pool.query(
+    "SELECT type, container_id, quantity, before_qty, after_qty FROM inventory_logs WHERE ref_type='inbound_task' AND ref_id=? AND move_type=11 ORDER BY id",
+    [task.taskId],
+  ))[0]
+  return { ...task, execute, logs }
 }
 
 async function getStockQty(pool, productId, warehouseId) {
@@ -522,6 +542,37 @@ async function run() {
     }
     log.pass('§5 收货两段式全容器逐箱核实撤回通过')
 
+    log.step('撤回收货有偏差缓存时，保留其他采购的库存，逐箱流水始于整仓在库量')
+    {
+      const product = await createTestProduct(pool, 'VQ')
+      const other = await seedStockViaInbound(ctx, token, { product, qtyList: [5], locationId: location.id })
+      const target = await prepareVoidReceipt(ctx, token, product, [4, 2, 3])
+      assert.equal(await getStockQty(pool, product.id, warehouse.id), 14)
+      // 仅在隔离测试库模拟旧缓存漂移，箱内数量仍为 14。业务代码只能由在库条码同步缓存。
+      await pool.query('UPDATE inventory_stock SET quantity=99 WHERE product_id=? AND warehouse_id=?', [product.id, warehouse.id])
+      const done = await target.execute()
+      assert.ok(done.ok, '逐箱核实后应允许撤回 ' + done.status + ' ' + done.data?.code)
+      assert.equal(await getStockQty(pool, product.id, warehouse.id), 5)
+      const [current] = await pool.query(
+        'SELECT id,remaining_qty FROM inventory_containers WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL',
+        [product.id, warehouse.id],
+      )
+      assert.deepEqual(current.map(c => [+c.id, +c.remaining_qty]), [[+other.containers[0].id, 5]])
+      const [records] = await pool.query(
+        'SELECT order_id,total_amount,paid_amount,balance FROM payment_records WHERE type=1 AND order_id IN (?) ORDER BY order_id',
+        [[other.poId, target.poId]],
+      )
+      assert.deepEqual(records.map(r => [+r.order_id, +r.total_amount, +r.paid_amount, +r.balance]), [
+        [other.poId, 400, 0, 400], [target.poId, 0, 0, 0],
+      ])
+      assert.deepEqual((await target.logs()).map(r => [+r.type, +r.container_id, +r.before_qty, +r.quantity, +r.after_qty]), [
+        [3, +target.containers[0].id, 14, 4, 10],
+        [3, +target.containers[1].id, 10, 2, 8],
+        [3, +target.containers[2].id, 8, 3, 5],
+      ])
+    }
+    log.pass('撤回收货前量、余量、两笔应付与逐箱记录一致')
+
     // ── §6 盘点强制经 PDA 审批（零差异同样不豁免） ──
     log.step('§6 验证盘点零差异仍强制经 PDA 审批（1 → 4 → 5 → 2）')
     {
@@ -637,8 +688,9 @@ async function run() {
 
     // ── §7 期初库存导入暂存 → PDA 核实生效 ──
     log.step('§7 验证期初库存导入仅落暂存批，经 PDA 核实复扫后生效')
-    for (const concurrent of [false, true]) {
-      const prod = await createTestProduct(pool, concurrent ? 'INIT-RACE' : 'INIT')
+    for (const mode of ['normal', 'concurrent', 'cancel']) {
+      const concurrent = mode === 'concurrent'
+      const prod = await createTestProduct(pool, concurrent ? 'INIT-RACE' : mode === 'cancel' ? 'INIT-VOID' : 'INIT')
       const wb = new ExcelJS.Workbook()
       const ws = wb.addWorksheet('库存初始化')
       ws.addRow(['商品编码*（需已存在）', '仓库ID*', '库存数量*'])
@@ -648,11 +700,12 @@ async function run() {
       const form = new FormData()
       form.append('file', new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'stock-init-test.xlsx')
 
+      const runKey = randomRef('init-imp')
       const importRes = await fetch(`${ctx.baseUrl}/api/import/stock`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
-          'X-Request-Key': randomRef('init-imp'),
+          'X-Request-Key': runKey,
         },
         body: form,
       })
@@ -671,7 +724,13 @@ async function run() {
       assert.ok(pendingRes.ok, `查询期初待核批失败: ${JSON.stringify(pendingRes.data)}`)
       const batch = (pendingRes.data.data || []).find(b => b.items?.some(i => Number(i.productId) === Number(prod.id)))
       assert.ok(batch, '未找到刚生成的期初待核批')
-      if (!concurrent) firstBatchId = batch.id
+      if (mode === 'normal') {
+        firstBatchId = batch.id
+        const other = await createBoundPdaHeaders(pool, wh2.id, 'INIT2', adminUserId)
+        await require('./helpers/stockInitDeviceScope').stockInitDeviceScope(ctx, {
+          token, runKey, batchId: batch.id, file: buf, other, otherWarehouseId: wh2.id,
+        })
+      }
 
       const detailRes = await http.get(`/api/import/stock-batches/${batch.id}`, {
         token,
@@ -682,11 +741,15 @@ async function run() {
       assert.ok(item.formalVersion)
       assert.equal(item.formalVersion, batch.items.find(i => i.id === item.id).formalVersion)
 
-      const verifyRes = await http.post(`/api/import/stock-batches/${batch.id}/items/${item.id}/verify`, {
+      const readUrl = mode === 'normal' ? `/api/import/stock-batches/${batch.id}`
+        : concurrent ? '/api/import/stock-batches/pending' : '/api/import/stock-batches'
+      const read = () => http.get(readUrl, { token, headers: mode === 'cancel' ? {} : pdaHeaders() })
+      const verifyItem = () => http.post(`/api/import/stock-batches/${batch.id}/items/${item.id}/verify`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-opening') },
         json: { expectedFormalVersion: item.formalVersion, newContainers: [{ locationId: location.id, qty: 12 }] },
       })
+      const verifyRes = await require('./helpers/stockInitReadSnapshot').verifyDuringInitRead(batch.id, item, read, verifyItem)
       assert.ok(verifyRes.ok, `PDA 期初核实建标失败: ${JSON.stringify(verifyRes.data)}`)
       const created = verifyRes.data.data?.createdBarcodes?.[0]
       assert.ok(created?.barcode, `未返回新建容器条码: ${JSON.stringify(verifyRes.data)}`)
@@ -696,9 +759,15 @@ async function run() {
         headers: pdaHeaders(),
       })
       const verifiedItem = (detailAfterVerify.data.data.items || []).find(i => Number(i.id) === Number(item.id))
+      assert.notEqual(verifiedItem.formalVersion, item.formalVersion)
+      assert.equal(verifiedItem.verifiedQty, 12)
+      assert.equal(verifiedItem.evidenceInvalid, false)
       const scanRow = (verifiedItem?.scans || []).find(s => s.barcode === created.barcode)
       assert.ok(scanRow?.id, `未找到刚生成的期初扫码行: ${JSON.stringify(verifiedItem)}`)
 
+      const key = randomRef('init-complete')
+      const proof = require('./helpers/stockInitEvidence').stockInitEvidence(ctx, token, batch.id, item.id, scanRow.id, key)
+      if (!concurrent) await proof.labelDrift('confirm', 2)
       const confirmRes = await http.post(`/api/import/stock-batches/${batch.id}/scans/${scanRow.id}/confirm-barcode`, {
         token,
         headers: pdaHeaders(),
@@ -706,25 +775,47 @@ async function run() {
       })
       assert.ok(confirmRes.ok, `PDA 复扫确认条码失败: ${JSON.stringify(confirmRes.data)}`)
 
+      if (mode === 'cancel') {
+        await proof.editAndCancel(confirmRes.data.data.formalVersion)
+        assert.equal(await getStockQty(pool, prod.id, warehouse.id), 0)
+        continue
+      }
+      if (!concurrent) await proof.staleActions(2)
+      if (!concurrent) await proof.discrepancy('request-approval', 2)
+      if (!concurrent) await proof.labelDrift('request-approval', 2)
       const reqAppRes = await http.post(`/api/import/stock-batches/${batch.id}/request-approval`, {
         token,
         headers: pdaHeaders(),
-        json: {},
+        json: await reviewBody(http, token, batch.id, pdaHeaders()),
       })
       assert.ok(reqAppRes.ok, `PDA 提交期初差异确认失败: ${JSON.stringify(reqAppRes.data)}`)
 
+      if (!concurrent) await proof.staleActions(5)
+      if (!concurrent) await proof.discrepancy('approve', 5)
+      if (!concurrent) await proof.labelDrift('approve', 5)
       const erpAppRes = await http.post(`/api/import/stock-batches/${batch.id}/approve`, {
         token,
-        json: {},
+        json: await reviewBody(http, token, batch.id),
       })
       assert.ok(erpAppRes.ok, `ERP 确认期初差异失败: ${JSON.stringify(erpAppRes.data)}`)
 
-      const key = randomRef('init-complete')
+      if (!concurrent) {
+        await proof.staleActions(6)
+        await proof.discrepancy('complete', 6)
+        for (const defect of ['quantity', 'initial', 'owner', 'source', 'kind', 'barcode', 'location', 'locked', 'transfer', 'deleted']) {
+          await proof.labelDrift('complete', 6, defect)
+        }
+      }
+      const approvedBody = await reviewBody(http, token, batch.id, pdaHeaders())
       const complete = () => http.post(`/api/import/stock-batches/${batch.id}/complete`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': key },
-        json: {},
+        json: approvedBody,
       })
+      if (!concurrent) {
+        await proof.balanceRace(complete)
+        assert.equal(await getStockQty(pool, prod.id, warehouse.id), 0)
+      }
       const inbound = concurrent && await seedStockViaInbound(ctx, token, { product: prod, qtyList: [7] })
       const completeRes = !concurrent ? await complete() : await completeDuringPutaway(key, complete, async () => {
         const put = await http.post(`/api/inbound-tasks/${inbound.taskId}/putaway`, {
@@ -739,6 +830,11 @@ async function run() {
       const replay = await complete()
       assert.equal(replay.status, 200)
       assert.deepEqual(replay.data.data, completeRes.data.data)
+      const otherRound = await http.post(`/api/import/stock-batches/${batch.id}/complete`, {
+        token, headers: { ...pdaHeaders(), 'X-Request-Key': key }, json: { expectedReviewVersion: 'a'.repeat(64) },
+      })
+      assert.equal(otherRound.status, 409)
+      assert.equal(otherRound.data.code, 'REQUEST_BODY_CONFLICT')
       const [logs] = await pool.query(
         'SELECT before_qty, quantity, after_qty FROM inventory_logs WHERE product_id=? AND warehouse_id=? AND ref_type=? AND ref_id=?',
         [prod.id, warehouse.id, 'import', batch.id],
@@ -884,10 +980,38 @@ async function run() {
       const recItem = recBatch.items.find(i => Number(i.productId) === Number(prodRec.id))
       assert.equal(recItem.itemMode, 'reconcile')
 
+      const verifyState = async () => {
+        const [[row]] = await pool.query(
+          `SELECT b.status AS batch_status, i.status, i.verified_qty, i.verified_snapshot_json,
+                  (SELECT COUNT(*) FROM stock_init_scans s WHERE s.item_id = i.id) AS scans,
+                  (SELECT COUNT(*) FROM inventory_containers c WHERE c.product_id = i.product_id) AS boxes,
+                  (SELECT remaining_qty FROM inventory_containers c WHERE c.id = ?) AS qty,
+                  (SELECT COUNT(*) FROM print_jobs j WHERE j.warehouse_id = b.warehouse_id) AS jobs
+             FROM stock_init_items i JOIN stock_init_batches b ON b.id = i.batch_id
+            WHERE i.id = ?`, [boxA.id, recItem.id],
+        )
+        assert.ok(row)
+        return row
+      }
+      const priorVerify = await verifyState()
+      for (const [requestKey, code] of [[null, 'REQUEST_KEY_REQUIRED'], ['x'.repeat(129), 'REQUEST_KEY_INVALID']]) {
+        const invalid = await http.post(`/api/import/stock-batches/${recBatch.id}/items/${recItem.id}/verify`, {
+          token, headers: { ...pdaHeaders(), ...(requestKey ? { 'X-Request-Key': requestKey } : {}) },
+          json: {
+            expectedFormalVersion: recItem.formalVersion,
+            existingScans: [{ containerId: Number(boxA.id), qty: 6 }],
+            newContainers: [{ locationId: location.id, qty: 2 }],
+          },
+        })
+        assert.equal(invalid.status, 400, '合法实盘内容也不能无稳定键或超长键写入')
+        assert.equal(invalid.data?.code, code)
+        assert.deepEqual(await verifyState(), priorVerify, '无效键不改变期初批次、核实明细、实物和打印队列')
+      }
+
       // 空提交未勾选 confirmZero 必被 400 STOCK_INIT_EMPTY_VERIFY_FORBIDDEN 拒绝
       const emptyVerify = await http.post(`/api/import/stock-batches/${recBatch.id}/items/${recItem.id}/verify`, {
         token,
-        headers: pdaHeaders(),
+        headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-empty') },
         json: { expectedFormalVersion: recItem.formalVersion, existingScans: [], newContainers: [] },
       })
       assert.equal(emptyVerify.status, 400, `空提交应 400，实得 ${emptyVerify.status}`)
@@ -896,13 +1020,13 @@ async function run() {
       // 三位小数（1.004）必被 400 拒绝
       const badScaleInit = await http.post(`/api/import/stock-batches/${recBatch.id}/items/${recItem.id}/verify`, {
         token,
-        headers: pdaHeaders(),
+        headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-scale') },
         json: { expectedFormalVersion: recItem.formalVersion, existingScans: [{ containerId: Number(boxA.id), qty: 1.004 }], newContainers: [] },
       })
       assert.equal(badScaleInit.status, 400, `期初三位小数应 400，实得 ${badScaleInit.status}`)
 
       // 合法核实 A 箱 (6) + 新建标 1 箱 (2)，带稳定 X-Request-Key
-      const verifyKey = randomRef('init-verify-key')
+      const verifyKey = randomRef('init-verify-key').padEnd(128, 'a')
       const vOk1 = await http.post(`/api/import/stock-batches/${recBatch.id}/items/${recItem.id}/verify`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': verifyKey },
@@ -976,25 +1100,38 @@ async function run() {
       const reqRecApp = await http.post(`/api/import/stock-batches/${recBatch.id}/request-approval`, {
         token,
         headers: pdaHeaders(),
-        json: {},
+        json: await reviewBody(http, token, recBatch.id, pdaHeaders()),
       })
       assert.ok(reqRecApp.ok, `期初提交 ERP 确认失败: ${JSON.stringify(reqRecApp.data)}`)
       const erpRecApp = await http.post(`/api/import/stock-batches/${recBatch.id}/approve`, {
         token,
-        json: {},
+        json: await reviewBody(http, token, recBatch.id),
       })
       assert.ok(erpRecApp.ok, `ERP 批准期初差异失败: ${JSON.stringify(erpRecApp.data)}`)
 
+      // 模拟旧缓存偏大。原箱 A 6 件、后上架 B 4 件，期初仅新增 2 件，不能记成盘亏 29.25。
+      const [corrupt] = await pool.query(
+        'UPDATE inventory_stock SET quantity=41.25 WHERE product_id=? AND warehouse_id=? AND quantity=10',
+        [prodRec.id, warehouse.id],
+      )
+      assert.equal(corrupt.affectedRows, 1)
       const compRec = await http.post(`/api/import/stock-batches/${recBatch.id}/complete`, {
         token,
         headers: { ...pdaHeaders(), 'X-Request-Key': randomRef('init-rec-comp') },
-        json: {},
+        json: await reviewBody(http, token, recBatch.id, pdaHeaders()),
       })
       assert.ok(compRec.ok, `期初落账失败: ${JSON.stringify(compRec.data)}`)
       const [[boxBAfter]] = await pool.query('SELECT remaining_qty, status FROM inventory_containers WHERE id=?', [boxB.id])
       assert.equal(Number(boxBAfter.remaining_qty), 4, `后上架 B 箱绝不可被清零，实得 ${boxBAfter.remaining_qty}`)
       assert.equal(Number(boxBAfter.status), CONTAINER_STATUS.ACTIVE)
       assert.equal(await getStockQty(pool, prodRec.id, warehouse.id), 12)
+      const [moves] = await pool.query(
+        "SELECT type, before_qty, quantity, after_qty FROM inventory_logs WHERE product_id=? AND warehouse_id=? AND ref_type='import' AND ref_id=?",
+        [prodRec.id, warehouse.id, recBatch.id],
+      )
+      const delta = moves.map(m => [+m.type, +m.before_qty, +m.quantity, +m.after_qty])
+      console.log('期初缓存 41.25，实物 10，新增 2 的实际流水（方向、前量、变动、后量）', delta)
+      assert.deepEqual(delta, [[1, 10, 2, 12]], '期初只记实际增减，缓存校正不入流水')
 
       // 9.2 其他出库创建幂等 + 三位小数拦截 + 部分扣减返回 printJobIds
       const badScaleOut = await http.post('/api/stock-outbound-orders', {
@@ -1095,6 +1232,24 @@ async function run() {
       })
       assert.ok(okDisp.ok, `部分报废执行失败: ${JSON.stringify(okDisp.data)}`)
       assert.ok(Array.isArray(okDisp.data?.data?.printJobIds) && okDisp.data.data.printJobIds.length > 0, `部分报废应返回 printJobIds: ${JSON.stringify(okDisp.data)}`)
+
+      await require('./helpers/outboundFinalLabels')({
+        pool, http, token, randomRef, pdaHeaders,
+        productId: prodRec.id, warehouseId: warehouse.id, containerId: Number(boxA.id),
+        previousJob: outExec.data.data.printJobIds[0], lastDisposalJob: okDisp.data.data.printJobIds[0], otherWarehouseId: wh2.id,
+      })
+      const remoteAdminHeaders = await createBoundPdaHeaders(pool, wh2.id, 'admin-B', adminUserId)
+      await require('./helpers/outboundWarehouseScope')({
+        pool, http, token, randomRef, productId: prodRec.id, warehouseId: warehouse.id,
+        local: ctx.adminPdaHeaders(), remote: remoteAdminHeaders(),
+      })
+      await require('./helpers/outboundParams')({
+        http, token, warehouse, productId: prodRec.id, local: ctx.adminPdaHeaders(),
+      })
+      await require('./helpers/disposalWarehouseScope')({
+        pool, http, token, warehouse, productId: prodRec.id,
+        local: ctx.adminPdaHeaders(), remote: remoteAdminHeaders(),
+      })
     }
     log.pass('§9 独立复验修复项全部验证通过')
 

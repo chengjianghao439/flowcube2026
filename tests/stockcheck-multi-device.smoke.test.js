@@ -10,6 +10,7 @@ const { issueFixtureAccessToken, cleanupFixtureSessionFamilies } = require('./he
 const { createSession } = require('../backend/src/modules/pda/pda.sessions.service')
 const { withTransaction } = require('../backend/src/utils/tx')
 const { createContainer, syncStockFromContainers, SOURCE_TYPE } = require('../backend/src/engine/containerEngine')
+const { interleave } = require('./helpers/interleaved-read')
 const stockcheck = require('../backend/src/modules/stockcheck/stockcheck.service')
 
 function ok(response, label) {
@@ -186,6 +187,146 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
   const scan = (who, scans, expectedFormalVersion, key) => post(who, itemPath, { scans, expectedFormalVersion }, key)
   const at = (who, loc, expectedFormalVersion, row, key) =>
     post(who, '/locations/' + loc + '/scan', { scans: [row], expectedFormalVersion }, key)
+  await t.test('ABC 旧版数组、分页与导出用同一套查询条件，非法仓库不放大范围', async () => {
+    const route = '/api/stockcheck/abc?warehouseId=' + warehouse.id
+    const legacy = ok(await http.get(route, { token }), '读取分档数组')
+    assert.ok(Array.isArray(legacy))
+    const page = ok(await http.get(route + '&page=1&pageSize=500', { token }), '分批读取分档')
+    assert.deepEqual(page.pagination, { page: 1, pageSize: 500, total: legacy.length })
+    assert.deepEqual(page.list, legacy.slice(0, 500))
+    assert.ok(page.snapshotId)
+    const stale = await http.get(route + '&page=2&snapshotId=stale', { token })
+    assert.equal(stale.status, 409)
+    assert.equal(stale.data.code, 'ABC_RESULTS_CHANGED')
+    const download = await http.get('/api/export/abc?warehouseId=' + warehouse.id + '&snapshotId=stale', { token })
+    assert.equal(download.status, 409)
+    assert.equal(download.data.code, 'ABC_RESULTS_CHANGED')
+    for (const base of ['/api/stockcheck/abc', '/api/export/abc']) {
+      for (const query of ['warehouseId=' + warehouse.id + 'e0', 'warehouseId=1&warehouseId=2', 'abcClass=X', 'keyword=x&keyword=y']) {
+        const rejected = await http.get(base + '?' + query, { token })
+        assert.equal(rejected.status, 400, base + ' ' + query)
+      }
+    }
+  })
+
+  await t.test('ABC 整仓统计口径独立读取，HTTP 传递原版本，冲突时不覆盖', async () => {
+    const base = '/api/stockcheck/abc'
+    const warehouseId = warehouse.id
+    const old = await http.post(base + '/recompute', { token, json: { warehouseId, expectedVersion: warehouseId + ':1:900000000000' } })
+    assert.equal(old.status, 409)
+    assert.equal(old.data.code, 'ABC_RESULTS_CHANGED')
+    for (const query of ['', '?warehouseId=' + warehouseId + '.0', '?warehouseId=1&warehouseId=2']) {
+      assert.equal((await http.get(base + '/basis' + query, { token })).status, 400)
+    }
+    const readBasis = async () => ok(await http.get(base + '/basis?warehouseId=' + warehouseId, { token }), '整仓统计口径')
+    const before = await readBasis()
+    assert.equal(before.warehouseId, warehouseId)
+    assert.ok(before.version)
+    const initial = ok(await http.post(base + '/recompute', {
+      token, json: { warehouseId, metricType: 'stock_value', expectedVersion: before.version },
+    }), '按当前版本重算')
+    assert.ok(initial.classified > 0)
+    const after = await readBasis()
+    assert.equal(after.metricType, 'stock_value')
+    assert.equal(after.windowDays, null)
+    assert.notEqual(after.version, before.version)
+    const stale = await http.post(base + '/recompute', { token, json: { warehouseId, expectedVersion: before.version } })
+    assert.equal(stale.status, 409)
+    assert.deepEqual(await readBasis(), after)
+  })
+
+  await t.test('ABC 重算接口拒绝错误口径与无效统计天数，不把空值改成默认配置', async () => {
+    const base = { warehouseId: warehouse.id }
+    for (const extra of [
+      { warehouseId: warehouse.id + 'e0' }, { warehouseId: [warehouse.id] },
+      { windowDays: 0 }, { windowDays: null }, { windowDays: '1e2' }, { windowDays: [30] },
+      { metricType: '' }, { metricType: 'other' }, { metricType: null },
+      { expectedVersion: '' }, { expectedVersion: null }, { expectedVersion: ['1:0:0'] }, { expectedVersion: '1e0:1:1' },
+    ]) {
+      const res = await http.post('/api/stockcheck/abc/recompute', { token, json: { ...base, ...extra } })
+      assert.equal(res.status, 400, JSON.stringify(extra))
+    }
+  })
+
+  await t.test('循环盘查询拒绝含混的仓库编号，保存必须比对客户端传来的原规则版本', async () => {
+    const base = '/api/stockcheck/cycle'
+    const warehouseId = warehouse.id
+    for (const name of ['rules', 'coverage', 'candidates']) {
+      for (const query of ['warehouseId=' + warehouseId + 'e0', 'warehouseId=1&warehouseId=2']) {
+        const res = await http.get(base + '/' + name + '?' + query, { token })
+        assert.equal(res.status, 400, name + ' ' + query)
+      }
+    }
+    const route = base + '/rules'
+    const read = async () => ok(await http.get(route + '?warehouseId=' + warehouseId, { token }), '读取规则')
+    const before = await read()
+    assert.ok(before.version)
+    const rule = { abcClass: 'A', intervalDays: 40, batchLimit: 10, enabled: true }
+    const json = { warehouseId, rules: [rule], expectedVersion: 'stale' }
+    const rejected = await http.put(route, { token, json })
+    assert.equal(rejected.status, 409)
+    assert.equal(rejected.data.code, 'CYCLE_RULES_CHANGED')
+    const duplicate = await http.put(route, { token, json: { ...json, rules: [rule, rule], expectedVersion: before.version } })
+    assert.equal(duplicate.status, 400)
+    assert.deepEqual(await read(), before)
+  })
+
+  await t.test('无效类型、缺少抽盘类型和混合范围不得创建全仓或其他盘点单', async () => {
+    const base = { warehouseId: warehouse.id, warehouseName: warehouse.name }
+    const count = async () => Number((await pool.query(
+      'SELECT COUNT(*) AS n FROM inventory_checks WHERE warehouse_id=?', [warehouse.id],
+    ))[0][0].n)
+    const before = await count()
+    for (const change of [
+      { checkType: 3 }, { checkType: 0 }, { checkType: -1 },
+      { scopeType: 'abc', scopeValue: 'A', productIds: [productId] }, { productIds: [productId] },
+      { checkType: 1, scopeType: 'location', locationIds: [otherLoc] },
+      { checkType: 2, scopeType: 'manual', productIds: [productId], locationIds: [otherLoc] },
+      { checkType: 2, scopeType: 'location', productIds: [productId], locationIds: [otherLoc] },
+      { checkType: 2, scopeType: 'abc', scopeValue: 'D', productIds: [productId] },
+    ]) {
+      const res = await http.post('/api/stockcheck', { token, json: { ...base, ...change } })
+      assert.equal(res.status, 400, JSON.stringify(change))
+      assert.equal(await count(), before)
+    }
+  })
+
+  await t.test('盘点单、明细、库位和盘盈编号必须是安全正整数，鉴权和端别优先', async () => {
+    const malformed = path + 'e0'
+    const erp = { token }
+    const cases = [
+      ['get', malformed, erp],
+      ['get', '/api/stockcheck/0' + checkId + '/scan-items', first],
+      ['get', path + '.0', supervisor],
+      ['get', '/api/stockcheck/9007199254740993', erp],
+      ['post', '/api/stockcheck/0/confirm', erp],
+      ['delete', path + '/items/0', erp],
+      ['delete', '/api/stockcheck/-1/items/' + item.id, erp],
+      ['post', '/api/stockcheck/0/cancel-draft', erp],
+      ...['request-approval', 'approve-diff', 'reject-diff', 'submit', 'cancel'].map(name =>
+        ['post', '/api/stockcheck/0/' + name, supervisor]),
+      ...['scan', 'refresh', 'surplus'].flatMap(name => [
+        ['post', path + '/items/' + item.id + 'e0/' + name, supervisor],
+        ['post', '/api/stockcheck/0/items/' + item.id + '/' + name, supervisor],
+      ]),
+      ['post', path + '/surplus/01/confirm-barcode', supervisor],
+      ['post', '/api/stockcheck/0/surplus/1/confirm-barcode', supervisor],
+      ['post', path + '/locations/' + location.id + '.0/scan', supervisor],
+      ['post', '/api/stockcheck/0/locations/' + location.id + '/scan', supervisor],
+    ]
+    const unexpected = []
+    for (const [method, endpoint, who] of cases) {
+      const response = await http[method](endpoint, { ...who, ...(method === 'post' ? { json: {} } : {}) })
+      if (response.status !== 400 || response.data?.code !== 'INVALID_ID') {
+        unexpected.push([method, endpoint, response.status, response.data?.code])
+      }
+    }
+    denied(await http.post(malformed + '/cancel-draft', { ...supervisor, json: {} }), 'ERP_ONLY_ACTION', '现场不得取消未下发草稿')
+    denied(await http.post(malformed + '/approve-diff', { ...erp, json: {} }), 'PDA_ONLY', '电脑不得操作现场盘点')
+    assert.deepEqual(await read(first), initial)
+    assert.deepEqual(unexpected, [])
+  })
+
   await t.test('同仓读到相同初始版本，空范围与异仓受限，锁定容器排除在可盘账面外', async () => {
     assert.deepEqual(await read(second), initial)
     assert.equal(item.formalVersion, 'empty')
@@ -454,6 +595,53 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
   })
 
   const scoped = (mode) => twoLocations(ctx, token, first, warehouse.id, mode)
+  await t.test('列表读到进行中单据后，PDA 同时取消不会把本页总数改为零', async () => {
+    const c = await scoped()
+    const keyword = (await c.detail()).checkNo
+    const list = () => stockcheck.findAll({ status: 1, keyword, scopeWarehouseIds: [warehouse.id] })
+    const before = await interleave(/SELECT \* FROM inventory_checks WHERE deleted_at IS NULL/i, list, async () => {
+      ok(await c.cancel(), '现场取消尚未盘点的任务')
+    })
+    const after = await list()
+    assert.deepEqual([before.list.map(row => row.id), before.pagination.total, after.list, after.pagination.total], [[c.id], 1, [], 0])
+    await c.assertState(3, 3, 7)
+  })
+
+  await t.test('提审回传详情读取失败不改变任务状态和实盘，重试返回本次审批单', async () => {
+    const c = await scoped('manual')
+    ok(await c.byItem([c.scan(c.a,3),c.scan(c.b,7)]), '核对两箱')
+    const before = await c.detail()
+    const failed = await interleave(/FROM inventory_check_items ici\s+JOIN product_items p/i, c.request, async () => {
+      throw new Error('模拟送审回传明细读取失败')
+    })
+    assert.equal(failed.status, 500)
+    const after = await c.detail()
+    console.log('提审读取失败', { http: failed.status, before: before.status, after: after.status })
+    assert.deepEqual(after, before)
+    await c.assertState(1, 3, 7)
+    const submitted = ok(await c.request(), '重新提审')
+    assert.equal(Number(submitted.status), 4)
+    assert.deepEqual(submitted, JSON.parse(JSON.stringify(await c.detail())))
+    await c.assertState(4, 3, 7)
+    ok(await c.reject(), '驳回后回到盘点')
+    ok(await c.cancel(), '撤销测试单')
+    await c.assertState(3, 3, 7)
+  })
+
+  await t.test('电脑读完明细后现场提交串位，实盘数量、逐箱计数与串位清单须同一时点', async () => {
+    const c = await scoped('manual')
+    const before = await interleave(/FROM inventory_check_items ici\s+JOIN product_items p/i, c.detail, async () => {
+      ok(await c.byLocation(c.b, [c.scan(c.a, 3), c.scan(c.b, 7)]), 'PDA 上报两箱和一个串位')
+    })
+    const after = await c.detail()
+    const summary = view => [view.items[0].actualQty, view.items[0].scannedContainerCount, view.items[0].mismatchCount, view.mismatchRecords.length]
+    assert.deepEqual(summary(before), [null, 0, 0, 0])
+    assert.deepEqual(summary(after), [10, 2, 1, 1])
+    assert.equal(after.mismatchRecords[0].containerId, c.a.box.containerId)
+    ok(await c.cancel(), '取消测试单')
+    await c.assertState(3, 3, 7)
+  })
+
   await t.test('电脑只下发，已提交的实盘不能被电脑、异仓、旧页面或重放的重盘请求清空', async () => {
     const c = await scoped()
     const route = '/items/' + c.line.id + '/refresh'
@@ -718,16 +906,21 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     await c.assertState(3, 3, 7)
   })
 
-  await t.test('刷新后按商品整项盘零只扣选定库位，另一库位的预占与锁箱不影响本位', async () => {
+  await t.test('刷新后按商品整项盘零只扣选定库位，另一库位的预占与锁箱不影响本位', async t => {
     const c = await scoped()
     await c.setLock(c.b, true)
     try {
       const refreshed = ok(await c.refresh(), '刷新账面')
       assert.equal(refreshed.bookQty, 3)
-      await pool.query('UPDATE inventory_stock SET reserved=7 WHERE warehouse_id=? AND product_id=?', [warehouse.id, c.line.productId])
+      await require('./helpers/countReservation')(t, ctx, { userId: admin.id, realName: '测试' }, c.line.productId, 7)
       assert.equal(ok(await c.byItem([], (await c.read()).items[0].formalVersion), '本位整行盘零').diffQty, -3)
       await c.finish()
       await c.assertState(2, 0, 7)
+      const [[held]] = await pool.query(
+        `SELECT s.reserved, SUM(r.qty) AS ledger FROM inventory_stock s
+           JOIN stock_reservations r ON r.warehouse_id=s.warehouse_id AND r.product_id=s.product_id AND r.status=1
+          WHERE s.warehouse_id=? AND s.product_id=? GROUP BY s.reserved`, [warehouse.id, c.line.productId])
+      assert.deepEqual([+held.reserved, +held.ledger], [7, 7])
       const [logs] = await pool.query(
         "SELECT container_id, before_qty, after_qty FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=?", [c.id])
       assert.deepEqual(logs.map(l => [+l.container_id, +l.before_qty, +l.after_qty]), [[c.a.box.containerId, 10, 7]])
@@ -886,6 +1079,9 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     await c.assertState(1, 3, 7)
   })
 
+  await require('./helpers/stockcheckLegacyPosting')(t, { scoped, pool, warehouse, ok, randomRef })
+  await require('./helpers/stockcheckSurplusEvidence')(t, { scoped, pool, ok, second })
+
   const surplusCheck = await scoped('both')
   const surplusKey = randomRef('sc-surplus')
   const surplusAction = 'stockcheck.surplus.' + surplusCheck.id
@@ -1033,6 +1229,63 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     assert.equal(ok(repeated, '已确认条码在落账后只返回原结果').confirmed, true)
     assert.deepEqual(await confirmedAt(), before)
     assert.equal((await c.detail()).items[0].actualQty, 10)
+  })
+
+  await t.test('同一商品盘亏 3、两次盘盈 1.5，整仓净额不变也要逐箱衔接，库存周转能复算', async () => {
+    const c = surplusCheck
+    const [surpluses] = await pool.query('SELECT container_id FROM inventory_check_surplus_entries WHERE check_id=? ORDER BY id', [c.id])
+    const [rows] = await pool.query(
+      "SELECT container_id,type,before_qty,quantity,after_qty FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=? ORDER BY id",
+      [c.id])
+    const [[totals]] = await pool.query(
+      `SELECT s.quantity, SUM(b.remaining_qty) AS actual FROM inventory_stock s
+       JOIN inventory_containers b ON b.product_id=s.product_id AND b.warehouse_id=s.warehouse_id
+       WHERE s.product_id=? AND s.warehouse_id=? AND b.status=1 AND b.deleted_at IS NULL GROUP BY s.quantity`,
+      [c.line.productId, warehouse.id])
+    assert.deepEqual([+totals.actual, +totals.quantity], [10, 10])
+    assert.deepEqual(rows.map(r => [+r.container_id, +r.type, +r.before_qty, +r.quantity, +r.after_qty]), [
+      [c.b.box.containerId, 2, 10, 3, 7],
+      [+surpluses[0].container_id, 1, 7, 1.5, 8.5],
+      [+surpluses[1].container_id, 1, 8.5, 1.5, 10],
+    ])
+  })
+
+  await t.test('多条盘点流水不再被周转报表判为历史中断', async () => {
+    const { beijingTodayYmd, beijingYmdAddDays } = require('../backend/src/utils/backendTime')
+    const { inventoryStats } = require('../backend/src/modules/reports/reports.service')
+    const report = await inventoryStats({ startDate: beijingYmdAddDays(-1), endDate: beijingTodayYmd(), scopeWarehouseIds: [warehouse.id] })
+    const row = report.turnover.find(r => r.code === surplusCheck.line.productCode)
+    assert.ok(row, '应包含本次盘点的合成商品')
+    assert.deepEqual([row.inboundQty, row.outboundQty, row.currentQty], [3, 3, 10])
+    assert.deepEqual([row.unavailableReason, row.periodEndQty, row.avgStock, row.turnRate], [null, 10, 10, 0.3])
+  })
+
+  await t.test('两箱分开盘亏，逐笔保留全仓前后量，原键重放不多扣', async () => {
+    const c = await scoped('manual')
+    ok(await c.byItem([c.scan(c.a, 2), c.scan(c.b, 5)]), '两箱盘亏')
+    ok(await c.request(), '送审')
+    ok(await c.approve(), '批准')
+    const key = randomRef('sc-loss')
+    const post = () => c.post('/submit', {}, first, key)
+    const failed = await interleave(/INSERT INTO inventory_logs/i, post, async () => {
+      throw new Error('模拟已写入盘点流水但尚未提交时异常')
+    })
+    assert.equal(failed.status, 500)
+    await c.assertState(5, 3, 7)
+    const [partial] = await pool.query("SELECT id FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=?", [c.id])
+    assert.deepEqual(partial, [])
+    assert.equal(ok(await receipt(first, key, 'stockcheck.submit'), '提交失败查询').status, 'not_found')
+    const submitted = ok(await post(), '执行两箱盘亏')
+    assert.deepEqual(ok(await post(), '查询上次结果'), submitted)
+    await c.assertState(2, 2, 5)
+    const [logs] = await pool.query(
+      "SELECT container_id,type,before_qty,quantity,after_qty FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=? ORDER BY id",
+      [c.id])
+    // 夹具先创建 B 箱，按账面箱编号升序记账。
+    assert.deepEqual(logs.map(r => [+r.container_id, +r.type, +r.before_qty, +r.quantity, +r.after_qty]), [
+      [c.b.box.containerId, 2, 10, 2, 8],
+      [c.a.box.containerId, 2, 8, 1, 7],
+    ])
   })
 
   await t.test('甲机取消盘点后，乙机迟到的首笔复扫不得给作废的盘盈条码留下确认时间', async () => {

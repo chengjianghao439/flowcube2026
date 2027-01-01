@@ -33,7 +33,7 @@ const wtRules = load('constants/warehouseTaskStatus.js', { '../utils/AppError': 
 const rules = load('modules/disposal/disposal.handling.rules.js', { 'node:crypto': require('node:crypto'), '../../utils/AppError': AppError, '../../utils/qtyPrecision': qty })
 const guards = lazy(() => load('modules/disposal/disposal.handling.target-guards.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope, '../../utils/qtyPrecision': qty, './disposal.handling.rules': rules }))
 const handlingContracts = lazy(() => load('modules/disposal/disposal.handling.contracts.js', { zod: { z }, '../../utils/AppError': AppError, './disposal.handling.rules': rules }))
-const saleContracts = load('modules/sale/sale.contracts.js', { '../../utils/cashMoney': require('../backend/src/utils/cashMoney'), zod: { z }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': qty, '../disposal/disposal.handling.contracts': handlingContracts })
+const saleContracts = load('modules/sale/sale.contracts.js', { '../../utils/creditAmounts': require('../backend/src/utils/creditAmounts'), '../../utils/cashMoney': require('../backend/src/utils/cashMoney'), zod: { z }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': qty, '../disposal/disposal.handling.contracts': handlingContracts })
 const actor = { userId: 9, realName: 'offline' }
 function project(sql, row) {
   const columns = sql.match(/^SELECT (.*?) FROM /)?.[1]
@@ -72,6 +72,11 @@ function fixture(options = {}) {
     query: async (raw, args = []) => {
       const sql = raw.replace(/\s+/g, ' ').trim(); sqls.push(sql)
       if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') { calls.push('cancel-read-committed'); return [[]] }
+      if (sql.endsWith('AS has_open_work')) {
+        assert.deepEqual(Array.from(args), [81, 81, 81, Number(state.head.status === 1), 81])
+        assert.ok(sql.includes('FROM stock_reservations') && sql.includes('FROM sale_order_expected_bindings') && sql.includes('FROM warehouse_tasks'))
+        return [[{ has_open_work: 0 }]]
+      }
       if (sql.includes('disposal_handling_sources')) throw Error('H3 must not query/lock source')
       if (sql.startsWith('SELECT id,request_fingerprint FROM operation_requests WHERE request_key=')) return [[]]
       if (sql === 'SELECT id,request_fingerprint FROM operation_requests WHERE id=? FOR SHARE') { assert.equal(Number(args[0]), 1); return [[{ id: 1, request_fingerprint: state.requestFingerprint }]] }
@@ -85,7 +90,7 @@ function fixture(options = {}) {
       if (/^SELECT .* FROM sale_orders WHERE id\s*=\s*\?.*(FOR UPDATE)?$/.test(sql) || /^SELECT .* FROM inventory_disposal_orders WHERE id\s*=\s*\?/.test(sql)) {
         assert.ok([80, 81].includes(Number(args[0]))); if (sql.endsWith('FOR UPDATE')) calls.push('head-X'); return [[project(sql, Number(args[0]) === 81 ? state.head : { ...state.head, id: 80, disposal_handling_link_id: null })]]
       }
-      if (sql.includes('FROM sale_orders so')) { assert.equal(Number(args[0]), 81); if (sql.includes('AS orderTotal')) return [[{ orderTotal: state.head.total_amount, discount: 0 }]]; if (sql.includes('LEFT JOIN sale_customers')) return [[{ order_no: 'S81', customer_name: '客4', created_at: '2026-10-05', settlement_type: 2, terms: 30 }]] }
+      if (sql.includes('FROM sale_orders so')) { assert.equal(Number(args[0]), 81); if (sql.includes('AS orderTotal')) return [[{ orderTotal: state.head.total_amount, discount: 0 }]]; if (sql.includes('LEFT JOIN sale_customers')) return [[{ commercial_model: null, order_no: 'S81', customer_name: '客4', created_at: '2026-10-05', settlement_type: 2, terms: 30 }]] }
       if (/^SELECT .* FROM warehouse_tasks WHERE id\s*=\s*\?/.test(sql)) { assert.equal(Number(args[0]), 21); if (sql.endsWith('FOR UPDATE')) calls.push('task-X'); return [[project(sql, state.task)]] }
       if (sql.startsWith('SELECT wt.id FROM warehouse_tasks wt WHERE wt.sale_order_id=? AND (')) {
         assert.equal(Number(args[0]), 81); assert.ok(sql.includes('c.locked_by_task_id=wt.id')); assert.ok(sql.includes('p.warehouse_task_id=wt.id AND p.status=2'));
@@ -99,6 +104,14 @@ function fixture(options = {}) {
         return [[{ id: 21, status: options.shippedTask ? 7 : 8, warehouse_id: 8 }]]
       }
       if (/^SELECT .* FROM warehouse_task_items WHERE task_id\s*=\s*\?/.test(sql)) { assert.equal(Number(args[0]), 21); return [state.taskItem ? (options.duplicateTaskItem ? [state.taskItem, { ...state.taskItem, id: 602 }] : [state.taskItem]).map(row => project(sql, row)) : []] }
+      if (sql.includes('FROM stock_reservations') && sql.includes('AS active_qty')) {
+        assert.equal(Number(args[0]), 81)
+        assert.match(sql, /ref_type='sale_order' AND ref_id=\? AND status=1/)
+        return [[state.item, ...state.extraItems].filter(Boolean).map(r => {
+          const held = Number(r.reserved_qty) - Number(r.shipped_qty ?? 0)
+          return { product_id: r.product_id, warehouse_id: r.warehouse_id, active_qty: held, minimum_qty: held }
+        }).filter(r => r.active_qty > 0)]
+      }
       if (sql.startsWith('SELECT ') && sql.includes('FROM sale_order_items')) {
         if (sql.includes('WHERE id IN (?)')) assert.deepEqual(Array.from(args[0]), [501])
         else assert.equal(Number(args[0]), 81)
@@ -119,7 +132,13 @@ function fixture(options = {}) {
       if (sql.includes('FROM product_items')) return [[{ id: 3, name: '商品3', code: 'P3', unit: '个', unit_value: 2, cost_price: 0, is_active: 1, allow_decimal_qty: 1 }]]
       if (sql.includes('FROM product_units')) return [[]]
       if (sql.includes('FROM sale_returns sr')) return [[{ returnedAmount: 0 }]]
-      if (sql === 'SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE') { assert.equal(Number(args[0]), 81); return [[structuredClone(state.receivable)]] }
+      if (sql.includes('FROM payment_adjustments')) {
+        assert.ok(calls.includes('AR-membership'))
+        assert.deepEqual(Array.from(args), [state.receivable.id])
+        assert.match(sql, /payment_record_id=\? ORDER BY id FOR SHARE/)
+        return [options.adjustments || []]
+      }
+      if (sql === 'SELECT id,party_id,total_amount,paid_amount,balance FROM payment_records WHERE type=2 AND order_id=? FOR UPDATE') { assert.equal(Number(args[0]), 81); return [[structuredClone(state.receivable)]] }
       if (sql.startsWith('INSERT INTO payment_records')) { assert.equal(Number(args[0]), 81); calls.push('AR'); state.receivable.total_amount = Number(args[3]); state.receivable.balance = Number(args[4]); return [{}] }
       if (sql.startsWith('INSERT INTO sale_order_events')) { state.durableEvents.push({ kind: args[1] }); return [{}] }
       if (sql === 'DELETE FROM sale_order_items WHERE order_id=?') { assert.equal(Number(args[0]), 81); calls.push('rebuild'); state.item = null; return [{}] }
@@ -128,7 +147,7 @@ function fixture(options = {}) {
       if (sql.startsWith('INSERT INTO inventory_disposal_items')) { calls.push('rebuild'); return [{}] }
       if (sql.startsWith('UPDATE inventory_disposal_orders SET remark')) return [{ affectedRows: 1 }]
       if (/^UPDATE (sale_orders|warehouse_tasks) SET status = \?/.test(sql)) { const head = sql.startsWith('UPDATE sale_orders') ? state.head : state.task; const fromCount = (sql.match(/IN \((.*?)\)/)?.[1].match(/\?/g) || []).length; const idPos = args.length - fromCount - 1; assert.equal(Number(args[idPos]), head.id); if (!Array.from(args.slice(idPos + 1)).map(Number).includes(Number(head.status))) return [{ affectedRows: 0 }]; head.status = Number(args[0]); return [{ affectedRows: 1 }] }
-      if (sql === 'UPDATE sale_orders SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL') { assert.equal(Number(args[0]), 81); state.head.deleted_at = 'offline'; return [{ affectedRows: 1 }] }
+      if (sql === 'UPDATE sale_orders SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL') { assert.equal(Number(args[0]), 81); if (options.missedDelete) return [{ affectedRows: 0 }]; state.head.deleted_at = 'offline'; return [{ affectedRows: 1 }] }
       if (sql.startsWith('UPDATE sale_order_items SET warehouse_id')) { assert.equal(Number(args[3]), 81); assert.equal(Number(args[2]), 501); state.item.warehouse_id = args[0]; return [{ affectedRows: 1 }] }
       if (sql.startsWith('UPDATE sale_order_items SET reserved_qty = reserved_qty +')) { state.item.reserved_qty += Number(args[0]); return [{ affectedRows: 1 }] }
       if (sql.startsWith('UPDATE sale_order_items SET reserved_qty = reserved_qty -')) { state.item.reserved_qty -= Number(args[0]); return [{ affectedRows: 1 }] }
@@ -140,7 +159,15 @@ function fixture(options = {}) {
       if (sql.startsWith('UPDATE warehouse_task_items wti JOIN product_items')) return [{ affectedRows: 1 }]
       if (sql.startsWith('SELECT COALESCE(SUM(') && sql.includes('FROM warehouse_task_items wti')) return [[{ qty: 0, val: 0 }]]
       if (sql.startsWith('SELECT id FROM sale_credit_overrides')) return [[]]
-      if (sql.includes('FROM reconciliation_statement_items')) return [[]]
+      if (sql.includes('FROM reconciliation_statement_items')) {
+        if (sql.includes('FOR SHARE')) {
+          assert.match(sql, /record_id = \? ORDER BY statement_id, id FOR SHARE$/)
+          assert.deepEqual(Array.from(args), [state.receivable.id])
+          calls.push('AR-membership')
+          return options.membershipChanged ? [[{ statement_id: 76 }]] : [[]]
+        }
+        return [[]]
+      }
       if (sql.startsWith('SELECT wti.product_id, wt.warehouse_id')) return [[]]
       if (sql.startsWith('UPDATE sale_order_items soi SET soi.cost_snapshot')) return [{ affectedRows: 1 }]
       if (sql.startsWith('UPDATE sale_order_items SET dispatched_qty = dispatched_qty +')) { state.item.dispatched_qty += Number(args[0]); return [{ affectedRows: 1 }] }
@@ -170,7 +197,7 @@ function fixture(options = {}) {
   common['../sale/sale.ordinary-return-money'] = ordinaryMoney
   const fulfillment = { captureDimensions: async () => { calls.push('dimensions'); return [] }, commitFulfillment: async c => { assert.equal(c, conn); calls.push('fulfillment'); await c.commit() } }
   const taskSvc = { createForSaleOrder: async data => { assert.equal(data.conn, conn); tasksCreated.push(data); return { taskId: 21, taskNo: 'WT21' } }, cancel: async (_id, data) => { assert.equal(data.conn, conn) } }
-  const saleDeps = { ...common, '../../engine/inventoryEngine': { assertOutboundPhysicalAvailable: async () => {} }, './sale.commercial-dispatch': {}, './sale.edit-baseline': saleEditBaseline, './sale.release-batches': saleReleaseBatches, './sale.commercial-store': { assertModel() {}, assertRequestKey() {}, assertRevision() {} }, './sale.commercial-resolver': {}, './sale.commercial-money': {}, './sale.commercial-financial': require('../backend/src/modules/sale/sale.commercial-financial'), '../fulfillment/fulfillment.refresh': fulfillment, '../logistics/shipping-products': {}, '../fulfillment/fulfillment.sale-items': { snapshotItemCommitments: async () => [], restoreItemCommitments: async () => {} }, './sale.presentation': {}, './sale.items': load('modules/sale/sale.items.js', {}), '../../engine/reservationEngine': { reserve: async (c, data) => { assert.equal(c, conn); calls.push('reserve'); assert.equal(data.warehouseId, state.item.warehouse_id) }, releaseByRef: async c => { assert.equal(c, conn); calls.push('release-stock') }, partialReleaseByProduct: async c => { assert.equal(c, conn); calls.push('release-stock') } }, '../../engine/containerEngine': { getStockProjection: async () => ({ available: 99 }) }, '../../utils/expectedStock': { lockExpectedPurchaseOrders: async () => {} }, '../inventory/inventory.service': {}, '../../utils/creditExposure': {}, '../credit-overrides/credit-overrides.service': {}, '../../constants/saleOrderStatus': { SALE_STATUS: { DRAFT: 1, RESERVED: 2, PICKING: 3, PARTIAL_RESERVED: 6 } }, '../../constants/settlementType': { SETTLEMENT_TYPE: {}, normalizeSettlementType: value => value, buildDueDateSql: () => ({ expr: 'NULL', params: [] }) }, '../../utils/backendTime': require('../backend/src/utils/backendTime'), '../warehouse-tasks/warehouse-tasks.adjust': {}, '../warehouse-tasks/warehouse-task-events.service': {}, './sale.contracts': saleContracts, '../warehouse-tasks/warehouse-tasks.service': taskSvc }
+  const saleDeps = { ...common, '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'), '../../utils/creditAmounts': require('../backend/src/utils/creditAmounts'), '../../engine/inventoryEngine': { assertOutboundPhysicalAvailable: async () => {} }, './sale.commercial-dispatch': {}, './sale.edit-baseline': saleEditBaseline, './sale.release-batches': saleReleaseBatches, './sale.commercial-store': { assertModel() {}, assertRequestKey() {}, assertRevision() {} }, './sale.commercial-resolver': {}, './sale.commercial-money': {}, './sale.commercial-financial': require('../backend/src/modules/sale/sale.commercial-financial'), '../fulfillment/fulfillment.refresh': fulfillment, '../logistics/shipping-products': {}, '../fulfillment/fulfillment.sale-items': { snapshotItemCommitments: async () => [], restoreItemCommitments: async () => {} }, './sale.presentation': {}, './sale.items': load('modules/sale/sale.items.js', {}), '../../engine/reservationEngine': { reserve: async (c, data) => { assert.equal(c, conn); calls.push('reserve'); assert.equal(data.warehouseId, state.item.warehouse_id) }, releaseByRef: async c => { assert.equal(c, conn); calls.push('release-stock') }, partialReleaseByProduct: async c => { assert.equal(c, conn); calls.push('release-stock') } }, '../../engine/containerEngine': { getStockProjection: async () => ({ available: 99 }) }, '../../utils/expectedStock': { lockExpectedPurchaseOrders: async () => {} }, '../inventory/inventory.service': {}, '../../utils/creditExposure': {}, '../credit-overrides/credit-overrides.service': {}, '../../constants/saleOrderStatus': { SALE_STATUS: { DRAFT: 1, RESERVED: 2, PICKING: 3, PARTIAL_RESERVED: 6 } }, '../../constants/settlementType': { SETTLEMENT_TYPE: {}, normalizeSettlementType: value => value, buildDueDateSql: () => ({ expr: 'NULL', params: [] }) }, '../../utils/backendTime': require('../backend/src/utils/backendTime'), '../warehouse-tasks/warehouse-tasks.adjust': {}, '../warehouse-tasks/warehouse-task-events.service': {}, './sale.contracts': saleContracts, '../warehouse-tasks/warehouse-tasks.service': taskSvc }
   saleDeps['../warehouse-tasks/warehouse-tasks.sorting-bin'] = {
     autoAssignAfterCommit(warehouses, reason) {
       assert.deepEqual(calls.slice(-2), ['commit', 'release'])
@@ -179,9 +206,21 @@ function fixture(options = {}) {
       calls.push(reason)
     },
   }
+  saleDeps['./sale.reservation-ledger'] = require('../backend/src/modules/sale/sale.reservation-ledger')
+  saleDeps['./sale.adjustment-bindings'] = require('../backend/src/modules/sale/sale.adjustment-bindings')
   saleDeps['./sale.events'] = load('modules/sale/sale.events.js', {})
   saleDeps['./sale.format'] = require('../backend/src/modules/sale/sale.format')
   saleDeps['./sale.picking-sync'] = require('../backend/src/modules/sale/sale.picking-sync')
+  saleDeps['../payments/reconciliation-statements.service'] = load('modules/payments/reconciliation-statements.service.js', {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
+    ...common,
+    '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'),
+    '../../utils/codeGenerator': {},
+    '../../utils/pagination': {},
+    '../../utils/exportRows': {},
+    '../../constants/settlementType': require('../backend/src/constants/settlementType'),
+  })
+  saleDeps['../payments/record-adjustments'] = require('../backend/src/modules/payments/record-adjustments')
   const saleShipment = load('modules/sale/sale.shipment-command.js', saleDeps)
   saleDeps['./sale.shipment-command'] = saleShipment
   saleDeps['../warehouse-tasks/warehouse-tasks.sale-dispatch-command'] = taskSvc
@@ -189,9 +228,15 @@ function fixture(options = {}) {
   saleDeps['./sale.credit'] = { assertCreditWithinLimit: async () => null }
   saleDeps['./sale.adjust-command'] = load('modules/sale/sale.adjust-command.js', saleDeps)
   const sale = load('modules/sale/sale.service.js', saleDeps)
-  const disposal = load('modules/disposal/disposal.service.js', { '../warehouse-tasks/outbound-scan-intent': require('../backend/src/modules/warehouse-tasks/outbound-scan-intent'), ...common, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/selfApprove': {}, '../../utils/costBasis': require('../backend/src/utils/costBasis'), '../fulfillment/fulfillment.refresh': { notifyFulfillment: () => {} }, './disposal.receipt': {} })
-  const taskHelpers = { assertTaskScope: (task, data) => { scope.assertInScope(data.scopeWarehouseIds, task.warehouse_id); if (data.pdaWarehouseId != null && Number(data.pdaWarehouseId) !== Number(task.warehouse_id)) throw new AppError('device scope', 403) }, logSideEffectFailure: () => {}, ...Object.fromEntries(['assertTaskPickScanClosure','assertSaleReturnReverseClosure','assertTaskCheckScanClosure','assertTaskPackagingClosure','assertTaskPackagePrintClosure'].map(name => [name, async c => { assert.equal(c, conn); calls.push(name) }])) }
-  const wt = load('modules/warehouse-tasks/warehouse-tasks.ship.js', { ...common, '../sale/sale.credit': { assertCreditWithinLimit: async () => null }, '../logistics/logistics.direct-closure': { assertTaskDirectWaybillClosure: async () => ({ ready: true }) }, './strategies/ship-strategies': require('../backend/src/modules/warehouse-tasks/strategies/ship-strategies'), '../fulfillment/fulfillment.refresh': fulfillment, '../../engine/inventoryEngine': { MOVE_TYPE: { TASK_OUT: 8 }, moveStock: async (c, data) => { assert.equal(c, conn); moves.push(structuredClone(data)); return { unitCost: 1 } } }, '../../engine/containerEngine': { unlockContainersByTask: async c => assert.equal(c, conn) }, '../../utils/creditExposure': {}, '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => { throw Error('unlimited synthetic customer must not request credit approval') } }, './warehouse-task-events.service': { WT_EVENT: { SHIPPED: 'shipped' }, record: async (c, event) => { assert.equal(c, conn); events.push(event); state.durableEvents.push(event) } }, '../sale/sale.contracts': saleContracts, './warehouse-tasks.helpers': taskHelpers, './warehouse-tasks.query': {}, '../returns/returns.purchase-lock': {}, '../sale/sale.shipment-command': { ...saleShipment, recordShippedWarehouseTask: async c => { assert.equal(c, conn); calls.push('sync-AR') } } })
+  const disposal = load('modules/disposal/disposal.service.js', { '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'), '../warehouse-tasks/outbound-deduction': {}, './disposal.valuation': require('../backend/src/modules/disposal/disposal.valuation'), '../warehouse-tasks/outbound-scan-intent': require('../backend/src/modules/warehouse-tasks/outbound-scan-intent'), ...common, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/selfApprove': {}, '../../utils/costBasis': require('../backend/src/utils/costBasis'), '../fulfillment/fulfillment.refresh': { notifyFulfillment: () => {} }, './disposal.receipt': {} })
+  const taskHelpers = { assertTaskScope: (task, data) => { scope.assertInScope(data.scopeWarehouseIds, task.warehouse_id); if (data.pdaWarehouseId != null && Number(data.pdaWarehouseId) !== Number(task.warehouse_id)) throw new AppError('device scope', 403) }, logSideEffectFailure: () => {}, ...Object.fromEntries(['assertTaskPickScanClosure','assertSaleReturnReverseClosure','assertTaskCheckScanClosure','assertTaskPackagingClosure','assertTaskPackagePrintClosure'].map(name => [name, async c => {
+    assert.equal(c, conn)
+    calls.push(name)
+    if (name === 'assertTaskPickScanClosure') return [{ cid: 91, item_id: state.taskItem.id,
+      product_id: state.taskItem.product_id, qty: state.taskItem.picked_qty, barcode: 'I91' }]
+  }])) }
+  const wt = load('modules/warehouse-tasks/warehouse-tasks.ship.js', { ...common,
+    './warehouse-tasks.shipment-picks': require('../backend/src/modules/warehouse-tasks/warehouse-tasks.shipment-picks'), '../sale/sale.credit': { assertCreditWithinLimit: async () => null }, '../logistics/logistics.direct-closure': { assertTaskDirectWaybillClosure: async () => ({ ready: true }) }, './strategies/ship-strategies': require('../backend/src/modules/warehouse-tasks/strategies/ship-strategies'), '../fulfillment/fulfillment.refresh': fulfillment, '../../engine/inventoryEngine': { MOVE_TYPE: { TASK_OUT: 8 }, moveStock: async (c, data) => { assert.equal(c, conn); moves.push(structuredClone(data)); return { unitCost: 1 } } }, '../../engine/containerEngine': { unlockContainersByTask: async c => assert.equal(c, conn) }, '../../utils/creditExposure': {}, '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => { throw Error('unlimited synthetic customer must not request credit approval') } }, './warehouse-task-events.service': { WT_EVENT: { SHIPPED: 'shipped' }, record: async (c, event) => { assert.equal(c, conn); events.push(event); state.durableEvents.push(event) } }, '../sale/sale.contracts': saleContracts, './warehouse-tasks.helpers': taskHelpers, './warehouse-tasks.query': {}, '../returns/returns.purchase-lock': {}, '../sale/sale.shipment-command': { ...saleShipment, recordShippedWarehouseTask: async c => { assert.equal(c, conn); calls.push('sync-AR') } } })
   const data = { customerId: 4, warehouseId: 8, scopeWarehouseIds: [8, 9], operator: actor, requestKey: 'original', items: [{ productId: 3, unit: '个', quantity: 10, unitPrice: 2 }] }
   const context = { saleOrderId: 81, warehouseId: 8, totalAmount: 20, items: [{ productId: 3, productName: '商品3', quantity: 9, unitPrice: 99 }] }
   return { sale, disposal, wt, data, context, conn, sqls, calls, moves, events, tasksCreated, get state() { return state } }
@@ -231,8 +276,28 @@ test('linked partially shipped cancel keeps historical A/line while trimming cur
   const f = fixture({ status: 3, shipped: 2, shippedTask: true }); await f.sale.cancel(81, actor, [8], 'key')
   assert.deepEqual(f.calls.slice(0, 2), ['cancel-read-committed', 'begin'])
   assert.equal(f.state.head.status, 4); assert.equal(f.state.item.quantity, 2); assert.equal(f.state.link.allocated_quantity, 10); assert.equal(f.state.link.target_line_id, 501)
+  assert.ok(f.calls.includes('AR-membership') && f.calls.indexOf('AR-membership') < f.calls.indexOf('AR'))
   assert.equal(f.state.receivable.total_amount, 4); assert.equal(f.state.receivable.balance, 4)
   assert.equal(JSON.parse(f.state.moneyBasis.source_snapshot).items[0].quantity, '10')
+})
+test('部分实发后取消未发余量，重算不加回折让，不再读取旧乘价和退货估算', async () => {
+  const f = fixture({ status: 3, shipped: 2, shippedTask: true,
+    adjustments: [{ amount: '0.01', party_type: 2, status: 1 }] })
+  f.state.receivable.total_amount = 3.99
+  f.state.receivable.balance = 3.99
+  await f.sale.cancel(81, actor, [8], 'key')
+  assert.equal(f.state.receivable.total_amount, 3.99)
+  assert.equal(f.state.receivable.balance, 3.99)
+  assert.equal(f.sqls.filter(sql => sql.includes('so.commercial_model') && sql.includes('LEFT JOIN sale_customers')).length, 1)
+  assert.equal(f.sqls.filter(sql => sql.includes('AS returnedAmount') || sql.includes(' AS orderTotal,')
+    || sql.includes('SUM(shipped_qty * unit_price)')).length, 0)
+})
+test('linked partially shipped cancel rolls back if finance added the receivable to a new statement', async () => {
+  const f = fixture({ status: 3, shipped: 2, shippedTask: true, membershipChanged: true })
+  const before = structuredClone(f.state)
+  await assert.rejects(f.sale.cancel(81, actor, [8], 'key'), { code: 'PAYMENT_STATEMENT_CHANGED', statusCode: 409 })
+  assert.equal(f.calls.includes('AR'), false)
+  assert.deepEqual(f.state, before)
 })
 test('linked delete refuses pending physical return with no WT shared/exclusive lock', async () => {
   const f = fixture({ status: 5, pendingReturn: true }); await assert.rejects(f.sale.deleteOrder(81, actor, [8], 'key'), guarded)
@@ -240,6 +305,15 @@ test('linked delete refuses pending physical return with no WT shared/exclusive 
 })
 test('linked delete conservatively blocks unclosed tasks, locked containers and returned boxes', async () => {
   for (const flag of ['unclosed', 'lockedContainer', 'returnedBox']) { const f = fixture({ status: 5, [flag]: true }); await assert.rejects(f.sale.deleteOrder(81, actor, [8], 'key'), guarded); assert.equal(f.calls.includes('commit'), false) }
+})
+test('销售单软删除漏写时不提交成功回执', async () => {
+  const f = fixture({ status: 5, missedDelete: true })
+  f.state.item = null
+  await assert.rejects(f.sale.deleteOrder(81, actor, [8], 'key'), { statusCode: 409, code: 'SALE_DELETE_CONFLICT' })
+  assert.equal(f.state.head.deleted_at, null)
+  assert.equal(f.state.genericDone, false)
+  assert.equal(f.calls.includes('commit'), false)
+  assert.ok(f.calls.includes('rollback'))
 })
 test('linked closed delete retains original replay and ordinary soft-delete contract', async () => {
   const f = fixture({ status: 5 }); f.state.item = null; await f.sale.deleteOrder(81, actor, [8], 'key'); assert.equal(f.state.head.deleted_at, 'offline')

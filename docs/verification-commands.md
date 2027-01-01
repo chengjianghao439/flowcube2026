@@ -2,6 +2,12 @@
 
 ## 当前验收入口
 
+盘点下发遇到响应丢失，使用 `npm run dev:test-db -- smoke:stockcheck-cycle-scheduling smoke:round2-transfer smoke:audit-2026-12-02`。检查候选改变后的原键冲突、同内容与异内容并发、历史回执核对、原单经办人以及撤仓撤权。新建夹具使用合成数据，每轮只更改自己的回执和权限。桌面重试另跑 `npm run test:frontend-unit -- src/hooks/useStockcheckCreate.test.tsx src/lib/criticalTerminalStorage.test.ts src/pages/stockcheck/index.issue.test.tsx`，核对刷新、双窗口、用户切换、旧服务、重试期限、二次核对和错绑回执。
+
+整仓重算并发和权限额外运行 `npm run dev:test-db -- smoke:stockcheck-cycle-scheduling smoke:inventory-pda-boundary smoke:round2-transfer`，检查两个窗口使用同一原版本只发布一次、旧版手工和排程兼容、无分档权限的仓库用户不能读取口径与重算。前端用 `npm run test:frontend-unit -- src/pages/stockcheck/index.issue.test.tsx src/pages/stockcheck/abc.results.test.tsx src/api/stockcheck.abc.test.ts` 核对两个手工入口，嵌套重算不得同时下发任务。
+
+桌面分档、盘点和多批读取运行 `npm run test:frontend-unit -- src/pages/stockcheck src/pages/management-query-errors.test.tsx src/api/stockcheck.abc.test.ts src/api/client src/api/allRecords`。在独立测试库运行 `npm run dev:test-db -- smoke:stockcheck-cycle-scheduling smoke:inventory-pda-boundary`，验证范围、重算、盘点执行与导出。浏览器大列表另用合成记录检查可见行、取消和截断提示。
+
 退货来源查询和导出使用同一只读快照工具。已有测试事务时，审计测试连接仅在外层为 `REPEATABLE READ` 时将快照映射到保存点，仅接受非锁定查询，失败时回滚到保存点。该适配只用于保留隔离测试的准备数据，真实快照的开启和提交需另用无外层事务的独立库验证。
 
 `npm run test:purchase-return-lock-budget` 的退货账款锁序测试加载真实月结服务和 `exportRows` 工具。未声明的依赖和额外 SQL 仍会让测试失败。导出上限另由月结导出专项验证。
@@ -69,7 +75,10 @@
 - `npm run test:round2-runtime`、`npm run test:prelaunch-runtime` 检查定长采样、故障隔离和诊断权限。实库 `npm run smoke:round2-runtime` 检查连接占满、探测失败后恢复，`smoke:pda-device-session` 检查 401、403 和管理员读取，`smoke:print-queue` 覆盖并发修改用途与真实改派计数。跑打印改派须确认测试库无其他活动候选。
 - `npm run test:tx-lock-order` 验证设备启停只借一次连接，吊销后注入异常时设备和票据同步回滚，内存变异漏传连接必须失败。`npm run smoke:pda-device-session` 需测试账号可读 MySQL 8 的 `performance_schema.data_lock_waits`、`data_locks` 和 `threads`，用两条连接确认改仓先提交、停用方锁后复核。
 - `npm run test:engine-transaction` 保留引擎检查并运行 `tests/module-boundaries.test.js`，用前端已安装的 TypeScript 解析静态依赖，覆盖拣货、分拣、销售回写和连接归属。实库交叉验证使用 `smoke:sale-adjustment`、`smoke:role-segregation-pda` 和 `smoke:concurrency-guards`。
-- `npm run test:inventory-pda-boundary` 包含盘点现场回执的资源号与权限范围。电脑只下发和查看的页面回归随 `npm run test:frontend-unit` 覆盖。`npm run smoke:role-segregation-pda` 分别验证库存专员可在 PDA 审批但不能落账、作业员可落账但无审批权。CI 独立库矩阵的 `npm run smoke:inventory-pda-boundary` 包含 `tests/stockcheck-multi-device.smoke.test.js`，对比同仓双用户、两台 PDA 会话、版本冲突、串位、零盘、丢弃响应正文后原键查询、审批落账和撤权。另验电脑拒绝手填和重盘、已下发单不可按草稿取消、重盘后的旧审批失效以及同键重放。盘盈另查同键并发仅一箱一标、改内容冲突、新键追加、打印记录写入失败回滚及切仓阻断。`stockcheck.recovery.test.tsx` 核对请求头、连续点击和刷新后的原键重试。多设备用例在已隔离的测试库内也可单跑 `node --test tests/stockcheck-multi-device.smoke.test.js`。
+- `npm run dev:test-db -- smoke:stockcheck-cycle-scheduling smoke:inventory-pda-boundary` 检查 ABC 同金额排序、跨批次等量重算、旧版数组与分批查询的兼容性、限制仓库、无效参数、导出与版本冲突。工作簿数据覆盖第 1,001 条、上限与上限加一条。重算用例核对 80% 与 95% 的精确边界、软删任务、跨连接同仓互斥、501 条同值商品分批及第二批少写时的回滚。规则用例同时验证本仓停用覆盖全局、手工候选与看板的范围、库位状态和同版本并发保存冲突。建单用例在获取候选与实际建单之间停用规则、缩小批次、完成盘点或移走商品，检查拒绝过期范围、原键重试、当天补调度以及无效盘点类型不得隐式全盘。
+- `npm run dev:test-db -- smoke:audit-2026-12-02` 的 F08 覆盖盘点和调拨创建后使用原键重试的范围、并发、回执绑定、调拨改单、历史裸动作与权限撤销。
+- `npm run test:audit-2026-12-02` 的 F13 逐项核对盘点列表和总数在同一只读快照内应用相同的仓库范围与筛选参数，覆盖指定仓、越权仓、未指定仓和空权限。
+- `npm run test:inventory-pda-boundary` 包含盘点现场回执的资源号与权限范围。`npm run test:confirmed-audit` 核对提审只借用一次连接并在提交前读取详情。`npm run dev:test-db -- smoke:inventory-pda-boundary smoke:audit-2026-09-18` 模拟提审详情读取失败，验证状态、实盘不变及重试成功，并复测锁箱与真实盘亏。电脑只下发和查看的页面回归随 `npm run test:frontend-unit` 覆盖。`npm run smoke:role-segregation-pda` 分别验证库存专员可在 PDA 审批但不能落账、作业员可落账但无审批权。CI 独立库矩阵的 `npm run smoke:inventory-pda-boundary` 包含 `tests/stockcheck-multi-device.smoke.test.js`，对比同仓双用户、两台 PDA 会话、版本冲突、串位、零盘、丢弃响应正文后原键查询、审批落账和撤权。另验电脑拒绝手填和重盘、已下发单不可按草稿取消、重盘后的旧审批失效以及同键重放。盘盈另查同键并发仅一箱一标、改内容冲突、新键追加、打印记录写入失败回滚及切仓阻断。`stockcheck.recovery.test.tsx` 核对请求头、连续点击和刷新后的原键重试。多设备用例在已隔离的测试库内也可单跑 `node --test tests/stockcheck-multi-device.smoke.test.js`。
 - 多设备盘点另验跨版本和跨库位场景。按商品或原库位盘零后再盘盈 1 件，旧页在异位扫入原箱 3 件须返回 409，核对后允许更正为 4 件。已有 7 件扫码时，另一处核空、随后盘盈 1 件都须更新商品版本，原键回放不改数。两箱在同一位置扫齐后，再核空其中一箱的账面位置，总数不变也须保护该次核对。新版盘盈的版本、正文和请求键均须有效。允许小数的商品实盘 7 后，同键并发登记盘盈 1.5，实盘应为 8.5。用 `stockcheck-versions.test.ts`、`stockcheck.scan-ui.test.tsx` 和 `stockcheck.recovery.test.tsx` 检查原位版本、冲突核对和旧版未决记录只查询不重发。
 
 ## 桌面端专项
@@ -114,7 +123,19 @@
 
 ### 仓库作业回归要点
 
-回执范围先跑 `npm run test:security-scan-remediation`，其中 `document-read-receipt.test.js` 和 `warehouse-work-receipt.test.js` 核对单据读取与作业操作的回执归属，再用 `npm run dev:test-db -- smoke:security-scan-remediation`。仓库作业测试用真实认证和 SQL 创建 27 类合成回执，分别核对同仓、错误设备、撤仓、恢复及原资源不符。另跑 `smoke:round2-transfer` 和 `smoke:warehouse-ops` 验证业务写入，不能把直接构造回执当作实机扫码。
+商品删除随 `smoke:backend-business-invariants` 核验 25 类引用、并发绑定和无引用时的三条业务 SQL。另跑 `smoke:kits-foundation`、`smoke:procurement-planning`、`smoke:purchase-requisition-removal`。`test:query-loop` 对商品删除曾豁免逐表核验的固定循环。合并查询后移除此单条例外，保留原扫描与失效清单断言。将新守卫应用到改前的 `products.service.js` 必须报原循环违规。
+
+找货和上架位置随 `smoke:backend-business-invariants` 执行 `tests/helpers/rackBindingScope.js`，覆盖同码异仓、错架、调拨、任务结束、停用和建议读取期间新绑定。另跑 `test:security-scan-remediation` 和 `smoke:inbound-progressive-putaway` 核对原权限与上架落账行为。
+
+主位复验随 `smoke:backend-business-invariants` 执行 `tests/helpers/rackPrimarySelection.js`。覆盖停用或错架不能设主、所有备选不可用、最早有效备选、另一设备并发设主及备选正在变更时回滚。
+
+商品绑货架另核对 `tests/helpers/rackBindingWrites.js` 随 `smoke:backend-business-invariants` 执行的双连接扫码。覆盖首次命中后停用、删除或出现第二个匹配，同货号多规格，忙碌箱码，主位清单回读失败及两台设备同时首次扫。搭配 `npm run test:product-rack-bindings`、`npm run test:round2-runtime` 核实绑定回包及诊断脱敏。
+
+货架与库位并发写入随下方同一组命令复验，区域与打印联动另跑 `npm run dev:test-db -- smoke:print-queue`。检查 PDA 新绑定与删除互斥、先建库位后改码、修改库位期间同码重建、旧式货架文本、并发同仓重码和货架回读失败回滚。
+
+库位删除、换仓和换架复验用 `npm run dev:test-db -- smoke:backend-business-invariants smoke:warehouse-masterdata` 与 `npm run test:product-rack-bindings`。在最后一次检查引用后用另一条 MySQL 连接尝试共享锁，若能进入就实际执行移库、定位绑定或换仓。另验条码回填、重码并发、软删重建、读回中断与历史条码保护。
+
+回执范围先跑 `npm run test:security-scan-remediation`，其中 `document-read-receipt.test.js` 和 `warehouse-work-receipt.test.js` 核对单据读取与作业操作的回执归属，再用 `npm run dev:test-db -- smoke:security-scan-remediation`。另用两个合成仓验证其他出库申请与异常转盘点的原键直接重试，核对仓域撤销、回执绑定、历史原文与异常来源，确认不多建单、不改库存和异常状态。仓库作业测试用真实认证和 SQL 创建 27 类合成回执，分别核对同仓、错误设备、撤仓、恢复及原资源不符。另跑 `smoke:round2-transfer` 和 `smoke:warehouse-ops` 验证业务写入，不能把直接构造回执当作实机扫码。
 
 - `node --test tests/stockcheck-transaction-lifecycle.test.js` 随 `npm run test:confirmed-audit` 执行。它通过实际盘点入口核对列表、总数和 PDA 任务的范围及参数、账面排除条件、正式版本、回放与失败后的连接收尾。拆分模块时须让测试替身沿真实依赖生效，禁止加载真实数据库连接。
 - `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/pages/pda/stockcheck-versions.test.ts` 检查扫码、冲突后保留本机输入、两种模式的待核对记录及跨仓隔离。
@@ -129,14 +150,17 @@
 
 发版前在本地复验以下组合。专属实例命令由运行器创建和回收自己的 MySQL，不要直接调用内部 runtime，也不要与已有业务库共用。
 
-- `npm run smoke:go-live-owned` 用独立的制单、审批、作业员和复核员身份。核对采购退货逐箱出库、报废按明细扫箱、原键回放和越岗拒绝，同时验证供应商退款与账款。
+- `npm run smoke:go-live-owned` 用独立的制单、审批、作业员和复核员身份。核对采购退货逐箱出库、报废按明细扫箱、原键回放和越岗拒绝，同时验证供应商退款与账款。对同一商品两行不同单价按入库反序拣货，核对逐箱价格和结余。再将两箱扫码量互换但保持总量，验证 409、账实无变化及改正后原键成功。
+- `npm run test:prelaunch-runtime` 验证日志清理每轮的 SQL 数、时间、空批、短批和重入保护。`npm run smoke:retention-reprint-owned` 还验证扫码保留期。覆盖待拣到待出库、两个终态、任务缺失、作业持锁、清理前归属或时间变化及 1,501 条过期记录分批处理。
 - `npm run smoke:retention-reprint-owned` 按申请、逐箱核实、撤回三个步骤测试。要验证执行时的冲突，先满足前置条件，再制造目标冲突。调拨在途异常按调入仓登记、ERP 批准、PDA 核销复验。
 - `FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 在同一专属库串行保留前序作业。销售改单和拣货取消须按同仓待分格队列准备足量格位，不抢占前序任务的格位。分拣、复核、建箱失败要在对应步骤报告，建箱成功后才使用箱号。
+- `npm run test:contract-scanners` 逐项核对 PDA 请求头。期初核实和落账在各自请求处声明 PDA 标识，保留请求键校验和禁止自动重发。浏览器库存查询夹具分别返回库位、货架的业务错误码，成功容器必须带设备所在仓库编号。
+- `npm run test:party-profile` 在仓库锁内核对账号授权。仍有非管理员授权时应返回 409 并回滚，未引用的仓库可软删。`npm run test:security-scan-remediation` 在 Node 22.13 上用 SQLite 事务探测检查读取连接已释放事务，未提交或未回滚时必须报错。
 - `npm run smoke:qa-followup-browser` 和 `npm run smoke:login-supplier-browser` 使用真实浏览器与合成数据。拣货和分拣场景分别赋予合成账号对应的查看、执行和现场作业权限，库存查询及模板场景按各自权限验收。运行后确认命名会话已退出。
 
 ### 出库实扣、预占与容器锁序
 
-`npm run smoke:audit-inventory` 在独立 MySQL 8 核对出库与本单预占不等时的账实守恒、正数输入、空壳流水、目标盒状态和任务归还状态，并在双连接下检查遗漏绑定维度的旧快照。`npm run test:inventory-lock-order` 同时覆盖两条任务归还入口和命令行逐维度校准的事务连接、提交与失败回滚；`npm run test:stock-cache-write` 核对库存缓存写入口。
+`npm run smoke:audit-inventory` 在独立 MySQL 8 核对出库与本单预占不等时的账实守恒、正数输入、空壳流水、目标盒状态和任务归还状态，并在双连接下检查遗漏绑定维度的旧快照。另用 501 箱跨批核对价量、任务隔离与每笔结余，模拟扣减或写流水的首批、末批漏写及扣后总量差一百分位，验证库存、预占与流水整笔回滚。`npm run test:inventory-lock-order` 同时覆盖两条任务归还入口和命令行逐维度校准的事务连接、提交与失败回滚；`npm run test:stock-cache-write` 核对库存缓存写入口。
 
 
 ## 仓库守卫索引
@@ -352,9 +376,88 @@ npm run test:permissions
 
 同一份只读报告需要交叉看来源和金额。收货混单按明细检查采购头、商品与实际作业仓，采购退货核对原供方、仓库和明细归属。即使金额一致，也要查看 `inbound_purchase_link`、`purchase_return_source`。取消销售单的残留预占、缺失或已软删任务仍持有实物锁分别见 `active_reservation_state`、`task_lock_leak`。
 
+`shipped_container_evidence` 只读核对未删除的已出库任务。用当前 `SCAN_LOG_TTL_DAYS` 和 `INVENTORY_LOG_TTL_DAYS` 较短者的完整天数，从数据库时间回推到 `cutoff`，按任务创建时间保守限窗。默认各 180 天。运行时应传与清理器一致的配置。`covered_tasks` 和 `outside_window` 分别为窗内、窗外任务数。窗口外任务、保留期变更及人工清理造成的历史缺口须单独核实。
+
+| reason | 需要核对 |
+|---|---|
+| pick_line | 任务明细的需求量、已拣量和有效拣货合计，含空任务 |
+| pick_source | 拣货缺明细，或商品、数量、箱号、原行价格来源有问题 |
+| log_dimension | 出库流水的仓库、容器、方向、来源类型或来源任务 |
+| log_delta | 单笔前后库存差额、负结余或非正出库量 |
+| box_quantity | 同商品同容器的拣货与出库总量，含两侧单独存在的箱 |
+| box_price | 数量一致但分价格核对的数量不一致，合计金额相同也会列出 |
+
+`id` 为仓库任务，`item_id` 或 `container_id` 定位明细或箱。按疑点统计，全量计数后最多展示 100 条。同一箱有多类异常时先核流水维度和结余，再核来源、数量和单价，修正后重查。该项不认定应收应付净额，也不改写任何凭据。
+
+`npm run dev:test-db -- smoke:audit-inventory` 同时核对派单、出库和履约预估。现货 7.01、本单预占 7.01、他单预占 3.01、另有 2.50 已绑定采购时，本单最多可动用 4。多取 0.01 被拒，补足现货后才能取足 7.01。拒绝前后容器汇总、预占和出库流水不变。
+
+`smoke:audit-inventory` 还会构造缓存多记或少记、绑定超量或没有同单预占、负数被正数抵消、扣减未命中六类错误。前五项在动箱前拦截，最后一项核对事务回滚和继续履约。另用第二个连接保持旧快照，验证派单仍能读到已提交的新预占和绑定。
+
+`smoke:audit-inventory` 对新增预占另测少记的缓存、错配或失效的采购来源、单行超占、三处写入未命中与重试，并核对 502 条绑定只需两批写入且数量和顺序不变。`npm run test:purchase-return-lock-budget` 区分确认退货时的库存不足、预占核对失败及其他异常，确认状态回滚且未创建任务。
+
+`smoke:audit-inventory` 对整单与部分释放模拟双方共占时缓存多记、少记、截零和每个写入点漏写。跨 500 行核对先后顺序、余量与缓存写入次数。另用双连接分别验证上架、完整履约及只核销明细未扣缓存时的阻塞与结果，最后一种必须识别差额且拒绝释放。
+
+运行 `npm run dev:test-db -- smoke:audit-inventory smoke:sale-adjustment` 核对销售改单的在途绑定。502 条同商品仓的绑定应只锁读一次库存，分两批重挂，第二批漏写整笔回滚，重复同步不重写。双商品单只减少编号较大的商品时，也要先锁还在绑定采购的较小编号商品。对应规则见[库存事务约定](inventory-transaction-invariants.md)。
+
+`smoke:audit-inventory` 用 502 条预占与对应采购绑定校验批次边界、顺序、末行保留和拆分历史。完整履行、部分履行、历史行新增和两类绑定扣减各注入一次零命中，必须失败并可回滚重试。另跑 `npm run test:inventory-reservations` 检查只读查询，`npm run dev:test-db -- smoke:refund-orders smoke:inbound-progressive-putaway` 复验上架分配和回执。
+
+`reservation_document_delta` 按单据类型、单据编号主键、商品和仓库对比应占量 `required_qty` 和有效预占 `reserved_qty`。普通销售在已占、部分占库和履约中按累计已占减已发，行仓为空时用单头仓。套单按独立的组件与归还规则处理，不套用普通销售公式。已确认采购退货按同商品退货行合计核对，待仓库归还期间仍按已确认处理。已履行或释放的预占不再计入。
+
+| reason | 建议先核对 |
+|---|---|
+| source | 采退预占有无原单，单号和状态是否匹配，是否已软删除。销售整行移除时，核对挂起任务、实拣与逐箱归还依据 |
+| line | 是否有非正数有效预占、负实发量、实发超过累计已占或非正数退货行 |
+| amount | 少记、多记、单据串用、仓库或商品错记，任一侧无记录按零比较 |
+
+普通销售整行移除后，在同仓没有剩余商品行的前提下，待归还的实物按[归还核对规则](inventory-transaction-invariants.md)计入应占量。运行 `npm run dev:test-db -- smoke:sale-adjustment` 核对一箱及整项完成时的只读结果、两批先后移除、其他任务减量、归还记录与其他任务需求矛盾时的阻断。
+
+审计结果只作为核对线索。遇到旧口径采退数据，先查当时的任务、取消和退回记录。不要只据净差批量补写。专属回归 `npm run repair:smoke-ephemeral` 覆盖销售与采购退货同编号同仓的差异互抵、历史明细、跨仓以及 6,000 个异常只返回 100 个样本。
+
+`reservation_coverage` 从有效预占、未解除在途绑定和 ACTIVE 容器交叉核对，不使用库存缓存抵扣。只认已提交采购单，扣除有效任务已上架数量。分仓按销售明细的实际仓库核对，采购退货等非销售预占必须由现货支撑。样本按 `reason` 和 `id` 定位。
+
+| reason | id 指向 | 核对内容 |
+|---|---|---|
+| invalid_binding | 绑定 | 数量、销售单及明细、采购单及明细、商品和仓库 |
+| invalid_reservation | 预占记录 | 仍有效却没有正数数量 |
+| sale_excess | 销售单 | 同单、同品、同仓绑定超过有效预占 |
+| purchase_shortage | 采购明细 | 跨销售单合计绑定超出尚未上架量 |
+| physical_shortage | 0，按商品和仓库查 | 必须由现货覆盖的数量大于在库量 |
+
+采购与销售两端分别汇总，取较低的可覆盖上限估算最小实物需求。若多种绑定问题同时发生，应逐笔核实两端明细，不能只看实物缺口。异常计数按疑点统计，不等同于订单数。此检查不释放绑定、不改库存。实库回归另见 `smoke:atp` 的全在途占库及释放。
+
 一致性扫描的实库反例由 `tests/audit-business-consistency.smoke.test.js` 统一从已核验的连接执行。入口和归属检查置于所有写入夹具之前，辅助函数只接收入口传入的连接。修改夹具时须同时复跑 `npm run test:repair-smoke-instance-guard` 的结构与反例检查、`npm run repair:smoke-ephemeral` 的实库验证。
 
+同一原始精度的存量金额在 MySQL 内按 DECIMAL 等值核对。账款、分录、收付款、资金流水、月结和报销相差 0.0001，或发票价税与凭证借贷相差 0.01，均须提示。收付款单同步核对状态、负数及超额核销。此规则不适用于单价乘数量、订单分摊等需另算的中间值。
+
+退货退款先核对 `refund_source` 的原销售单、应收方向、单号和客户编号。原有应收孤儿检查仍含已取消单。`refund_pending_capacity` 以销售单编号汇总草稿和已确认的在途退款，核对各笔原金额是否为正整分及合计是否超过当前已收额。即使合计未超，单笔异常也要复核。
+
+`refund_cash_projection` 分别按原单汇总出账和应收负分录，核对已完成单是否仅有一笔同号同账户的实际支出及一笔对应负分录，日期、金额必须相符。非完成单如有对应流水也列为疑点。退货退款流水核对业务类型、编号和单号，不把独立编号的预收退款混入。旧分录只有方式和原退款单号备注，无法匹配也会列出，须查原始凭证，不能据此补付或冲账。
+
+核对预收、预付时再看 `receipt_settlement`。已核销额应当等于本单核销分录净额加可逐笔核实的预收预付退款。分录净额为负，或 `fractional_count` 显示有非分分录，即使汇总相等也需核对。退货退款、直接登记和普通其他收支不计入。`verified_count` 是核实的退回笔数，`unverified_count` 是关联本单但证据不全或来源冲突的笔数，`refund_events` 是退回往来事件数。存在迁移 238 的期初余额时 `has_opening=1`，旧期间明细可能不齐，不能把期初余额当作退款或自动补出历史。
+
+`refund_fund_origin` 从资金流水反查。每笔类型 5 支出应有唯一来源，能关联原退货退款单，或有完整预收退款凭据。类型 10 只核对标有原编号和预付退回单号的流水。单据与事件的方向、编号、日期、客户或供应商、金额按执行端的同一规则核对。两种来源冲突、缺少凭据及孤立流水都须回看原账，不能据此直接改余额。
+
+往来归属异常只做只读提示，按原始业务凭据核实，不能按名称自动改账。原单和手工账都有编号时 `payment_party_identity` 报冲突。`payment_adjustment_identity` 按账款编号汇总生效调账，含缺账款、方向冲突和相互矛盾的往来编号，已冲销行不参与。`receipt_entry_identity` 从核销分录核对收付款单和原账归属，双方均无编号的旧账不靠同名确定归属。`statement_party_identity` 检查月结是否混入其他方向、其他单位或部分未归属成员，抬头缺编号、明细编号一致的历史单保留。`sale_return_source` 同时核对销售退货的客户编号。新样本只含内部编号与计数，不输出往来名称。
+
+`statement_projection` 保留旧版超收疑点并核对单头。按全单应收付合计封顶，草稿保持不变，已确认的零额单有成员时已结清。看 `projection_mismatch` 判断单头金额或状态是否过期。若为 0 且 `review_reason=excess_paid`，单头已正确封顶，仅需核查原账超收后的退款或转余额处理。原账合计 `source_paid` 与应记 `expected_settled` 分开列示。扫描只读，不能按样本自动修账。
+
+### 只读核对销售与采购账款
+
+普通销售的 `ordinary_receivable_proof` 按主键每页 200 单，核对冻结分预算、已完成出库、退货质检及上架、实际退货执行凭据、客户与生效调整。覆盖有原预算的普通单，以及已采用分位政策且有发货或应收记录的普通单。扫描分别返回 `examined` 原单数、`count` 疑点总数与最多 100 条 `samples`，全部在同一只读事务中取数。查询失败记为检查错误，不能用部分结果充当完整计数。
+
+普通单相差一分或以上返回 `projection_mismatch=1` 和十进制金额字符串。缺失或损坏的冻结依据（`missing_basis`、`cash_basis`）、旧版依据（`legacy_basis`）、实际出库不符（`shipment_source`）、退货凭据不符（`return_basis`）均只给出原因，不推测金额。与下方历史估算可能指向同一原单，各检查的记录数不能相加当作错账总数。
+
+`sale_receivable_projection` 保留数量乘单价估算偏差超过一分的历史疑点。套单（`basis=kit-v1`）另按冻结总额、折扣、已确认出库、实际冲回应收和生效折让重算，字段 `expected_amount` 表示有依据的金额。原账与重算相差一分也报告 `projection_mismatch=1`。缺应收按零比。若为 0 且 `review_reason=legacy_estimate_only`，只有 `legacy_estimate` 与原账不一致，不能拿旧估算改账。
+
+套单来源不完整或存在矛盾时，重算金额与差异标记都为空，按 `review_reason` 核对出库批次（`missing_dispatch`、`dispatch_basis`）、实际退货（`return_basis`）、折让（`adjustment_source`）、原单身份（`source_identity`）或分值（`legacy_precision`）。疑点保留在原检查的计数中，命令仍返回 2。核验见 `npm run repair:smoke-ephemeral` 和 `smoke:sale-commercial-lifecycle`。
+
+采购的 `purchase_payable_proof` 对有冻结依据的采购单和仍有应付投影的采购单分批核查。每页最多 200 单，统计和样本规则同普通销售。逐行核对原价、原预算与实收仓库，按已审上架量、已执行退货和生效折让重算。合法超收沿原采购规则。未审核入库不提前转为应付。退货先后顺序可以与开单顺序不同，逐张核对退货编号、冲减额和各原行退货量。应付恰好相差一分也要复核。
+
+`receipt_source` 指实收行或仓库来源矛盾，`payment_projection` 指应付上保存的数量、已退来源或金额与业务事实不符，`return_basis` 指无法还原原退货凭据。其余原因按普通单说明。没有完整依据时不返回重算金额。用 `npm run repair:smoke-ephemeral` 验证两张同价采购行错记的反例，用 `npm run smoke:go-live-owned` 验证采购退货真实出库后仅替换关联编号仍能检出。
+
 `purchase_payable_projection` 保留原先大于一分的疑点。仅旧单整分、未发现来源冲突时也报告恰好一分差异。缺应付按零比较，未发现差额不代表已验证冻结分摊。若 `expected_amount` 为空，按 `review_reason` 人工核对冻结计价依据（`frozen_cash_basis`）、原单来源（`source_identity`）或历史精度（`legacy_precision`），不可按空值补零。回归在 `npm run repair:smoke-ephemeral` 的专属库执行，含混单、旧单、分摊、批量差异计数与样本上限。
+
+### 采购修复与仓库专项回归
 
 `npm run test:purchase-repair` 检查空采购来源、错行归属和定向修复守卫，已加入 Tests CI 配置；`npm run smoke:purchase-repair` 在同一专用 `flowcube_repair20260908_test` 库验证事务回滚、幂等、库存/应付不变和规范化后真实应付重算，必须与应收专项串行运行。生产只执行已授权的定向修复脚本，不执行这些测试。
 
@@ -372,7 +475,21 @@ npm run test:permissions
 
 `npm run test:party-profile` 是不启动应用、不连接数据库的真实 routes/service/导入/导出离线回归：仅 stub 数据库、鉴权及库存依赖，覆盖两主档字段、Unicode、原权限/唯一性、旧模板及地址尾列、原行号错误和 276 迁移的条件式源码/元数据计划。已接入 Tests CI static job；迁移 stub 不证明 MySQL 执行。`test:export` 另回读真实 XLSX 的完整名称/地址与换行行高；前端资料表单、跨端规则、打印数据适配和真实打印组件的受控 DOM 用例由既有 `npm --prefix frontend run test:unit` 通配发现并接 CI。GUI、Excel 客户端、真实 DB 与物理打印仍须独立验收。
 
+### 期初送审轮次回归
+
+`npm run test:migration-numbering` 检查 368 已执行后严格结构对账对缺列、错类型、可空、额外属性与默认值的判断。`npm run dev:test-db -- smoke:audit-remediation-20260924 smoke:audit-inventory` 在隔离 MySQL 8 分别核对新装、历史批次、缺表与异形列、重复执行、同秒送审与驳回以及独立上架。正式升级仍需按[升级验收](project-working-guide.md#升级验收)在上一版副本验证备份、恢复与中断。
+
+期初六个操作的联调使用 `npm run dev:test-db -- smoke:inventory-pda-boundary smoke:role-segregation-pda smoke:audit-inventory`。覆盖同一秒两次退回再送审、漏传与旧版本、换标后取消、独立入库和落账原键重试。前端使用 `npm run test:frontend-unit -- src/api/stock-init.test.ts src/pages/inventory/components/StockInitApprovalDialog.test.tsx src/pages/pda/stock-init`，核对缓存更新、不同审批轮次、同键重试和禁止自动重放。
+
+### 有效预占索引回归
+
+`npm run test:migration-numbering` 核对迁移编号和结构对账的正反例。`npm run dev:test-db -- smoke:audit-remediation-20260924` 先核对 367 新装，再在独立库内复制两张表，验证错序、不可见、异名等价、键列异常、仅第一条索引存在和重跑。保留历史记录逐行对比，用第二个连接分别持有历史和有效记录，检查有效范围当前读只与后者冲突。`npm run dev:test-db -- smoke:qa-role-upgrade` 独立执行新装及升级流程。版本升级仍需从上个正式版的备份恢复副本并验证中断保护。
+
 ### 独立测试库
+
+公共冒烟夹具只复用对应 `SMOKE-` 编号前缀、启用且未删除的主档。库位属于当前仓，供应商按结算方式区分，客户须未设置授信额度。找不到时建立独立样例，不得清空其他客户的授信、复用停用档案或改变已有结算方式。
+
+`npm run dev:test-db -- test:integration` 在可回滚事务内覆盖主档选择，随后执行库存链路。只有完整走完且清理成功才能按断言汇总退出。原脚本在 `finally` 强制退出，可能只执行登录便把 SQL 或断言异常报告成成功。`npm run test:audit-tooling` 另起子进程注入异常，必须先关闭资源、保留原错误并以失败退出。同一套件通过语法树检查集成与冒烟脚本，防止在清理块中直接退出。调价历史、作废条码、并发回滚和销售改单保留各自计数与异常处理，退出放在清理完成后。`npm run dev:test-db -- smoke:fulfillment-credit smoke:atp` 复验前序套件停用自有主档后，下一套仍能正常建单。
 
 **日常本机回归**用 `npm run dev:test-db -- smoke:mainline smoke:party-ledger`。先加载项目开发环境，确保本机 Colima 的 `flowcube` 已启动且有 `mysql:8.0` 镜像。只需虚拟机时可用 `colima start flowcube --activate=false`。这条回归命令新建单独的 MySQL 实例、数据卷、合成夹具和下载目录，使用随机回环端口。相同库名要求的套件可以串行运行，任一失败即停。需要独立数据的套件分开调用，例如 `npm run dev:test-db -- test:integration`。
 
@@ -583,6 +700,8 @@ Tests CI 的 `regression-plastic-box` job 使用独立 MySQL 8 service（**映�
 
 ### 2026-10-01 C2 后端完整接点与可复查证据
 
+用 `npm run test:qty-precision` 检查本批出库需求与多仓多行的已派未出数量合计及锁序。`npm run dev:test-db -- smoke:sale-commercial-lifecycle` 用一份现货和一份在途采购预占两套，第一份派单后第二次必须返回 409，原任务、明细、批次和绑定保持不变。收货上架后原键重试仅新增一个任务。
+
 正式 HTTP 套单写入口已在本工作树接通，未提交/推送/部署。`npm run test:sale-commercial`（新契约、单位、日期、净金额与退款凭证13例）与原 `test:sale-commercial-money`（26例）共39例；`smoke:sale-commercial-lifecycle` 已接 Tests CI MySQL regression，server listen(0,'127.0.0.1')，只本轮精确ID夹具，无全表清理。环境为Node22、显式NODE_ENV=test/回环3307/独立库 `flowcube_kits20261001_7e429c_test`，不读取backend/.env凭据。
 
 实际证据按层分开：
@@ -623,6 +742,10 @@ Tests CI 的 `regression-plastic-box` job 使用独立 MySQL 8 service（**映�
 独立规格再审结论为接受：`/tmp/c2-respec-scope-green.log`、`/tmp/c2-respec-create-scope-green.log` 各自真实复验范围不足的旧更新重放/新保存/原创建重放403，以及完整范围合法重放；`/tmp/c2-respec-rr-multicomponent-green.log` 按原旧RR快照及来源等待交错取得RT5/SR3/两条退款回执/AR0；`/tmp/c2-respec-rr-qa-green.log` 另验质检交错推进RT4，随后真实HTTP上架RT5/AR0。四脚本自然exit0，受影响纯测试20/20、diff检查通过，独立精确资源已收尾；原失败SR156/RT154保留审计。此结论只覆盖后端规格，品质审查和页面验收继续后置。
 
 ### 销售取消与 PDA 首拣双连接回归
+
+`smoke:sale-adjustment` 还模拟草稿与已取消销售单行缓存为零但仍有活动预占、孤立在途绑定、非零派发数和活动任务。检查拒绝时原明细、预占和状态不变，释放后同键可重试、可回放。`npm run test:disposal-handling` 模拟软删除未命中，必须回滚且不返回成功。
+
+`npm run dev:test-db -- smoke:sale-adjustment` 在有效预占为 4、销售记录为 5 时逐一核对预览、补占、派单、部分释放、取消占库和取消已占订单。返回冲突前后比对销售明细、仓库任务、订单状态、预占明细、库存、事件和回执。修正合成数据后用原键重试并再次回放，结果不重复。`npm run test:sale-order-contract` 另模拟负数抵消与累计数量漏写。
 
 `npm run test:sale-order-contract` 同时执行销售占库续量用例。续量夹具直接调用真实的销售事件写入模块，原有状态、累计量、回执顺序和回滚断言继续验证。完整发布回归的有序清单同步包含报表可执行性和循环盘双连接两项。财务导出透传守卫以实际列表入口的第一组筛选参数为依据，导出共用的连接参数不属于筛选项。
 
@@ -1287,7 +1410,7 @@ GUI数据库只读核对日志 `/tmp/flowcube-kit-profile-gui-db-proof.log`，�
 `npm run test:change-records` 运行审计与专属runner契约，不连接数据库。`npm run smoke:change-records-owned` 只新建本批 `flowcube_changerecords20261010_test`：独立具名卷/容器、随机回环端口、0600归属文件、Docker实时label/端口/创建时间、活runner及server UUID在任何业务写前核验；显式拒绝共享3306/3307。迁移来自当前源码，不加载backend.env；打印栅格桩不连接打印机，应用仅app.listen回环，不起scheduler。finally关闭API/连接池，runner仅按本轮身份清理自己的容器、卷、下载及归属文件。该入口已接CI的独立owned job，保留原修复/补打owned套件。
 
 真实场景覆盖同键并发、回放与异正文拒绝、无语义变化、旧客户端缺原因、审计写失败时业务与回执同事务回滚、商业套件/辅助单位实际快照、主档最终DECIMAL价史引用和批量价格表增改删；交接覆盖原拆箱/归还、挂起和当前范围；打印覆盖实际初打/补打、失败降级、姓名快照、旧未知目的、份数与认证客户端回报，迁移重复和未知形状拒绝。可设置 `FLOWCUBE_RETENTION_EVIDENCE_DIR` 指向本任务可写证据目录。`FLOWCUBE_CHANGE_GUI=1` 另启本批合成API对应的源码Vite和独立Chromium会话，不读取或重启既有预览服务，不导出认证状态；ERP和PDA分标签，结束关闭本任务会话。运行结果与尚未覆盖项应记任务验收报告，不以静态/构建通过替代业务或GUI证据。
-`FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 在本批专属实例内顺序补跑26组既有销售、预占/取消、产品价格、打印（含打印历史清理）、权限/PDA、会计和资金回归。每个测试子进程启动前重新核对实例归属；归属失效或任一套件失败立即中止后续执行。CI 的 `change-records-owned` job 启用该项，离线守卫反向确认删除实际入口或关闭回归开关会失败；运行不读取真实环境文件，不连接外部打印机或通知服务。
+`FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 在本批专属实例内按 `tests/helpers/changeRecordsRegressions.js` 依次运行 24 组集成、销售、预占与取消、产品价格、打印（含打印历史清理）、权限、PDA 和资金回归。每个测试子进程启动前重新核对实例归属；归属失效或任一套件失败立即中止后续执行。CI 的 `change-records-owned` job 启用该项，离线守卫反向确认删除实际入口或关闭回归开关会失败；运行不读取真实环境文件，不连接外部打印机或通知服务。
 
 
 ### 2026-10-11 既有失败的最小收尾

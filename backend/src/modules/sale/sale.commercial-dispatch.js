@@ -4,7 +4,6 @@ const { assertInScope } = require('../../utils/warehouseScope')
 const { assertQtyScale, assertQtyPrecision, loadQtyPolicies, assertQtyPrecisionWith } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { loadGroups } = require('./sale.commercial-store')
-const { assertOutboundPhysicalAvailable } = require('../../engine/inventoryEngine')
 async function select(conn, order, requested, scope) {
   if (!Array.isArray(requested) || !requested.length || requested.length>200) throw new AppError('请选择本批要发的套或商品及数量',400,'SALE_COMMERCIAL_DISPATCH_REQUIRED')
   if (new Set(requested.map(g => Number(g.groupId))).size!==requested.length) throw new AppError('本批发货成交明细重复，请重新核对',400,'SALE_COMMERCIAL_DISPATCH_DUPLICATE')
@@ -30,7 +29,6 @@ async function select(conn, order, requested, scope) {
     old.qty=roundQty(old.qty+qty);vector.set(c.saleItemId,old)
   }
   await assertQtyPrecision(conn, [...vector.values()].map(i => ({productId:i.productId,qty:i.qty,label:'本批物理发货数量'})))
-  for (const i of [...vector.values()].sort((a,b)=>a.productId-b.productId || a.warehouseId-b.warehouseId)) await assertOutboundPhysicalAvailable(conn,{ productId:i.productId,productName:i.productName,warehouseId:i.warehouseId,qty:i.qty,reservationRefType:'sale_order',reservationRefId:order.id })
   return { selected,items:[...vector.values()].map(i=>({id:i.id,qty:i.qty})) }
 }
 async function record(conn,taskId,warehouseId,selected,orderId) {

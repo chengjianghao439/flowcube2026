@@ -1,3 +1,8 @@
+const { effectiveCostSql, effectiveCostSourceSql } = require('../../utils/costBasis')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
+const { readBuckets } = require('./inventory.aging-buckets')
+const { createAgingSnapshots } = require('./inventory.aging-snapshots')
+const snapshots = createAgingSnapshots()
 const AppError = require('../../utils/AppError')
 const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
@@ -7,22 +12,33 @@ const { scopeFilter } = require('../../utils/warehouseScope')
  * 库龄与呆滞报表（文档 09）。纯只读：直接聚合容器事实表 inventory_containers（status=1 ACTIVE），
  * 不读缓存、不写、不 FOR UPDATE，不碰任何库存扣减判定。全程接仓库数据权限 scopeFilter(c.warehouse_id)。
  *
- * 库龄 = NOW() − 容器 created_at（本仓落库起算；调拨/拆分新建容器会从头计，页面注明）。
- * 金额 = remaining_qty × COALESCE(NULLIF(avg_cost,0), NULLIF(cost_price,0), sale_price, 0)（估值展示，不作账）。
+ * 库龄取本仓入库日至快照业务日的日历天数，调拨或拆分后按新容器重新起算。
+ * 金额按当前不含税单位成本估算。无非零均价及进价时按零估值，出库快照和实际账款不受影响。
  * 呆滞 = 某商品×某仓仍有在库，且从未出库或最近出库距今超过 staleDays 个业务日历日。
  */
 
-// remaining_qty × 持有成本（avg_cost 优先，回落 cost_price / sale_price）
-const VALUE_EXPR = 'c.remaining_qty * COALESCE(NULLIF(p.avg_cost,0), NULLIF(p.cost_price,0), p.sale_price, 0)'
-const AGE_EXPR = 'DATEDIFF(NOW(), c.created_at)'
+const UNIT_COST = effectiveCostSql('p')
+const VALUE_EXPR = `c.remaining_qty * (${UNIT_COST})`
+const AGE_EXPR = 'DATEDIFF(report_day.today, c.created_at)'
 
-/** 库龄分布：概览分桶（0-30/30-60/60-90/90+）+ 明细列表（每「商品×仓库」一行，含呆滞标记） */
-async function getInventoryAging({ page = 1, pageSize = 20, keyword = '', warehouseId = null, staleDays = 90, scopeWarehouseIds = null }) {
+/** 每个商品仓一行。旧分组键兼容不变，实际边界为 0–29、30–59、60–89、90 天起。 */
+async function getInventoryAging(query) {
+  const { page = 1, pageSize = 20, keyword = '', warehouseId = null, staleDays = 90 } = query
   if (![page, pageSize].every(v => Number.isSafeInteger(Number(v)) && Number(v) > 0)) throw new AppError('分页参数无效', 400)
   const pagination = normalizePagination({ page, pageSize })
   if (!Number.isSafeInteger(pagination.offset)) throw new AppError('分页参数无效', 400)
-  page = pagination.page
-  pageSize = pagination.pageSize
+  if (!Number.isSafeInteger(Number(staleDays)) || Number(staleDays) < 1) throw new AppError('滞销天数无效', 400)
+  const filters = { keyword, warehouseId, staleDays: Number(staleDays), scopeWarehouseIds: query.scopeWarehouseIds }
+  if (query.readMode === 'snapshot') {
+    return snapshots.getPage({
+      ...filters, page: pagination.page, pageSize: pagination.pageSize,
+      snapshotId: query.snapshotId, userId: query.userId, device: query.device,
+    }, limit => readReport(filters, { page: 1, pageSize: limit, offset: 0 }))
+  }
+  return readReport(filters, pagination)
+}
+
+function readReport({ keyword, warehouseId, staleDays, scopeWarehouseIds }, pagination) {
   const conds = ['c.status = 1', 'c.remaining_qty > 0', 'c.deleted_at IS NULL', 'p.deleted_at IS NULL']
   const params = []
   if (keyword) { conds.push('(p.code LIKE ? OR p.name LIKE ?)'); params.push(`%${keyword}%`, `%${keyword}%`) }
@@ -33,36 +49,26 @@ async function getInventoryAging({ page = 1, pageSize = 20, keyword = '', wareho
 
   const baseJoin = `
     FROM inventory_containers c
-    JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
-    JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
-    WHERE ${where}`
+    JOIN product_items p ON p.id = c.product_id
+    JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL`
 
-  // 概览分桶
-  const [bucketRows] = await pool.query(
-    `SELECT CASE
-              WHEN ${AGE_EXPR} < 30 THEN '0-30'
-              WHEN ${AGE_EXPR} < 60 THEN '30-60'
-              WHEN ${AGE_EXPR} < 90 THEN '60-90'
-              ELSE '90+' END AS age_bucket,
-            COUNT(DISTINCT c.product_id) AS sku_count,
-            SUM(c.remaining_qty)         AS total_qty,
-            SUM(${VALUE_EXPR})           AS total_value
-     ${baseJoin}
-     GROUP BY age_bucket`,
-    whereParams,
-  )
-  const bucketMap = Object.fromEntries(bucketRows.map(b => [b.age_bucket, b]))
-  const buckets = ['0-30', '30-60', '60-90', '90+'].map(k => ({
-    bucket: k,
-    skuCount: bucketMap[k] ? Number(bucketMap[k].sku_count) : 0,
-    totalQty: bucketMap[k] ? Number(bucketMap[k].total_qty) : 0,
-    totalValue: bucketMap[k] ? Number(bucketMap[k].total_value) : 0,
-  }))
+  return withReadSnapshot(pool, async conn => {
+    const { buckets, asOfDate } = await readBuckets(conn, `${baseJoin} WHERE ${where}`, whereParams)
+    const { list, total } = asOfDate
+      ? await readPage(conn, { baseJoin, where, whereParams, pagination, asOfDate, staleDays })
+      : { list: [], total: 0 }
+    return { asOfDate, buckets, list, pagination: { page: pagination.page, pageSize: pagination.pageSize, total }, staleDays }
+  })
+}
 
-  // 明细列表（分页）
-  const { offset } = pagination
-  const [rows] = await pool.query(
-    `SELECT c.product_id, p.code AS product_code, p.name AS product_name, p.unit,
+// 分页排序与上次出库无关，先取当前页，再按商品、仓库、类型、时间取最新一笔。
+// 保留 idx_inv_logs_dim 完整排序前缀，MySQL 可反向读取首条。只按时间排序会在相关查询中再排序整段流水。
+// 汇总与明细共用第一条 SQL 返回的业务日。
+async function readPage(conn, { baseJoin, where, whereParams, pagination, asOfDate, staleDays }) {
+  const [rows] = await conn.query(
+    `SELECT stock.*, lo.last_outbound_at, DATEDIFF(?, lo.last_outbound_at) AS days_since_outbound
+     FROM (
+       SELECT COUNT(*) OVER() AS pair_count, c.product_id, p.code AS product_code, p.name AS product_name, NULLIF(TRIM(p.unit), '') AS unit,
             p.article_number, p.spec, p.color,
             c.warehouse_id, w.name AS warehouse_name,
             SUM(CASE WHEN ${AGE_EXPR} < 30 THEN c.remaining_qty ELSE 0 END)               AS qty_0_30,
@@ -73,30 +79,33 @@ async function getInventoryAging({ page = 1, pageSize = 20, keyword = '', wareho
             ROUND(SUM(c.remaining_qty * ${AGE_EXPR}) / NULLIF(SUM(c.remaining_qty),0), 1)   AS avg_age_days,
             MAX(${AGE_EXPR})                                                                AS max_age_days,
             SUM(${VALUE_EXPR})                                                              AS total_value,
-            lo.last_outbound_at,
-            DATEDIFF(NOW(), lo.last_outbound_at) AS days_since_outbound
-     FROM inventory_containers c
-     JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
-     JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
-     LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_outbound_at
-                FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
-            ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
-     WHERE ${where}
-     GROUP BY c.product_id, p.code, p.name, p.unit, c.warehouse_id, w.name, lo.last_outbound_at
-     ORDER BY total_value DESC, c.product_id ASC, c.warehouse_id ASC LIMIT ? OFFSET ?`,
-    [...whereParams, pageSize, offset],
+            ${UNIT_COST} AS unit_cost, ${effectiveCostSourceSql('p')} AS unit_cost_source
+       ${baseJoin}
+       CROSS JOIN (SELECT CAST(? AS DATE) AS today) report_day
+       WHERE ${where}
+       GROUP BY c.product_id, c.warehouse_id
+       ORDER BY total_value DESC, c.product_id ASC, c.warehouse_id ASC LIMIT ? OFFSET ?
+     ) stock
+     LEFT JOIN LATERAL (
+       SELECT l.created_at AS last_outbound_at
+       FROM inventory_logs l
+       WHERE l.product_id = stock.product_id AND l.warehouse_id = stock.warehouse_id AND l.type = 2
+       ORDER BY l.product_id DESC, l.warehouse_id DESC, l.type DESC, l.created_at DESC LIMIT 1
+     ) lo ON TRUE
+     ORDER BY stock.total_value DESC, stock.product_id ASC, stock.warehouse_id ASC`,
+    [asOfDate, asOfDate, ...whereParams, pagination.pageSize, pagination.offset],
   )
 
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM (
-       SELECT 1 ${baseJoin} GROUP BY c.product_id, c.warehouse_id
-     ) t`,
-    whereParams,
-  )
-
+  let total = Number(rows[0]?.pair_count ?? 0)
+  if (!rows.length && pagination.offset) {
+    const [[count]] = await conn.query(
+      `SELECT COUNT(DISTINCT c.product_id, c.warehouse_id) AS total ${baseJoin} WHERE ${where}`, whereParams,
+    )
+    total = Number(count.total)
+  }
   const list = rows.map(r => {
     const daysSinceOutbound = r.days_since_outbound == null ? null : Number(r.days_since_outbound)
-    const isStale = daysSinceOutbound == null || daysSinceOutbound > Number(staleDays)
+    const isStale = daysSinceOutbound == null || daysSinceOutbound > staleDays
     return {
       id: `${r.product_id}-${r.warehouse_id}`,
       productId: r.product_id,
@@ -116,13 +125,14 @@ async function getInventoryAging({ page = 1, pageSize = 20, keyword = '', wareho
       avgAgeDays: r.avg_age_days != null ? Number(r.avg_age_days) : 0,
       maxAgeDays: r.max_age_days != null ? Number(r.max_age_days) : 0,
       totalValue: Number(r.total_value),
+      unitCost: Number(r.unit_cost),
+      unitCostSource: r.unit_cost_source,
       lastOutboundAt: r.last_outbound_at,
       daysSinceOutbound,
       isStale,
     }
   })
-
-  return { buckets, list, pagination: { page, pageSize, total }, staleDays: Number(staleDays) }
+  return { list, total }
 }
 
 module.exports = { getInventoryAging }

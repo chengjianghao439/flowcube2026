@@ -7,7 +7,10 @@ export interface OperationRequestStatus {
   message: string
   resourceType?: string | null
   resourceId?: number | null
+  stockcheckCreateVersion?: number
   shortageFailureFingerprint?: string
+  stockInitFailureFingerprint?: string
+  stockInitReceiptVersion?: number
   printIssueVersion?: number
   printIssueTimeMs?: number
 }

@@ -17,6 +17,7 @@ import Inventory from './inventory-query'
 import Split from './split'
 import Fill from './fill'
 import PlasticBox from './plastic-box'
+import CaseOps from './case-ops'
 import Workbench from './index'
 import Pick from './task'
 
@@ -26,6 +27,9 @@ vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' })
 vi.mock('@/lib/pdaDeviceBinding', () => ({
   getDeviceCredential: () => device.bound ? { deviceCode: 'manual-test-device' } : null,
   getDeviceBindingGeneration: () => 0,
+  subscribeDeviceBinding: () => () => {},
+  getDeviceBindingSnapshot: () => 0,
+  getLastKnownDeviceWarehouseId: () => null,
   getDeviceSession: () => device.bound ? { token: 'synthetic-device-ticket', warehouseId: 8 } : null,
 }))
 
@@ -109,7 +113,10 @@ beforeEach(() => {
     else if (config.url?.includes('/ship-photos/') && config.url.endsWith('/image')) {
       return { config, data: new Blob(['img'], { type: 'image/jpeg' }), status: 200, statusText: 'OK', headers: {} }
     }
-    else if (config.url === '/inventory/query-by-location') data = null
+    else if (config.url === '/inventory/containers/pending-confirm' || config.url?.startsWith('/locations/code/')) data = await lookup(config)
+    else if (config.url === '/inventory/query-by-location') rejected(config, 404, '库位不存在', 'LOCATION_NOT_FOUND')
+    else if (config.url === '/inventory/query-by-rack') rejected(config, 404, '货架不存在', 'RACK_OR_LOCATION_NOT_FOUND')
+    else if (config.url === '/inventory/query-by-product') data = []
     else if (config.method === 'put' || config.method === 'post') data = await write(config)
     else if (config.url === '/sorting-bins/scan' || config.url === '/inventory/query-by-barcode' || config.url?.startsWith('/inventory/containers/barcode/') || config.url?.startsWith('/packages/barcode/')) data = await lookup(config)
     else throw Error(`禁止未声明的网络端点 ${config.method} ${config.url}`)
@@ -436,4 +443,43 @@ test.each([{ status: 503, code: 'SERVICE_UNAVAILABLE' }, { status: 403, code: 'P
   await vi.waitFor(() => expect(document.querySelector('[data-pda-global-flash]')?.textContent).toContain('待办读取失败'))
   expect(document.querySelectorAll('.fc-toast')).toHaveLength(0)
   expect(requests.some(r => r.url === '/pda/todo-counts')).toBe(true)
+})
+
+test('待确认新码遇到原库位失效，手输库位后复扫同一码才提交，成功返回最新清单', async () => {
+  let complete = false
+  const box = { ...source, qty: 10, latestPrintJobId: 53, latestPrintStatus: 4 }
+  lookup = config => {
+    if (config.url === '/inventory/containers/pending-confirm') return {
+      page: 1, pageSize: 100, list: complete ? [] : [box],
+      total: complete ? 0 : 1, awaitingPrintTotal: complete ? 0 : 1, revision: 'B'.repeat(64),
+    }
+    if (config.url === '/locations/code/R0020') return { id: 20, warehouseId: 8, code: 'C-10', barcode: 'R0020', status: 1 }
+    throw Error('不应调用其他查询')
+  }
+  const submitted: unknown[] = []
+  write = config => {
+    const payload = JSON.parse(config.data)
+    submitted.push(payload)
+    if (!payload.locationId) rejected(config, 409, '原库位已失效', 'SPLIT_LOCATION_CHANGED')
+    complete = true
+    return { ...box, alreadyConfirmed: false, locationId: 20, locationCode: 'C-10' }
+  }
+  await mount(<CaseOps />, '/pda/case-ops?action=confirm')
+  await enter(await inputBarcode(source.barcode))
+  expect(host.textContent).toContain('原库位已失效')
+  expect(manualInput()).toBeUndefined()
+  expect(host.textContent).toContain('取消核对')
+  expect([...host.querySelectorAll('button')].filter(visible).some(b => b.textContent?.startsWith('打印'))).toBe(false)
+  await enter(await inputBarcode('R0020'))
+  expect(host.textContent).toContain('C-10')
+  expect(host.textContent).toContain('复扫')
+  expect(manualInput()).toBeUndefined()
+  expect(submitted).toHaveLength(1)
+  await enter(await inputBarcode(source.barcode))
+  await settle()
+  const proof = { barcode: source.barcode, expectedContainer: { containerId: 11, productId: 3, qty: 10 } }
+  expect(submitted).toEqual([proof, { ...proof, locationId: 20, expectedLocation: { code: 'C-10', scan: 'R0020' } }])
+  expect(host.textContent).toContain('本次确认 1 个')
+  expect(host.textContent).not.toContain('取消核对')
+  expect(manualInput()).toBeUndefined()
 })

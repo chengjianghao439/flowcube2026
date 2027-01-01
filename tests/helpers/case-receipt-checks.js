@@ -38,6 +38,26 @@ module.exports = async function checkCaseReceipts({ pool, req, insert, scoped, s
   const split = await write('CUT', 'inventory.container.split-cases.' + sourceId, sourceId + '/split-cases', { items: [3, 5], printLabel: false })
   const ids = split.created.map(c => c.containerId).sort((x,y) => y-x)
   assert.equal(ids.length, 2)
+  const firstBox = split.created[0]
+  const expectedContainer = { containerId: firstBox.containerId, productId: product, qty: firstBox.qty }
+  const expectedLocation = { code: ref + 'L', scan: ref + 'L' }
+  const activate = delta => req('POST', '/api/inventory/containers/confirm-barcode', scoped, {
+    barcode: firstBox.barcode, locationId, expectedLocation, expectedContainer, ...delta,
+  }, scopedA)
+  for (const delta of [
+    { expectedContainer: { containerId: '1' } }, { expectedContainer: { ...expectedContainer, qty: 0.001 } },
+    { expectedContainer: { ...expectedContainer, productId: 0 } }, { expectedLocation: { code: ref, scan: '' } },
+    { expectedLocation: { scan: ref } }, { locationId: null },
+  ]) {
+    assert.equal((await activate(delta)).status, 400)
+  }
+  const wrongBox = await activate({ expectedContainer: { ...expectedContainer, containerId: split.created[1].containerId } })
+  assert.deepEqual([wrongBox.status, wrongBox.body.code], [409, 'SPLIT_CONTAINER_CHANGED'])
+  const wrongPlace = await activate({ expectedLocation: { code: ref + 'L', scan: 'other' } })
+  assert.deepEqual([wrongPlace.status, wrongPlace.body.code], [409, 'SPLIT_TARGET_CHANGED'])
+  const accepted = await activate({})
+  assert.deepEqual([accepted.status, accepted.body.data?.alreadyConfirmed], [200, false])
+  assert.equal((await activate({})).body.data.alreadyConfirmed, true)
   const confirm = async barcode => {
     const result = await req('POST', '/api/inventory/containers/confirm-barcode', scoped, { barcode, locationId }, scopedA)
     assert.equal(result.status, 200, result.body.message)

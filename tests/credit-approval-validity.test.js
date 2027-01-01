@@ -237,3 +237,102 @@ test('异常冻结旧账继续拦截用信，但客户额度不得泄露其他�
     assert.deepEqual(viewFrozenAmounts({_frozenAmount:raw}),{})
   }
 })
+
+test('万分之一的额度变化或超出授权上限都不能被半分容差放行，额度恢复但超额下降可沿用原批准', () => {
+  const { isApprovedOverrideApplicable } = require('../backend/src/modules/sale/sale.contracts')
+  for (const [patch, reason] of [
+    [{ creditLimit: 1.0001 }, 'CREDIT_LIMIT_CHANGED'],
+    [{ thisAmount: 20.0001 }, 'AMOUNT_CHANGED'],
+    [{ overAmount: 19.0001 }, 'EXPOSURE_EXCEEDED'],
+  ]) {
+    const next = { ...current, ...patch }
+    assert.equal(validity.evaluate(approved, next).reasonCode, reason)
+    assert.equal(isApprovedOverrideApplicable(approved, next), false)
+  }
+  const less = { ...current, overAmount: 18.9999 }
+  assert.equal(validity.evaluate(approved, less).valid, true)
+  assert.equal(isApprovedOverrideApplicable(approved, less), true)
+})
+
+test('较大用信金额须能按万分之一往返，不能把不可表示的额度占用写成另一个数字', async () => {
+  const { getCustomerCreditUsed } = require('../backend/src/utils/creditExposure')
+  const used = value => getCustomerCreditUsed({
+    query: async sql => {
+      if (sql.includes('FROM payment_records')) return [[{ used: value }]]
+      if (sql.includes('FROM payment_receipts')) return [[{ advance_credit: 0 }]]
+      return [[]]
+    },
+  }, 8)
+  assert.equal(await used('999999999999.9900'), 999999999999.99)
+  await assert.rejects(used('999999999999.9992'), { code: 'CREDIT_AMOUNT_OUT_OF_RANGE' })
+  const { creditBalance, creditSnapshotAmount } = require('../backend/src/utils/creditAmounts')
+  assert.throws(() => creditBalance('999999999999.9900', '0.01', '0.0003'), { code: 'CREDIT_AMOUNT_OUT_OF_RANGE' })
+  assert.throws(() => creditSnapshotAmount('1000000000000'), { code: 'CREDIT_AMOUNT_OUT_OF_RANGE' })
+  assert.equal(creditSnapshotAmount('999999999999.9999'), 999999999999.9999)
+})
+
+for (const [expired, superseded, queries] of [[false,false,2], [true,false,3], [true,true,2]]) {
+  test('待审页只读取必要的额度与明细，过期=' + expired + '，被替代=' + superseded, async () => {
+    const rows = Array.from({length:100}, (_,i)=>({id:i+1,status:2,canApprove:true,currentTaskId:1000+i}))
+    const meta = rows.map(r=>({...r,sale_order_id:r.id,proof_expired:Number(expired),superseded_by:superseded?r.id+100:null}))
+    const orders = rows.map(r=>({id:r.id,status:1,customer_id:7,total_amount:20,discount_amount:0,current_credit_limit:1}))
+    const calls = []
+    const db = { async query(sql) {
+      calls.push(sql)
+      if (sql.includes('FROM sale_credit_overrides')) return [meta]
+      if (sql.includes('SELECT so.*')) return [orders]
+      if (sql.includes('credit_parts GROUP BY')) return [[]]
+      assert.fail('待审页面不使用批准依据，不能多取商品行')
+    } }
+    const list = await validity.decorate(db, rows)
+    assert.equal(calls.length, queries)
+    assert.equal(list.length, 100)
+    for (const r of list) {
+      assert.equal(r.currentOrderAmount, 20)
+      assert.equal(r.currentOrderStatus, 1)
+      assert.equal(r.canApprove, !expired && !superseded)
+      assert.equal(r.canReapply, expired && !superseded)
+    }
+  })
+}
+
+test('同页已批准和未到期申请只为已批准的销售单取商品行和用信', async () => {
+  const orders = [11,12].map(id => ({id,customer_id:id+10,warehouse_id:1,total_amount:20,discount_amount:0,status:1,current_credit_limit:1}))
+  const items = [{id:1,order_id:11,product_id:9,unit:'个',quantity:'2.00',unit_price:'10.0000',warehouse_id:1}]
+  const meta = [{...approved,customer_id:21,basis_hash:policy.hashOrderBasis(orders[0],items)}, {id:2,status:2,sale_order_id:12}]
+  const db = { async query(sql, params) {
+    if (sql.includes('FROM sale_credit_overrides')) return [meta]
+    if (sql.includes('SELECT so.*')) { assert.deepEqual(params, [[11,12]]); return [orders] }
+    if (sql.includes('credit_parts GROUP BY')) { assert.deepEqual(params, [[21],[21],[21]]); return [[]] }
+    if (sql.includes('FROM sale_order_items')) { assert.deepEqual(params, [[11]]); return [items] }
+    assert.fail('未知的补充读取')
+  } }
+  const list = await validity.decorate(db, meta.map(r=>({id:r.id,status:r.status})))
+  assert.equal(list[0].approvalValidity, 'valid')
+  assert.equal(list[1].requestValidity, 'pending')
+})
+
+test('放行提交前只按同一订单和批准主键当前读，缺少对应证明或截止时间已到就拒绝', async () => {
+  for (const [proof, reason] of [
+    [{id:1, override_no:'CO1', proof_expired:0}, null],
+    [{id:1, override_no:'CO1', proof_expired:1}, 'EXPIRED'],
+    [null, 'MISSING_PROOF'],
+  ]) {
+    const db = { async query(sql, params) {
+      assert.match(sql, /p\.expires_at\s*<=\s*NOW\(\)/)
+      assert.match(sql, /p\.override_id\s*=\s*c\.id/)
+      assert.match(sql, /p\.sale_order_id\s*=\s*c\.sale_order_id/)
+      assert.match(sql, /c\.id=\? AND c\.sale_order_id=\? AND c\.status=3 AND c\.deleted_at IS NULL FOR SHARE/)
+      assert.deepEqual(params, [1,11])
+      return [proof ? [proof] : []]
+    } }
+    const error = await validity.deadlineError(db, 11, 1)
+    if (reason === null) assert.equal(error, null)
+    else {
+      assert.equal(error.statusCode, 409)
+      assert.equal(error.code, 'CREDIT_APPROVAL_INVALID')
+      assert.equal(error.data.reasonCode, reason)
+      assert.equal(error.data.approvalId, 1)
+    }
+  }
+})

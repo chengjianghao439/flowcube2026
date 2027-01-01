@@ -6,6 +6,7 @@ const { lifecycle } = require('./utils/runtimeLifecycle')
 const { startCleanupSweeper } = require('./utils/operationRequest')
 const { pool } = require('./config/db')
 const { cleanupRetentionRows } = require('./utils/retentionCleanup')
+const { WT_STATUS_TERMINAL } = require('./constants/warehouseTaskStatus')
 
 const RETENTION_INTERVAL_MS = 15 * 60 * 1000
 const logger = require('./utils/logger')
@@ -116,6 +117,30 @@ async function cleanupStaleDeletedAiSessions(dbPool, {
   return { scanned: (staleSessions || []).length, deletedSessions, skippedProtected }
 }
 
+// 拣货、复核和取消归还仍需原始扫码。先普通读取已结束任务的过期行，避免范围删除锁住未完任务。
+// 删除时按主键再次确认保留期和终态，不以任务缺失或未知状态推断已结束。
+async function cleanupExpiredTaskScans() {
+  const days = num('SCAN_LOG_TTL_DAYS', 180)
+  return cleanupRetentionRows((limit, ids) => pool.query(
+    `DELETE FROM scan_logs
+      WHERE id IN (?) AND scanned_at < DATE_SUB(NOW(), INTERVAL ? DAY)
+        AND EXISTS (SELECT 1 FROM warehouse_tasks t WHERE t.id=scan_logs.task_id AND t.status IN (?))
+      ORDER BY id LIMIT ?`,
+    [ids, days, WT_STATUS_TERMINAL, limit],
+  ), {
+    selectIds: async limit => {
+      const [rows] = await pool.query(
+        `SELECT CAST(s.id AS CHAR) AS scan_id FROM scan_logs s
+           JOIN warehouse_tasks t ON t.id=s.task_id
+          WHERE s.scanned_at < DATE_SUB(NOW(), INTERVAL ? DAY) AND t.status IN (?)
+          ORDER BY s.scanned_at, s.id LIMIT ?`,
+        [days, WT_STATUS_TERMINAL, limit],
+      )
+      return rows.map(row => row.scan_id)
+    },
+  })
+}
+
 function startScheduler() {
   const { runFulfillmentSync } = require('./modules/fulfillment/fulfillment.worker')
   startWorker('order-fulfillment', runFulfillmentSync, 30 * 1000)
@@ -129,10 +154,8 @@ function startScheduler() {
   startWorker('oplogs-cleanup', () => clearOpLogs({ scheduled: true }),
     num('OPLOGS_CLEAN_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 30_000, immediate: true })
 
-  startWorker('scan-log-cleanup', () => cleanupRetentionRows(limit => pool.query(
-    'DELETE FROM scan_logs WHERE scanned_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY scanned_at LIMIT ?',
-    [num('SCAN_LOG_TTL_DAYS', 180), limit],
-  )), num('SCAN_LOG_CLEAN_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 60_000, immediate: true })
+  startWorker('scan-log-cleanup', cleanupExpiredTaskScans,
+    num('SCAN_LOG_CLEAN_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 60_000, immediate: true })
 
   startWorker('inventory-log-cleanup', () => cleanupRetentionRows(limit => pool.query(
     `DELETE FROM inventory_logs

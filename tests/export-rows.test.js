@@ -61,3 +61,30 @@ test('账款导出第二页失败即回滚并归还连接，错误原样返回',
   }), error => error === interrupted)
   assert.deepEqual(events, ['rollback', 'release'])
 })
+
+test('导出时点由快照连接一次确定，翻页不重取，时点读取失败不启动分页', async () => {
+  const { collectSnapshotExportRows } = require('../backend/src/utils/exportRows')
+  const { attachReadSnapshot } = require('./helpers/readSnapshotFixture')
+  const src = { query: () => assert.fail('只能在导出连接执行') }
+  const ok = attachReadSnapshot(src)
+  const captured = []
+  const result = await collectSnapshotExportRows(src, async (query, conn) => {
+    ok.assertConnection(conn)
+    captured.push(query.validityAt)
+    return { list: [{id:query.page}], pagination: {total:2} }
+  }, async conn => {
+    ok.assertConnection(conn)
+    captured.push('read')
+    return { validityAt:'2026-12-31 23:59:59' }
+  })
+  ok.assertRead()
+  assert.deepEqual(captured, ['read','2026-12-31 23:59:59','2026-12-31 23:59:59'])
+  assert.deepEqual(result.list, [{id:1},{id:2}])
+
+  const failure = new Error('数据库时间读取失败')
+  const failed = attachReadSnapshot(src)
+  await assert.rejects(collectSnapshotExportRows(src, () => assert.fail('不能导出任何页面'), async () => {
+    throw failure
+  }), e => e === failure)
+  failed.assertRead('rollback')
+})

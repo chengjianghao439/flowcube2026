@@ -45,7 +45,7 @@ import { outboundAction, outboundTarget, readOutboundBody } from '@/lib/pdaMiscO
 import { useMiscOutboundExecution, type OutboundDone } from './useMiscOutboundExecution'
 import { qty as formatQty } from '@/lib/format'
 import { pdaQuantityInput } from '@/lib/pdaInput'
-import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
+import { planOutboundBoxes, validOutboundQty, type ScannedBoxEntry } from '@/lib/pdaMiscOutboundAllocation'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 
 type Mode = 'other' | 'disposal'
@@ -59,6 +59,7 @@ interface SelectedDocItem {
   productName: string
   unit: string
   requiredQty: number
+  remark: string | null
 }
 
 interface SelectedDoc {
@@ -72,24 +73,9 @@ interface SelectedDoc {
   items: SelectedDocItem[]
 }
 
-interface ScannedBoxEntry {
-  itemId: number
-  containerId: number
-  barcode: string
-  productName: string
-  unit: string
-  containerRemaining: number
-  allowDecimal: boolean
-  qtyInput: string
-}
-
-function scanQtyError(s: ScannedBoxEntry) {
-  if (!s.qtyInput.trim()) return '请填写扣减数量'
-  const error = quantityInputError(s.qtyInput, !s.allowDecimal)
-  if (error) return error
-  if (Number(s.qtyInput) <= 0) return '扣减数量须大于 0'
-  if (Number(s.qtyInput) > s.containerRemaining) return `扣减数量不能超过箱内余量 ${formatQty(s.containerRemaining)} ${s.unit}`
-  return null
+function orderItemCount(items: { productId: number }[]) {
+  const count = new Set(items.map(item => item.productId)).size
+  return count === items.length ? `${count} 种商品` : `${count} 种商品 · ${items.length} 行`
 }
 
 export default function PdaMiscOutboundPage() {
@@ -251,6 +237,7 @@ function OutboundPage() {
         productCode: it.productCode,
         productName: it.productName,
         unit: it.unit,
+        remark: it.remark,
         requiredQty: it.requiredQty,
       })),
     })
@@ -272,41 +259,19 @@ function OutboundPage() {
         productCode: it.productCode,
         productName: it.productName,
         unit: it.unit,
+        remark: it.remark,
         requiredQty: it.quantity,
       })),
     })
     setScans([])
   }
 
-  // 保留原始输入，清空、超量或精度不合法时不沿用旧值，也不自动截到箱内余量。
-  const { scannedQtyByItem, errors } = useMemo(() => {
-    const totals = new Map<number, number>()
-    const errors = new Map<number, string>()
-    for (const s of scans) {
-      const error = scanQtyError(s)
-      if (error) errors.set(s.containerId, error)
-      else totals.set(s.itemId, roundQuantity((totals.get(s.itemId) ?? 0) + Number(s.qtyInput)))
-    }
-    const required = new Map(selected?.items.map(item => [item.id, item.requiredQty]))
-    for (const s of scans) {
-      const limit = required.get(s.itemId)
-      if (limit != null && (totals.get(s.itemId) ?? 0) > limit && !errors.has(s.containerId)) {
-        errors.set(s.containerId, `合计扣减量超过本行应出数量 ${formatQty(limit)} ${s.unit}`)
-      }
-    }
-    return { scannedQtyByItem: totals, errors }
-  }, [scans, selected])
-
-  const allItemsMatched = useMemo(() => {
-    if (!selected || errors.size || selected.items.length === 0) return false
-    return selected.items.every(item => {
-      const got = scannedQtyByItem.get(item.id) ?? 0
-      return Math.abs(got - item.requiredQty) < 1e-6
-    })
-  }, [selected, scannedQtyByItem, errors])
+  const plan = useMemo(() => planOutboundBoxes(selected?.items ?? [], scans), [selected, scans])
+  const { scannedQtyByItem, errors, complete: allItemsMatched, orderError, limitError } = plan
+  const scanBlocked = orderError || (errors.size ? '请先修正扣减数量' : '') || (plan.boxLimit ? '已达到来源箱上限' : '')
 
   const handleScanContainer = async (raw: string): Promise<PdaScanOutcome> => {
-    if (!selected || !canExecuteSelected || done || locked || reading.current || submittingNow.current || errors.size) return 'ignored'
+    if (!selected || !canExecuteSelected || done || locked || reading.current || submittingNow.current || scanBlocked) return 'ignored'
     const code = raw.trim().toUpperCase()
     if (!code) return 'rejected'
     if (scans.some(s => s.barcode.toUpperCase() === code)) {
@@ -325,24 +290,21 @@ function OutboundPage() {
         err(`条码 ${c.barcode} 属于「${c.warehouseName}」，与当前单据仓库不一致`)
         return 'rejected'
       }
-      const remaining = roundQuantity(Number(c.remainingQty || 0))
-      if (remaining <= 0) {
-        err(`条码 ${c.barcode} 当前余量为 0，无法出库`)
+      const remaining = Number(c.remainingQty)
+      if (!validOutboundQty(remaining)) {
+        err(remaining === 0 ? `条码 ${c.barcode} 当前余量为 0，无法出库` : '来源箱余量异常，请核对后重扫')
         return 'rejected'
       }
-      const targetItem = selected.items.find(it => {
-        if (it.productId !== Number(c.productId)) return false
-        const already = scannedQtyByItem.get(it.id) ?? 0
-        return roundQuantity(it.requiredQty - already) > 0
-      })
-      if (!targetItem) {
+      const productId = Number(c.productId)
+      const targetItem = selected.items.find(it => it.productId === productId)
+      const need = plan.needed.get(productId)
+      if (!targetItem || !need) {
         err(`条码 ${c.barcode}（${c.productName}）不在本单待出库明细中，或该商品数量已扫齐`)
         return 'rejected'
       }
-      const need = roundQuantity(targetItem.requiredQty - (scannedQtyByItem.get(targetItem.id) ?? 0))
-      const take = roundQuantity(Math.min(remaining, need))
+      const take = Math.min(remaining, need)
       const nextEntry: ScannedBoxEntry = {
-        itemId: targetItem.id,
+        productId,
         containerId: c.containerId,
         barcode: c.barcode,
         productName: targetItem.productName,
@@ -351,11 +313,11 @@ function OutboundPage() {
         allowDecimal: c.allowDecimalQty !== false,
         qtyInput: String(take),
       }
-      setScans(prev => (
-        prev.some(x => x.containerId === c.containerId)
-          ? prev.map(x => (x.containerId === c.containerId ? nextEntry : x))
-          : [...prev, nextEntry]
-      ))
+      if (scans.some(s => s.containerId === c.containerId)) {
+        warn(`来源箱 ${c.barcode} 已在待扣清单中，请直接调整扣减数量`)
+        return 'ignored'
+      }
+      setScans(prev => prev.some(x => x.containerId === c.containerId) ? prev : [...prev, nextEntry])
       ok(`已扫来源箱 ${c.barcode}，默认扣减 ${formatQty(take)}${targetItem.unit}`)
       return 'accepted'
     } catch (e: unknown) {
@@ -383,8 +345,7 @@ function OutboundPage() {
     try {
       await task.submit({
         docNo: selected.docNo, warehouseId: selected.warehouseId,
-        scans: scans.map(s => ({ itemId: s.itemId, containerId: s.containerId, qty: Number(s.qtyInput) })),
-        barcodes: scans.map(s => s.barcode),
+        scans: plan.scans, barcodes: plan.barcodes,
       })
     } catch (e: unknown) {
       err(formatPdaActionError(e, '提交扫码出库失败，请核对后重试'))
@@ -396,6 +357,11 @@ function OutboundPage() {
 
   // ── 二级单据扫码视图 ──────────────────────────────────────────────────────────
   if (selected) {
+    let submitLabel = selected.mode === 'other' ? '确认其他出库' : '确认报废出库'
+    if (submitting) submitLabel = '提交中…'
+    else if (orderError || limitError) submitLabel = '请核对单据和扣减明细'
+    else if (errors.size) submitLabel = '请先修正扣减数量'
+    else if (!allItemsMatched) submitLabel = '请扫齐全部商品数量后确认'
     return (
       <div className="flex min-h-screen flex-1 flex-col bg-background">
         <PdaHeader
@@ -406,13 +372,13 @@ function OutboundPage() {
         <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
           <div className="rounded-2xl border border-border bg-card p-3.5 text-xs space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-sm font-semibold text-foreground">{selected.docNo}</span>
+              <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{selected.docNo}</span>
               <div className="flex items-center gap-1.5">
                 {!canExecuteSelected && <SoftStatusLabel label="只读查看" tone="draft" />}
                 <SoftStatusLabel label={selected.tag} tone={selected.mode === 'disposal' ? 'danger' : 'warning'} />
               </div>
             </div>
-            <p className="text-muted-foreground">{selected.warehouseName}{selected.remark ? ` · ${selected.remark}` : ''}</p>
+            <p className="text-muted-foreground [overflow-wrap:anywhere]">{selected.warehouseName}{selected.remark ? ` · ${selected.remark}` : ''}</p>
           </div>
 
           {done ? (
@@ -422,14 +388,18 @@ function OutboundPage() {
               {task.notice}
               <PdaSection title="应扣商品明细">
                 <div className="divide-y divide-border/60 p-3 space-y-2">
-                  {selected.items.map(item => {
+                  {selected.items.map((item, index) => {
                     const got = scannedQtyByItem.get(item.id) ?? 0
-                    const matched = Math.abs(got - item.requiredQty) < 1e-6
+                    const matched = got === item.requiredQty
                     return (
                       <div key={item.id} className="flex items-center justify-between gap-2 pt-2 first:pt-0 text-xs">
                         <div className="min-w-0">
-                          <p className="font-medium text-foreground">{item.productName}</p>
-                          <p className="font-mono text-muted-foreground">{item.productCode}</p>
+                          <p className="font-medium text-foreground [overflow-wrap:anywhere]">
+                            {plan.repeated.has(item.productId) && <span className="text-muted-foreground">第 {index + 1} 行 · </span>}
+                            {item.productName}
+                          </p>
+                          <p className="break-all font-mono text-muted-foreground">{item.productCode}</p>
+                          {item.remark && <p className="mt-0.5 [overflow-wrap:anywhere]">{item.remark}</p>}
                         </div>
                         <span className={`shrink-0 font-semibold tabular-nums ${matched ? 'text-success-ink' : 'text-foreground'}`}>
                           {formatQty(got)} / {formatQty(item.requiredQty)} {item.unit}
@@ -440,6 +410,9 @@ function OutboundPage() {
                 </div>
               </PdaSection>
 
+              {(orderError || limitError) && (
+                <p role="alert" className="text-sm text-destructive-ink">{orderError || limitError}</p>
+              )}
               <PdaSection title={`已扫来源箱（${scans.length}）`}>
                 {scans.length === 0 ? (
                   <p className="p-3.5 text-xs text-muted-foreground">
@@ -452,8 +425,8 @@ function OutboundPage() {
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0 flex-1">
                             <p className="font-mono text-sm font-semibold text-foreground break-all">{s.barcode}</p>
-                            <p className="text-xs text-muted-foreground tabular-nums">
-                              {s.productName} · 箱内余 {formatQty(s.containerRemaining)} {s.unit}
+                            <p className="text-xs text-muted-foreground tabular-nums [overflow-wrap:anywhere]">
+                              {s.productName} · <span className="inline-block">余 {formatQty(s.containerRemaining)} {s.unit}</span>
                             </p>
                           </div>
                           {canExecuteSelected ? (
@@ -481,6 +454,11 @@ function OutboundPage() {
                             </span>
                           )}
                         </div>
+                        {plan.repeated.has(s.productId) && plan.byBox.has(s.containerId) && (
+                          <p className="text-xs tabular-nums text-muted-foreground">
+                            {plan.byBox.get(s.containerId)?.map(part => `第 ${part.row} 行 ${formatQty(part.qty)} ${s.unit}`).join(' · ')}
+                          </p>
+                        )}
                         {errors.has(s.containerId) && (
                           <p id={`scan-error-${s.containerId}`} role="alert" className="text-xs text-destructive-ink">
                             {errors.get(s.containerId)}
@@ -504,22 +482,14 @@ function OutboundPage() {
               disabled={!allItemsMatched || locked}
               onClick={() => { void handleSubmit() }}
             >
-              {submitting
-                ? '提交中…'
-                : errors.size > 0
-                  ? '请先修正扣减数量'
-                  : !allItemsMatched
-                    ? '请扫齐全部商品数量后确认'
-                    : selected.mode === 'other'
-                      ? '确认其他出库'
-                      : '确认报废出库'}
+              {submitLabel}
             </Button>
             <PdaScanner
               onScan={handleScanContainer}
-              placeholder="扫描来源库存条码（I… / B…）"
+              placeholder="扫描来源箱码"
               busy={scanBusy || submitting}
-              disabled={locked || errors.size > 0}
-              disabledReason={errors.size ? '请先修正扣减数量' : undefined}
+              disabled={locked || !!scanBlocked}
+              disabledReason={scanBlocked || undefined}
             />
           </PdaBottomBar>
         )}
@@ -609,7 +579,7 @@ function OutboundPage() {
                 key={order.id}
                 code={order.orderNo}
                 title={order.reasonLabel}
-                meta={[order.warehouseName, `${order.items.length} 种商品`].join(' · ')}
+                meta={[order.warehouseName, orderItemCount(order.items)].join(' · ')}
                 remark={order.remark}
                 badges={<SoftStatusLabel label={order.statusName} tone="warning" />}
                 actionLabel={canExecuteOther ? '扫码出库 →' : '查看进度 →'}
@@ -636,7 +606,7 @@ function OutboundPage() {
                 key={doc.id}
                 code={doc.disposalNo}
                 title="呆滞库存报废"
-                meta={[doc.warehouseName, `${doc.items.length} 种商品`].join(' · ')}
+                meta={[doc.warehouseName, orderItemCount(doc.items)].join(' · ')}
                 remark={doc.remark}
                 badges={<SoftStatusLabel label="已批准待报废" tone="danger" />}
                 actionLabel={canExecuteDisposal ? '扫码报废 →' : '查看进度 →'}

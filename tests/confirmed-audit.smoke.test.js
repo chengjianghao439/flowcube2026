@@ -91,9 +91,10 @@ test('PDA ticket rejects other JWT for work and renewal while owner works', asyn
 })
 test('outbound retries once, same key on another warehouse performs its own deduction', async () => {
   for (const [index, warehouseId] of [ctx.warehouse.id, wh2].entries()) {
-    const order = await outbound.create({
+    const application = {
       warehouseId, items: [{ productId, quantity: 1 }], operator, requestKey: prefix + 'createOut' + index,
-    })
+    }
+    const order = await outbound.create(application)
     assert.equal(order.status, 2)
     const [[before]] = await q('SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId, warehouseId])
     assert.equal(Number(before.quantity), 10)
@@ -101,10 +102,27 @@ test('outbound retries once, same key on another warehouse performs its own dedu
       operator, pdaWarehouseId: warehouseId, scopeWarehouseIds: [warehouseId], requestKey: prefix + 'out',
       scans: [{ itemId: order.items[0].id, containerId: containers[index].containerId, qty: 1 }],
     }
-    const executed = await outbound.executeByPda(order.id, input)
+    // 两仓分别读取详情与列表。取完单头、尚未取明细时，另一连接实际整单出库。
+    const readOrder = async () => index === 0
+      ? outbound.findById(order.id, [warehouseId])
+      : (await outbound.findAll({ keyword: order.orderNo, scopeWarehouseIds: [warehouseId] })).list[0]
+    let executed
+    const prior = await require('./helpers/interleaved-read').interleave(
+      /SELECT \* FROM stock_outbound_orders\b/i, readOrder,
+      async () => { executed = await outbound.executeByPda(order.id, input) },
+    )
     assert.equal(executed.id, order.id)
     assert.equal(executed.status, 3)
     assert.deepEqual(await outbound.executeByPda(order.id, input), executed)
+    assert.equal(prior.status, 2)
+    assert.equal(prior.items[0].executedQty, 0, '旧单头不拼入新实扣')
+    assert.deepEqual(prior.scans, [])
+    const current = await readOrder()
+    assert.equal(current.status, 3)
+    assert.equal(current.items[0].executedQty, 1)
+    assert.equal(current.scans.length, 1)
+    const original = JSON.parse(JSON.stringify(order))
+    assert.deepEqual(JSON.parse(JSON.stringify(await outbound.create(application))), original)
   }
   const [rows] = await q('SELECT quantity FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId])
   assert.deepEqual(rows.map(r => Number(r.quantity)), [9, 9])
@@ -131,8 +149,10 @@ function submitCount(checkId, requestKey) {
   return checks.submit(checkId, operator, [ctx.warehouse.id], requestKey, ctx.warehouse.id)
 }
 
-test('stockcheck rejects standard and scanned loss without changing counts or reservations', async () => {
-  await q('UPDATE inventory_stock SET reserved=8 WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
+const reserveForCount = (t, pid, qty) => require('./helpers/countReservation')(t, ctx, operator, pid, qty)
+
+test('stockcheck rejects standard and scanned loss without changing counts or reservations', async t => {
+  await reserveForCount(t, productId, 8)
   for (const mode of ['legacy', 'scanned', 'zero']) {
     const check = await checks.create({ warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, checkType: 2, productIds: [productId], operator })
     const [[item]] = await q('SELECT id FROM inventory_check_items WHERE check_id=? AND product_id=?', [check.id, productId])
@@ -162,6 +182,7 @@ test('unsupported import file returns a business 400 rather than a server error'
 })
 
 test('scanned stockcheck rejects incomplete shelf counts without posting a loss against picked stock', async t => {
+  await reserveForCount(t, productId, 6)
   const c = await pool.getConnection()
   let picked
   try {
@@ -171,7 +192,6 @@ test('scanned stockcheck rejects incomplete shelf counts without posting a loss 
     await engine.promotePendingContainerToActive(c, picked.containerId, productId, ctx.warehouse.id)
     await c.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [taskId, picked.containerId])
     await engine.syncStockFromContainers(c, productId, ctx.warehouse.id)
-    await c.query('UPDATE inventory_stock SET reserved=6 WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
     await c.commit()
   } catch (e) { await c.rollback(); throw e } finally { c.release() }
   t.after(() => q('UPDATE inventory_containers SET locked_by_task_id=NULL WHERE id=? AND locked_by_task_id=?', [picked.containerId, taskId]))
@@ -190,7 +210,7 @@ test('scanned stockcheck rejects incomplete shelf counts without posting a loss 
   assert.equal(Number(saved.remaining_qty), 6); assert.equal(Number(saved.locked_by_task_id), taskId)
 })
 
-test('a later stockcheck shortage is rejected before the first container write', async () => {
+test('a later stockcheck shortage is rejected before the first container write', async t => {
   const [p] = await q('INSERT INTO product_items(code,name,unit) VALUES(?,?,?)', [prefix + 'B', '第二行测试商品', '件'])
   const secondId = p.insertId, c = await pool.getConnection()
   try {
@@ -212,7 +232,9 @@ test('a later stockcheck shortage is rejected before the first container write',
     const countedQty = Number(box.remaining_qty) - 1
     const scan = await recordCount(check.id, item.id, [{ barcode: box.barcode, countedQty }])
     assert.equal(scan.actualQty, countedQty)
-    await q('UPDATE inventory_stock SET reserved=? WHERE product_id=? AND warehouse_id=?', [index === 1 ? item.book_qty : 0, item.product_id, ctx.warehouse.id])
+    if (index === 1) await reserveForCount(t, item.product_id, Number(item.book_qty))
+    const [[stock]] = await q('SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [item.product_id, ctx.warehouse.id])
+    assert.equal(Number(stock.reserved), index === 1 ? Number(item.book_qty) : 0)
   }
   await approveCount(check.id)
   const originalGet = pool.getConnection.bind(pool)
@@ -228,3 +250,46 @@ test('a later stockcheck shortage is rejected before the first container write',
   finally { pool.getConnection = originalGet }
   assert.equal(writes, 0)
 })
+
+test('其他出库草稿、下发和有效预占', t => require('./helpers/outboundPreflight')(t, {
+  customerId: ctx.customer.id, warehouseId: wh2, operator, prefix,
+}))
+
+test('非销售出库扫码保护有效销售占用', t => require('./helpers/outboundReservationCoverage')(t, {
+  customerId: ctx.customer.id, warehouseId: ctx.warehouse.id, prefix,
+  operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
+}))
+
+test('逐箱实扣先核实再落账且整仓余量守恒', t => require('./helpers/specificContainerDeduction')(t, {
+  warehouseId: wh2, prefix,
+}))
+
+test('其他出库两件商品交错多行实扣和整单回滚', t => require('./helpers/outboundMultiLine')(t, {
+  warehouseId: wh2, prefix, operator,
+}))
+
+test('独立报废单的参考估价、执行快照和字段上限', t => require('./helpers/disposalValuation')(t, {
+  warehouseId: ctx.warehouse.id, prefix, operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
+}))
+
+test('报废分行实扣、成本和台账在同一事务，任何缺行都须回滚', async t => {
+  const unbind = await require('./helpers/printClientIdentity').bindSmokePrintUse(ctx, 'container_label')
+  try {
+    await require('./helpers/disposalBatch')(t, {
+      warehouseId: ctx.warehouse.id, prefix, operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
+    })
+  } finally { await unbind() }
+})
+
+test('多商品实扣必须先整单核对，拒绝跨商品抵销、逐组漏账和附带变动', t => require('./helpers/outboundProductGroup')(t, {
+  warehouseId: wh2, otherWarehouseId: ctx.warehouse.id, prefix,
+}))
+
+test('处置建议、列表、详情和 PDA 待办在并发提交时各自一致', t => require('./helpers/disposalRead')(t, {
+  warehouseId: wh2, otherWarehouseId: ctx.warehouse.id, prefix,
+  operator: { userId: ctx.warehouseUser.id, realName: '测试作业员' }, approver: operator,
+}))
+
+test('处置建议按仓库和出库日期筛选，条数与明细只读取一次', t => require('./helpers/disposalSuggestions')(t, {
+  warehouseId: wh2, otherWarehouseId: ctx.warehouse.id, prefix,
+}))

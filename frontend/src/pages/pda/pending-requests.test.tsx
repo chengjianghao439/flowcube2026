@@ -108,3 +108,13 @@ describe('pending-requests resolveQuerySpec', () => {
     expect(okSpec.blockedMessage).toBeUndefined()
   })
 })
+
+describe('期初原键回查', () => {
+  it.each(['stock_init.verify.7', 'stock_init.complete.7', 'stock_init.complete', 'stock_init.verify.bad'])(
+    '残缺的 %s 不允许回退大类查询或直接核对', action => {
+      const result = resolveQuerySpec(makeRecord({ action, requestAction: action }))
+      expect(result.queryAction).toBe('')
+      expect(result.blockedMessage).toContain('期初')
+    },
+  )
+})

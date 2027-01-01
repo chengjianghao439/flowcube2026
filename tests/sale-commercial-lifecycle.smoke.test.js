@@ -7,6 +7,7 @@ require('./helpers/testEnvironment').validateTestEnvironment()
 const { randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const { pool } = require('../backend/src/config/db')
+const { reservationGap } = require('./helpers/sale-reservation-drift')
 const app = require('../backend/src/app')
 const ref = `KLC-${randomUUID().slice(0, 8)}`
 const fixture = { ref, products: [], kits: [], sales: [] }
@@ -94,9 +95,16 @@ async function main() {
     ownPrint.code=ownPrinter.code
     await http('/printers/client-heartbeat',{hostname:ref},{headers:ownPrint.headers})
     fixture.purchases=[];fixture.containers=[]
-    async function supply(quantities){
+    async function orderSupply(quantities){
       const po=await http('/purchase',{supplierId:fixture.supplierId,supplierName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,items:quantities.map(([productId,qty])=>({productId,productCode:`${ref}-${fixture.products.indexOf(productId)}`,productName:ref,unit:'个',quantity:qty,unitPrice:1}))},{expect:201})
       fixture.purchases.push(po.id);await http(`/purchase/${po.id}/confirm`,{})
+      return () => receiveSupply(po, quantities)
+    }
+    async function supply(quantities) {
+      const receive = await orderSupply(quantities)
+      await receive()
+    }
+    async function receiveSupply(po, quantities) {
       const inbound=await http('/inbound-tasks',{poId:po.id},{expect:201});await http(`/inbound-tasks/${inbound.taskId}/submit`,{})
       for(const [productId,qty]of quantities){const received=await http(`/inbound-tasks/${inbound.taskId}/receive`,{productId,packages:productId===fixture.products[1]&&qty===8?[{qty:4},{qty:4}]:productId===fixture.products[0]&&qty===2?[{qty:1},{qty:1}]:[{qty}]},{pda:true});for(const c of received.containers){fixture.containers.push(c.containerId);await http(`/inbound-tasks/${inbound.taskId}/putaway`,{containerId:c.containerId,locationId:fixture.locationId},{pda:true})}}
     }
@@ -155,6 +163,14 @@ async function main() {
         const key=randomUUID()
         let result
         if (stage === 'executing') {
+          // 首次加入套装仍核对原普通销售行，不能按请求中的目标模型跳过原单预占。
+          const gap = reservationGap(pool, { saleId: created.id, orderNo: before.orderNo, itemId: before.items[0].id,
+            productId: fixture.products[0], warehouseId: fixture.warehouseId })
+          await gap.introduce()
+          await assert.rejects(http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 }),
+            error => error.status === 409 && error.code === 'SALE_RESERVATION_LEDGER_MISMATCH')
+          assert.equal((await q('SELECT id FROM sale_order_adjustment_requests WHERE sale_order_id=?', [created.id])).length, 0)
+          await gap.restore()
           const req = await http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 })
           assert.deepEqual(await http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 }), req, 'first unified adjustment request replays with original identity')
           const reportKey = `${key}:report`
@@ -695,18 +711,138 @@ async function main() {
       await http(`/return-tasks/${rt}/receive`,{productId:original.productId,packages:[{qty:1}]},{pda:true})
       await http(`/return-tasks/${rt}/check`,{productId:original.productId,passedQty:1,rejectedQty:0},{pda:true})
       const [c]=await q("SELECT id FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? AND status=4",[rt])
+      let concurrentStatement
+      const crossedPutawayKey = randomUUID()
       await actualShip(taskB,{beforeShip:async(send)=>{
+        if (first === 'ship') {
+          // 先让财务在第二批出库读取对账归属后独立建单。核对整笔出库是否回滚，随后沿原键继续。
+          const { interleave } = require('./helpers/interleaved-read')
+          const [ar] = await q('SELECT id, total_amount FROM payment_records WHERE type=2 AND order_id=?', [crossed.id])
+          const shipmentFacts = async () => ({
+            task: await q('SELECT status, shipped_at FROM warehouse_tasks WHERE id=?', [taskB]),
+            items: await q('SELECT id, shipped_qty FROM sale_order_items WHERE order_id=? ORDER BY id', [crossed.id]),
+            locks: await q("SELECT id, qty, status FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? ORDER BY id", [crossed.id]),
+            stock: await q('SELECT product_id, quantity FROM inventory_stock WHERE warehouse_id=? AND product_id IN (?) ORDER BY product_id', [fixture.warehouseId, fixture.products]),
+            containers: await q('SELECT id, status, remaining_qty, locked_by_task_id FROM inventory_containers WHERE warehouse_id=? AND product_id IN (?) ORDER BY id', [fixture.warehouseId, fixture.products]),
+            ar: await q('SELECT total_amount, paid_amount, balance FROM payment_records WHERE id=?', [ar.id]),
+          })
+          const before = await shipmentFacts()
+          // 已发首批 90 元，故意把应收与余额一起改错一分，模拟仅对账款自身核对会漏掉的错误。
+          const settlement = async () => ({
+            shipment: await shipmentFacts(),
+            receipt: await q('SELECT id,financial_amount FROM sale_commercial_refund_receipts WHERE order_id=?', [crossed.id]),
+            status: await q('SELECT status FROM sale_returns WHERE id=?', [sr.id]),
+            returned: await q('SELECT status,remaining_qty,location_id FROM inventory_containers WHERE id=?', [c.id]),
+            success: await q('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [crossedPutawayKey]),
+          })
+          await q('UPDATE payment_records SET total_amount=90.01,balance=90.01 WHERE id=?', [ar.id])
+          try {
+            const initialReturn = await settlement()
+            const conflict = await http('/return-tasks/' + rt + '/putaway',
+              { containerId: Number(c.id), locationId: fixture.locationId }, { pda: true, key: crossedPutawayKey })
+              .then(() => null, error => error)
+            const after = await settlement()
+            console.log('套单实际退货核对历史净应收', conflict?.status || 200, '退货后应收', +after.shipment.ar[0].total_amount)
+            assert.equal(conflict?.status, 409, conflict?.message)
+            assert.equal(conflict.code, 'SALE_COMMERCIAL_SOURCE_INVALID')
+            assert.deepEqual(after, initialReturn)
+          } finally {
+            await q('UPDATE payment_records SET total_amount=90,balance=90 WHERE id=?', [ar.id])
+          }
+          // 本批没有财务折让。首批真实净额 90，不能把有差额的应收当成可直接覆盖的缓存。
+          assert.equal(Number(ar.total_amount), 90)
+          for (const fault of ['原净额', '余额', '负实收', '缺应收']) {
+            if (fault === '原净额') await q('UPDATE payment_records SET total_amount=90.01,balance=90.01 WHERE id=?', [ar.id])
+            if (fault === '余额') await q('UPDATE payment_records SET balance=89.99 WHERE id=?', [ar.id])
+            if (fault === '负实收') await q('UPDATE payment_records SET paid_amount=-0.01,balance=90.01 WHERE id=?', [ar.id])
+            if (fault === '缺应收') await q('UPDATE payment_records SET order_id=NULL WHERE id=?', [ar.id])
+            try {
+              const prior = await shipmentFacts()
+              const conflict = await send().then(() => null, error => error)
+              const afterFault = await shipmentFacts()
+              console.log('套单第二批出库前核账', fault, conflict?.status || 200, '应收', Number(afterFault.ar[0].total_amount))
+              assert.equal(conflict?.status, 409, conflict?.message)
+              assert.equal(conflict.code, 'SALE_COMMERCIAL_SOURCE_INVALID')
+              assert.deepEqual(afterFault, prior)
+              assert.equal((await q('SELECT id FROM payment_records WHERE type=2 AND order_id=?', [crossed.id])).length,
+                fault === '缺应收' ? 0 : 1)
+            } finally {
+              await q('UPDATE payment_records SET order_id=?,total_amount=90,paid_amount=0,balance=90 WHERE id=?', [crossed.id, ar.id])
+            }
+          }
+          assert.deepEqual(await shipmentFacts(), before)
+          const collision = await interleave(
+            /SELECT DISTINCT rsi\.statement_id\s+FROM reconciliation_statement_items rsi/i,
+            () => send().then(() => null, error => error),
+            async () => {
+              concurrentStatement = await http('/payments/statements', {
+                type: 2, partyName: ref, partyId: fixture.customerId, recordIds: [ar.id],
+              }, { expect: 201 })
+            },
+          )
+          const [projection] = await q(
+            'SELECT p.total_amount AS actual, s.total_amount AS projected FROM payment_records p JOIN reconciliation_statements s ON s.id=? WHERE p.id=?',
+            [concurrentStatement.id, ar.id],
+          )
+          assert.equal(Number(projection.projected), Number(projection.actual), '第二批出库与并发月结必须保持一致')
+          assert.equal(collision?.code, 'PAYMENT_STATEMENT_CHANGED', collision?.message)
+          assert.equal(collision.status, 409)
+          assert.deepEqual(await shipmentFacts(), before, '月结冲突整笔回滚，保留已拣的容器和预占')
+        }
         const blocking=await pool.getConnection(),refund=await pool.getConnection()
         async function waitStockWaiters(count){const end=Date.now()+5000;while(Date.now()<end){const [r]=await q('SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS count FROM information_schema.innodb_trx b JOIN performance_schema.data_lock_waits w ON w.BLOCKING_ENGINE_TRANSACTION_ID=b.trx_id OR w.BLOCKING_ENGINE_TRANSACTION_ID IN (SELECT w0.REQUESTING_ENGINE_TRANSACTION_ID FROM performance_schema.data_lock_waits w0 WHERE w0.BLOCKING_ENGINE_TRANSACTION_ID=b.trx_id) WHERE b.trx_mysql_thread_id=?',[blocking.threadId]);if(Number(r.count)>=count)return;await new Promise(r=>setTimeout(r,20))}throw new Error('owned interleaving stock wait barrier timed out')}
-        const completeRefund=async()=>{try{await refund.beginTransaction();await refund.query('SELECT COUNT(*) FROM sale_commercial_refund_receipts');await rtSvc.putaway(refund,rt,{containerId:Number(c.id),locationId:fixture.locationId,requestKey:randomUUID(),userId:fixture.userId,pdaWarehouseId:fixture.warehouseId});await refund.commit()}catch(e){await refund.rollback();throw e}}
+        const completeRefund=async()=>{try{await refund.beginTransaction();await refund.query('SELECT COUNT(*) FROM sale_commercial_refund_receipts');await rtSvc.putaway(refund,rt,{containerId:Number(c.id),locationId:fixture.locationId,requestKey:crossedPutawayKey,userId:fixture.userId,pdaWarehouseId:fixture.warehouseId});await refund.commit()}catch(e){await refund.rollback();throw e}}
         let shipPromise,returnPromise
         try{await blocking.beginTransaction();await require('../backend/src/engine/containerEngine').lockStockDimension(blocking,fixture.products[0],fixture.warehouseId)
           if(first==='return'){returnPromise=completeRefund();await waitStockWaiters(1);shipPromise=send()}else{shipPromise=send();await waitStockWaiters(1);returnPromise=completeRefund()}
           await waitStockWaiters(2);await blocking.commit();const [shipped]=await Promise.all([shipPromise,returnPromise]);return shipped
         }finally{await blocking.rollback();await Promise.allSettled([shipPromise,returnPromise].filter(Boolean));blocking.release();refund.release()}
       }})
+      const putReceipts = await q('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [crossedPutawayKey])
+      assert.equal(putReceipts.length, 1, '失败后仍可按原键上架且只成功一次')
+      if (concurrentStatement) {
+        const [projection] = await q('SELECT total_amount, balance FROM reconciliation_statements WHERE id=?', [concurrentStatement.id])
+        assert.deepEqual([projection.total_amount, projection.balance].map(Number), [198, 198], '原键出库及退货完成后，月结单跟随应收净额')
+      }
       const [finalAR]=await q('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=?',[crossed.id]);assert.equal(Number(finalAR.total_amount),198,'later shipment net270 preserves frozen A hinge gross80/financial72 refund')
       const [refundEvidence]=await q('SELECT SUM(refund_amount) gross,SUM(financial_amount) financial FROM sale_commercial_refund_receipts WHERE order_id=?',[crossed.id]);assert.equal(Number(refundEvidence.gross),80);assert.equal(Number(refundEvidence.financial),72)
+      if (first === 'ship') {
+        const { checks } = require('../backend/scripts/audit-business-consistency.cjs')
+        const auditSql = checks.find(item => item.id === 'sale_receivable_projection').sql
+        const finding = async () => (await q(auditSql)).find(row => Number(row.id) === Number(crossed.id))
+        const verified = await finding()
+        const sources = await q('SELECT id, financial_amount FROM sale_commercial_refund_receipts WHERE order_id=? AND financial_amount>0', [crossed.id])
+        assert.ok(sources.length > 0)
+        const source = sources[0]
+        await q('UPDATE sale_commercial_refund_receipts SET financial_amount=financial_amount-0.01 WHERE id=?', [source.id])
+        try {
+          const broken = await finding()
+          assert.equal(broken?.review_reason, 'return_basis')
+          assert.equal(broken.expected_amount, null)
+          assert.equal(broken.projection_mismatch, null)
+        } finally {
+          await q('UPDATE sale_commercial_refund_receipts SET financial_amount=? WHERE id=?', [source.financial_amount, source.id])
+        }
+        await q('UPDATE payment_records SET total_amount=198.01,balance=198.01 WHERE type=2 AND order_id=?', [crossed.id])
+        try {
+          const changed = await finding()
+          console.log('套单出库并退货后只读核账', { healthy: verified?.expected_amount, drift: changed?.expected_amount,
+            discrepancy: changed?.projection_mismatch })
+          // 原数量乘单价的历史疑点必须保留，但不能将旧估算当作可直接回写的金额。
+          assert.ok(verified)
+          assert.equal(+verified.legacy_estimate, 190)
+          assert.equal(+verified.projection_mismatch, 0)
+          assert.equal(verified.review_reason, 'legacy_estimate_only')
+          assert.equal(+verified.expected_amount, 198)
+          assert.ok(changed)
+          assert.equal(+changed.projection_mismatch, 1)
+          assert.equal(+changed.expected_amount, 198)
+          assert.equal(+changed.recorded_amount, 198.01)
+          assert.equal(changed.review_reason, null)
+        } finally {
+          await q('UPDATE payment_records SET total_amount=198,balance=198 WHERE type=2 AND order_id=?', [crossed.id])
+        }
+      }
       const completed=await http(`/sale/${crossed.id}`,undefined,{method:'GET'});assert.equal(completed.totalAmount,300)
       const splitSources=(await sourceRead(crossed.orderNo)).items.filter(i=>i.productId===fixture.products[1])
       const sourceReturnBody={customerId:fixture.customerId,customerName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,saleOrderId:crossed.id,saleOrderNo:crossed.orderNo,commercialModel:'kit-v1',expectedRevision:1,operator:operator()}
@@ -811,6 +947,229 @@ async function main() {
     const [oldLedger]=await q("SELECT COUNT(*) count FROM stock_reservations WHERE ref_type='sale_order' AND ref_id=? AND status=1",[ordinaryCancelled.id]);assert.equal(Number(oldLedger.count),0)
     console.log('[PASS] ordinary HTTP create fixed unit/reserve/dispatch/actual test-PDA ship/source return/QA/putaway leaves cash AR0; unshipped cancel releases original reservation rule')
 
+    // 分批实发、对账、两次折让及部分退货使用同一条应收。金额凭据不把折让算作退货。
+    for (const kit of [true, false]) {
+      const productId = fixture.products[0]
+      const warehouseId = fixture.warehouseId
+      await supply(kit ? [[productId, 2], [fixture.products[1], 8]] : [[productId, 2]])
+      const sale = kit
+        ? await svc.create({ ...body, discountAmount: 30, commercialGroups: body.commercialGroups.slice(0, 2),
+          operator: operator(), requestKey: randomUUID() })
+        : await http('/sale', { customerId: fixture.customerId, customerName: ref, warehouseId, warehouseName: ref,
+          discountAmount: 0.02, items: [{ productId, productCode: ref + '-0', productName: ref, unit: '个', entryUnit: '个',
+            quantity: 2, unitPrice: 10, priceSource: 'manual' }] }, { expect: 201 })
+      fixture.sales.push(sale.id)
+      const detail = await http(`/sale/${sale.id}`, undefined, { method: 'GET' })
+      const items = (kit ? detail.physicalItems : detail.items).map(i => ({ id: i.id, warehouseId, qty: i.quantity }))
+      if (kit) {
+        await svc.reserveStock(sale.id, operator(), items, { commercialModel: 'kit-v1', expectedRevision: 1, requestKey: randomUUID() })
+        for (const group of detail.commercialGroups) {
+          await svc.ship(sale.id, operator(), { commercialModel: 'kit-v1', expectedRevision: 1,
+            groups: [{ groupId: group.id, qty: 1 }], requestKey: randomUUID() })
+        }
+      } else {
+        await http(`/sale/${sale.id}/reserve`, { items: items.map(item => ({ ...item, warehouseName: ref })) })
+        for (let n = 0; n < 2; n++) await http(`/sale/${sale.id}/ship`, { items: [{ id: items[0].id, qty: 1 }] })
+      }
+      const tasks = await q('SELECT id FROM warehouse_tasks WHERE sale_order_id=? ORDER BY id', [sale.id])
+      assert.equal(tasks.length, 2)
+      await actualShip(Number(tasks[0].id))
+      const [ar] = await q('SELECT id,total_amount FROM payment_records WHERE type=2 AND order_id=?', [sale.id])
+      assert.equal(Number(ar.total_amount), kit ? 90 : 9.99)
+      const statement = await http('/payments/statements', {
+        type: 2, partyId: fixture.customerId, partyName: ref, recordIds: [ar.id],
+      }, { expect: 201 })
+      for (const amount of [0.10, 0.20]) {
+        await http(`/payments/${ar.id}/adjustments`, { adjustType: 'discount', amount, reason: '分批折让' }, { expect: 201 })
+      }
+      const check = async expected => {
+        const [facts] = await q(
+          `SELECT p.total_amount, p.balance, s.total_amount AS billed, s.balance AS owed,
+              (SELECT SUM(amount) FROM payment_adjustments WHERE payment_record_id=p.id AND status=1) AS adjusted
+             FROM payment_records p JOIN reconciliation_statements s ON s.id=? WHERE p.id=?`, [statement.id, ar.id],
+        )
+        assert.deepEqual([facts.total_amount, facts.balance, facts.billed, facts.owed, facts.adjusted].map(Number),
+          [expected, expected, expected, expected, 0.30], '实发应收和月结单只扣一次折让')
+      }
+      await check(kit ? 89.70 : 9.69)
+      await actualShip(Number(tasks[1].id), { beforeShip: async send => {
+        const [discount] = await q('SELECT id,party_id FROM payment_adjustments WHERE payment_record_id=? ORDER BY id LIMIT 1', [ar.id])
+        assert.equal(Number(discount.party_id), Number(fixture.customerId))
+        const stockState = async () => ({
+          task: await q('SELECT status,shipped_at FROM warehouse_tasks WHERE id=?', [tasks[1].id]),
+          containers: await q('SELECT id,status,remaining_qty FROM inventory_containers WHERE product_id=? ORDER BY id', [productId]),
+          stock: await q('SELECT warehouse_id,quantity FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId]),
+        })
+        const initial = await stockState()
+        await q('UPDATE payment_adjustments SET party_id=? WHERE id=?', [Number(fixture.customerId) + 100, discount.id])
+        try {
+          await assert.rejects(send(), { status: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+          assert.deepEqual(await stockState(), initial)
+          await check(kit ? 89.70 : 9.69)
+        } finally {
+          await q('UPDATE payment_adjustments SET party_id=? WHERE id=?', [fixture.customerId, discount.id])
+        }
+        if (kit) {
+          // 仅在本隔离样本中制造一分旧差额，核实财务调整不能成为补发覆盖历史错误的理由。
+          await q('UPDATE payment_records SET total_amount=89.71, balance=89.71 WHERE id=?', [ar.id])
+          const open = () => q('SELECT status, shipped_at FROM warehouse_tasks WHERE id=?', [tasks[1].id])
+          const before = await open()
+          await assert.rejects(send(), { status: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+          assert.deepEqual(await open(), before)
+          const [still] = await q('SELECT total_amount FROM payment_records WHERE id=?', [ar.id])
+          assert.equal(Number(still.total_amount), 89.71)
+          await q('UPDATE payment_records SET total_amount=89.70, balance=89.70 WHERE id=?', [ar.id])
+        }
+        return send()
+      } })
+      await check(kit ? 269.70 : 19.68)
+      if (!kit) {
+        const source = await http(`/returns/sale/source-order?orderNo=${sale.orderNo}`, undefined, { method: 'GET' })
+        const item = source.items[0]
+        const saleReturn = await http('/returns/sale', {
+          customerId: fixture.customerId, customerName: ref, warehouseId, warehouseName: ref,
+          saleOrderId: sale.id, saleOrderNo: sale.orderNo, items: [{ sourceItemId: item.sourceItemId, productId,
+            productCode: item.productCode, productName: item.productName, unit: item.unit, quantity: 1, unitPrice: item.unitPrice }],
+        }, { expect: 201 })
+        const changeCustomer = id => q('UPDATE sale_returns SET customer_id=? WHERE id=?', [id, saleReturn.id])
+        const confirm = () => http(`/returns/sale/${saleReturn.id}/confirm`, {})
+        await changeCustomer(Number(fixture.customerId) + 100)
+        try {
+          await assert.rejects(confirm(), { status: 409, code: 'SALE_RETURN_SOURCE_INVALID' })
+          const [draft] = await q('SELECT status FROM sale_returns WHERE id=?', [saleReturn.id])
+          assert.equal(Number(draft.status), 1)
+        } finally { await changeCustomer(fixture.customerId) }
+        await q('UPDATE payment_records SET balance=19.67 WHERE id=?', [ar.id])
+        try {
+          const fault = await confirm().then(() => null, error => error)
+          const [draft] = await q('SELECT status FROM sale_returns WHERE id=?', [saleReturn.id])
+          console.log('销退预检余额差一分', fault?.code || '通过', '退单状态', Number(draft.status))
+          assert.equal(fault?.code, 'PAYMENT_BALANCE_REVIEW_REQUIRED', fault?.message)
+          assert.equal(fault.status, 409)
+          assert.equal(Number(draft.status), 1)
+        } finally { await q('UPDATE payment_records SET balance=19.68 WHERE id=?', [ar.id]) }
+        await confirm()
+        const returnTask = (await http(`/returns/sale/${saleReturn.id}`, undefined, { method: 'GET' })).task.id
+        await http(`/return-tasks/${returnTask}/receive`, { productId, packages: [{ qty: 1 }] }, { pda: true })
+        await http(`/return-tasks/${returnTask}/check`, { productId, passedQty: 1, rejectedQty: 0 }, { pda: true })
+        const [box] = await q("SELECT id FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? AND status=4", [returnTask])
+        const putKey = randomUUID()
+        const putaway = () => http(`/return-tasks/${returnTask}/putaway`,
+          { containerId: Number(box.id), locationId: fixture.locationId }, { pda: true, key: putKey })
+        const returnState = async () => ({
+          documents: await q('SELECT s.status,r.status AS task_status FROM sale_returns s JOIN return_tasks r ON r.return_id=s.id WHERE s.id=?', [saleReturn.id]),
+          container: await q('SELECT status,remaining_qty,location_id FROM inventory_containers WHERE id=?', [box.id]),
+          stock: await q('SELECT warehouse_id,quantity FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId]),
+          completed: await q('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [putKey]),
+        })
+        const initial = await returnState()
+        await changeCustomer(Number(fixture.customerId) + 100)
+        try {
+          await assert.rejects(putaway(), { status: 409, code: 'SALE_RETURN_SOURCE_INVALID' })
+          assert.deepEqual(await returnState(), initial)
+          await check(19.68)
+        } finally { await changeCustomer(fixture.customerId) }
+        // 两笔折让彼此一致但与原客户不符，不能只检查调整单之间是否一致。
+        await q('UPDATE payment_adjustments SET party_id=? WHERE payment_record_id=?', [Number(fixture.customerId) + 100, ar.id])
+        try {
+          await assert.rejects(putaway(), { status: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+          assert.deepEqual(await returnState(), initial)
+          await check(19.68)
+        } finally {
+          await q('UPDATE payment_adjustments SET party_id=? WHERE payment_record_id=?', [fixture.customerId, ar.id])
+        }
+        await putaway()
+        await check(9.69)
+        const accepted = await returnState()
+        await putaway()
+        assert.deepEqual(await returnState(), accepted)
+        await check(9.69)
+        const { audit } = require('../backend/scripts/audit-business-consistency.cjs')
+        const valueFor = async () => {
+          const session = await pool.getConnection()
+          try {
+            const { checks } = await audit(session)
+            assert.deepEqual(checks.filter(x => x.error), [])
+            const row = id => checks.find(x => x.id === id)?.samples.find(x => Number(x.id) === Number(sale.id))
+            return { legacy: row('sale_receivable_projection'), proof: row('ordinary_receivable_proof') }
+          } finally { session.release() }
+        }
+        const verified = await valueFor()
+        await q('UPDATE payment_records SET total_amount=9.70,balance=9.70 WHERE id=?', [ar.id])
+        try {
+          const changed = await valueFor()
+          console.log('普通单实发、折让、退货后的只读核账', { estimate: verified.legacy?.expected_amount,
+            healthy: verified.proof?.expected_amount, drift: changed.proof?.expected_amount })
+          assert.equal(verified.proof, undefined)
+          assert.equal(+verified.legacy.expected_amount, 9.98)
+          assert.equal(changed.proof?.projection_mismatch, 1)
+          assert.equal(+changed.proof.expected_amount, 9.69)
+          assert.equal(+changed.proof.recorded_amount, 9.70)
+        } finally {
+          await q('UPDATE payment_records SET total_amount=9.69,balance=9.69 WHERE id=?', [ar.id])
+        }
+        const [receipt] = await q('SELECT id,financial_amount FROM sale_ordinary_return_receipts WHERE order_id=?', [sale.id])
+        assert.equal(+receipt.financial_amount, 9.99)
+        await q('UPDATE sale_ordinary_return_receipts SET financial_amount=9.98 WHERE id=?', [receipt.id])
+        try {
+          const broken = (await valueFor()).proof
+          assert.equal(broken?.review_reason, 'return_basis')
+          assert.equal(broken.expected_amount, null)
+          assert.equal(broken.projection_mismatch, null)
+        } finally {
+          await q('UPDATE sale_ordinary_return_receipts SET financial_amount=? WHERE id=?', [receipt.financial_amount, receipt.id])
+        }
+      }
+    }
+
+    // 两份同配件的套装，一份在库，一份仍在采购途中。派单不可复用在库的那一份。
+    {
+      const warehouseId = fixture.warehouseId
+      const productId = await insert("INSERT INTO product_items(code,name,unit,sale_price_a,cost_price,allow_decimal_qty) VALUES (?,?,'个',20,10,0)",
+        [ref + '-' + fixture.products.length, ref + '-分批套件'])
+      fixture.products.push(productId)
+      const kit = await http('/kits', { code: ref + '-stage', name: ref + '-stage', referenceUnitPrice: 20,
+        components: [{ productId, baseQty: 1 }] }, { expect: 201 })
+      const next = await svc.create({ ...body, commercialGroups: [{ ...body.commercialGroups[0],
+        kitVersionId: kit.currentVersionId, quantity: 2 }], requestKey: randomUUID() })
+      fixture.sales.push(next.id)
+      const read = () => http('/sale/' + next.id, undefined, { method: 'GET' })
+      const initial = await read()
+      const identity = { commercialModel: 'kit-v1', expectedRevision: 1 }
+      await supply([[productId, 1]])
+      const putaway = await orderSupply([[productId, 1]])
+      await svc.reserveStock(next.id, operator(), [{ id: initial.physicalItems[0].id, warehouseId, qty: 2 }],
+        { ...identity, requestKey: randomUUID() })
+      const issue = requestKey => svc.ship(next.id, operator(), { ...identity, requestKey,
+        groups: [{ groupId: initial.commercialGroups[0].id, qty: 1 }] })
+      const firstKey = randomUUID(), secondKey = randomUUID()
+      const first = await issue(firstKey)
+      const state = async () => ({
+        tasks: (await read()).tasks.map(t => t.taskId),
+        items: await q('SELECT reserved_qty,dispatched_qty,shipped_qty FROM sale_order_items WHERE order_id=?', [next.id]),
+        groups: await q('SELECT task_id,quantity,active,confirmed_at FROM sale_dispatch_groups WHERE order_id=? ORDER BY id', [next.id]),
+        bindings: await q('SELECT id,qty FROM sale_order_expected_bindings WHERE sale_order_id=? AND released_at IS NULL', [next.id]),
+      })
+      const pending = await state()
+      assert.equal(pending.tasks.length, 1)
+      assert.equal(+pending.bindings[0].qty, 1)
+      assert.equal(+pending.items[0].dispatched_qty, 1)
+      await assert.rejects(issue(secondKey), error => error.status === 409 &&
+        error.code === 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT' && /现货不足/.test(error.message),
+        '套件预占两份但现货仅一份，先前任务尚未实发时不能再派')
+      assert.deepEqual(await state(), pending)
+      assert.deepEqual(await issue(firstKey), first)
+      await putaway()
+      const second = await issue(secondKey)
+      assert.deepEqual(await issue(secondKey), second)
+      const ready = await state()
+      assert.equal(ready.tasks.length, 2)
+      assert.equal(ready.groups.length, 2)
+      assert.equal(ready.bindings.length, 0)
+      assert.equal(+ready.items[0].dispatched_qty, 2)
+      assert.equal(+ready.items[0].shipped_qty, 0)
+      console.log('[PASS] 仅一份套件现货时重复派发被拒，上架后原请求键只追加一个任务')
+    }
     await verifyUnifiedEdit()
   } catch (error) {
     businessError = error

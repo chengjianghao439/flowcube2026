@@ -11,7 +11,7 @@ function positiveId(value) {
   return Number.isSafeInteger(id) && id > 0 ? id : null
 }
 
-async function assertTransferCreateResult(db, receipt, scopeWarehouseIds, { lock = false } = {}) {
+async function assertTransferCreateResult(db, receipt, scopeWarehouseIds, { lock = false, fromWarehouseId, toWarehouseId } = {}) {
   const id = positiveId(receipt?.resourceId)
   if (receipt?.resourceType !== 'transfer_order' || !id || positiveId(receipt?.data?.id) !== id) throw invalid()
   const [[order]] = await db.query(
@@ -22,6 +22,8 @@ async function assertTransferCreateResult(db, receipt, scopeWarehouseIds, { lock
     throw invalid()
   }
   assertTransferInScope(scopeWarehouseIds, order.from_warehouse_id, order.to_warehouse_id)
+  if (fromWarehouseId !== undefined && positiveId(fromWarehouseId) !== positiveId(order.from_warehouse_id)) throw invalid()
+  if (toWarehouseId !== undefined && positiveId(toWarehouseId) !== positiveId(order.to_warehouse_id)) throw invalid()
 }
 
 async function assertTransferCreateReceipt(db, receipt, scopeWarehouseIds, context = {}) {

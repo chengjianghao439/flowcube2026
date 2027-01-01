@@ -2,6 +2,8 @@ const { pool } = require('../../config/db')
 const { withTransaction } = require('../../utils/tx')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
+const { creditBalance, normalizeCreditLimit } = require('../../utils/creditAmounts')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { frozenAmountJoin, frozenAmountColumns, viewFrozenAmounts } = require('../sale/sale.frozen-amounts')
 const { normalizePagination } = require('../../utils/pagination')
@@ -81,12 +83,12 @@ async function findById(id) {
 }
 async function create({ name,contact,phone,email,address,remark,settlementType,paymentTermsDays,creditLimit }) {
   const profile = normalizePartyProfile({ name, contact, phone, address, remark }, '客户')
+  const limit = normalizeCreditLimit(creditLimit)
   const normalizedName = await ensureCustomerNameUnique(profile.name)
   const code = await generateMasterCode(pool, 'CUS', 'sale_customers')
   // 账期只有月结才有意义，normalizeTermsDays 会把其余结算方式强制归零
   const settle = normalizeSettlementType(settlementType)
   const terms = normalizeTermsDays(settle, paymentTermsDays)
-  const limit = creditLimit === null || creditLimit === undefined || creditLimit === '' ? null : Math.max(0, Number(creditLimit))
   const [r] = await pool.query('INSERT INTO sale_customers (code,name,contact,phone,email,address,remark,price_level,settlement_type,payment_terms_days,credit_limit) VALUES (?,?,?,?,?,?,?,?,?,?,?)',[code,normalizedName,profile.contact||null,profile.phone||null,email||null,profile.address||null,profile.remark||null,'A',settle,terms,limit])
   return { id:r.insertId, code }
 }
@@ -104,8 +106,7 @@ async function update(id,{name,contact,phone,email,address,remark,isActive,settl
     if (dup[0]) throw new AppError('客户名称已存在，请勿重复', 400)
     const settle = normalizeSettlementType(settlementType)
     const terms = normalizeTermsDays(settle, paymentTermsDays)
-    const newLimit = creditLimit === undefined ? before.creditLimit
-      : (creditLimit === null || creditLimit === '' ? null : Math.max(0, Number(creditLimit)))
+    const newLimit = creditLimit === undefined ? before.creditLimit : normalizeCreditLimit(creditLimit)
     await conn.query('UPDATE sale_customers SET name=?,contact=?,phone=?,email=?,address=?,remark=?,is_active=?,settlement_type=?,payment_terms_days=?,credit_limit=? WHERE id=? AND deleted_at IS NULL',[normalizedName,profile.contact||null,profile.phone||null,email||null,profile.address||null,profile.remark||null,isActive?1:0,settle,terms,newLimit,id])
     const changed = (before.creditLimit == null) !== (newLimit == null)
       || (before.creditLimit != null && newLimit != null && Number(before.creditLimit) !== Number(newLimit))
@@ -127,16 +128,18 @@ async function softDelete(id) {
 }
 /** 客户用信情况：额度 / 已用授信 / 可用 / 用信率（%）。creditLimit=null 表示未启用信控 */
 async function getCustomerCredit(id) {
-  const [[c]] = await pool.query('SELECT credit_limit FROM sale_customers WHERE id=? AND deleted_at IS NULL', [id])
-  if (!c) throw new AppError('客户不存在', 404)
-  const creditLimit = c.credit_limit != null ? Number(c.credit_limit) : null
-  const used = await getCustomerCreditUsed(pool, id)
-  return {
-    creditLimit,
-    used,
-    available: creditLimit != null ? Math.max(0, creditLimit - used) : null,
-    usageRate: creditLimit != null && creditLimit > 0 ? Math.round((used / creditLimit) * 1000) / 10 : null,
-  }
+  return withReadSnapshot(pool, async conn => {
+    const [[c]] = await conn.query('SELECT credit_limit FROM sale_customers WHERE id=? AND deleted_at IS NULL', [id])
+    if (!c) throw new AppError('客户不存在', 404)
+    const creditLimit = c.credit_limit != null ? Number(c.credit_limit) : null
+    const used = await getCustomerCreditUsed(conn, id)
+    return {
+      creditLimit,
+      used,
+      available: creditLimit != null ? creditBalance(used, 0, creditLimit).available : null,
+      usageRate: creditLimit != null && creditLimit > 0 ? Math.round((used / creditLimit) * 1000) / 10 : null,
+    }
+  })
 }
 
 async function getPerformance(id, scopeWarehouseIds = null) {

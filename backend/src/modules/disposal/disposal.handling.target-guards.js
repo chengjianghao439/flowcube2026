@@ -72,6 +72,6 @@ async function saleShipContext(conn, head, task, link) {
     || picked + quantity(item.shipped_qty) > quantity(item.quantity, true)
     || item.unit_price == null || !Number.isFinite(Number(item.unit_price)) || Number(item.unit_price) < 0) throw invalid()
   // totalAmount retains the original whole-SO event meaning, not this task's subtotal.
-  return { warehouseId: Number(task.warehouse_id), totalAmount: Number(head.total_amount), items: [{ productId: Number(item.product_id), productName: item.product_name, quantity: picked / 100, unitPrice: Number(item.unit_price) }] }
+  return { warehouseId: Number(task.warehouse_id), totalAmount: Number(head.total_amount), items: [{ taskItemId: Number(taskItem.id), productId: Number(item.product_id), productName: item.product_name, quantity: picked / 100, unitPrice: Number(item.unit_price) }] }
 }
 module.exports = { readLink, assertEditable, assertSaleItems, assertWarehouse, assertDeleteClosed, saleShipContext }

@@ -278,13 +278,13 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
     let resolvedPurchaseOrderId = purchaseOrderId || null
     let sourceOrder = null
     if (!resolvedPurchaseOrderId && purchaseOrderNo) {
-      const [[row]] = await conn.query('SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis FROM purchase_orders WHERE order_no=? AND deleted_at IS NULL FOR UPDATE', [purchaseOrderNo])
+      const [[row]] = await conn.query('SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis, cash_basis IS NOT NULL AS has_cash_basis FROM purchase_orders WHERE order_no=? AND deleted_at IS NULL FOR UPDATE', [purchaseOrderNo])
       if (!row) throw new AppError('关联采购单不存在', 404)
       sourceOrder = row
       resolvedPurchaseOrderId = Number(row.id)
     } else if (resolvedPurchaseOrderId) {
       const [rows] = await conn.query(
-        'SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis FROM purchase_orders WHERE id=? AND deleted_at IS NULL FOR UPDATE',
+        'SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis, cash_basis IS NOT NULL AS has_cash_basis FROM purchase_orders WHERE id=? AND deleted_at IS NULL FOR UPDATE',
         [resolvedPurchaseOrderId],
       )
       if (!rows[0]) throw new AppError('关联采购单不存在', 404)
@@ -319,7 +319,7 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
     let quote = null
     let cashBasis = null
     if (sourceOrder) {
-      cashBasis = sourceOrder.cash_basis || purchaseCash.legacyBasis(sourceOrder,sourceItems)
+      cashBasis = purchaseCash.basisForExecution(sourceOrder, sourceItems)
       const [priorRows] = await conn.query('SELECT * FROM purchase_returns WHERE purchase_order_id=? AND deleted_at IS NULL AND status<>4 ORDER BY id', [sourceOrder.id])
       const [priorItems] = await conn.query('SELECT pri.* FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id=pri.return_id WHERE pr.purchase_order_id=? AND pr.deleted_at IS NULL AND pr.status<>4 ORDER BY pri.return_id,pri.id', [sourceOrder.id])
       const active = priorRows.map(row => {
@@ -330,12 +330,14 @@ async function createPR({ supplierId, supplierName, warehouseId, warehouseName, 
         const [audited] = await conn.query('SELECT iti.purchase_item_id AS id, SUM(iti.putaway_qty) AS quantity FROM inbound_task_items iti JOIN inbound_tasks it ON it.id=iti.task_id WHERE iti.purchase_order_id=? AND it.deleted_at IS NULL AND it.status<>5 AND it.audit_status=1 GROUP BY iti.purchase_item_id ORDER BY iti.purchase_item_id',[sourceOrder.id])
         const executed = active.filter(f => Number(priorRows.find(r => Number(r.id) === f.returnId).status) === 3)
         const projection = purchaseCash.payableProjection(cashBasis,audited,executed)
-        const [accounts] = await conn.query('SELECT id,total_amount,paid_amount,balance FROM payment_records WHERE type=1 AND order_id=? ORDER BY id',[sourceOrder.id])
-        if (accounts.length>1 || !accounts.length && cash.storedCashCents(projection.payable)>0n) purchaseCash.review('旧应付缺失或不唯一')
-        if (accounts.length) {
-          const a=accounts[0],total=cash.storedCashCents(a.total_amount,'旧应付总额'),paid=cash.storedCashCents(a.paid_amount,'旧已付款'),balance=cash.storedCashCents(a.balance,'旧应付余额')
-          if (total!==cash.storedCashCents(projection.payable)||paid<0n||balance!==(total>paid?total-paid:0n)) purchaseCash.review('旧应付与准确已审/已退整价分事实不闭合')
-        }
+        // 这里是 READ COMMITTED。账款和调整一次读取，防止把一次调账前后的事实拼到一起。
+        const [accounts] = await conn.query(
+          `SELECT p.id,p.order_no,p.party_id,p.total_amount,p.paid_amount,p.balance,
+                  a.id adjustment_id,a.amount,a.party_type,a.party_id adjustment_party_id,a.status adjustment_status
+             FROM payment_records p LEFT JOIN payment_adjustments a ON a.payment_record_id=p.id
+            WHERE p.type=1 AND p.order_id=? ORDER BY p.id,a.id`, [sourceOrder.id],
+        )
+        purchaseCash.assertLegacyPayable(sourceOrder, projection, accounts)
       }
       quote = purchaseCash.reserveReturn(cashBasis, sourceItems.map(i => ({ id: Number(i.id), quantity: String(i.received_qty) })), active, folded)
       if (!sourceOrder.cash_basis) quote.proof.legacyBasis = cashBasis
@@ -392,8 +394,7 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
     const rule = assertStatusAction('purchaseReturn', 'confirm', retRow.status)
     if (lockedReturn.po) await readPurchaseReturnSources(conn, lockedReturn.po.id)
     await provePurchaseReturnCash(conn,lockedReturn)
-    // 负余额前置拦截：已付供应商金额 > 退货冲减后应付总额时，不让退货单走到出库末端才抛 409
-    // 回滚、卡在中间态。采购退货全额出库，预判额与末端冲减额一致；末端 FOR UPDATE 仍兜底。
+    // 按计划出库额核对原账，允许形成信用余额，最终冲账以出库时锁定的应付为准。
     if (retRow.purchase_order_id) {
       await assertReturnPaymentHeadroom(conn, {
         recordType: 1,
@@ -443,7 +444,7 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
           includeExpected: false,
         })
       } catch (err) {
-        if (err && err.status === 400 && !err.code && /可用库存不足/.test(String(err.message || ''))) {
+        if (err?.statusCode === 400 && err.code === 'RESERVATION_STOCK_SHORTAGE') {
           throw new AppError(err.message, 409, 'PURCHASE_RETURN_STOCK_INSUFFICIENT')
         }
         throw err

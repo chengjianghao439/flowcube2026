@@ -30,6 +30,7 @@ function loadBuildDiffSnapshot(name = 'buildDiffSnapshot') {
     '../../constants/warehouseTaskStatus': { WT_STATUS_ACTIVE: [1, 2, 3, 4, 5, 6] },
     '../../constants/saleOrderStatus': { SALE_STATUS: { PICKING: 3 } },
     './sale.shipping-quantity': { normalizeFixedSaleItems: stub, originalSaleItems: stub },
+    './sale.reservation-ledger': require('../backend/src/modules/sale/sale.reservation-ledger'),
     './sale.contracts': { assertDiscountWithinTotal: stub },
     './sale.edit-baseline': { assertEditBaseline: stub },
     './sale.events': { appendSaleEvent: stub },

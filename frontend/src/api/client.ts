@@ -5,6 +5,7 @@ import type { AxiosError, AxiosRequestConfig, AxiosResponse, InternalAxiosReques
 import { Capacitor } from '@capacitor/core'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 import { useAuthStore } from '@/store/authStore'
+import { getOperatorAccessRevision } from '@/lib/operatorAccess'
 import { useCompanyStore } from '@/store/companyStore'
 import { isAccountingRequest } from '@/lib/companyScope'
 import { toast } from '@/lib/toast'
@@ -192,6 +193,8 @@ declare module 'axios' {
      * `paged`：调用方自己按 page/offset 翻页，要求原样透传 page/pageSize（不取齐）。
      */
     listMode?: 'summary' | 'paged'
+    /** 自动取齐时首批显式申请的条数，续批仍服从服务端实际批大小。 */
+    listBatchSize?: 200 | 500
     skipGlobalError?: boolean
     /** 表单已在原处提示的特定 409 业务码。保留错误返回及其他全局提示。 */
     inlineConflictCode?: string
@@ -203,6 +206,8 @@ declare module 'axios' {
     _companyScopeId?: number
     /** 首次派发的登录会话；正常令牌轮换不改变归属。禁止持久化。 */
     _authSessionGeneration?: number
+    /** 仅由需固定原权限的业务显式传入，正常续票不变。 */
+    _operatorAccessRevision?: number
     _apiBaseRevision?: number
     /** PDA 作业与换票均绑定原设备代次。 */
     _pdaBindingGeneration?: number
@@ -217,6 +222,9 @@ function assertCurrentAuthSession(config?: AxiosRequestConfig): void {
   }
   if (config?._authSessionGeneration != null && config._authSessionGeneration !== useAuthStore.getState().sessionGeneration) {
     throw new axios.CanceledError('登录状态已变化，请重新操作')
+  }
+  if (config?._operatorAccessRevision != null && config._operatorAccessRevision !== getOperatorAccessRevision()) {
+    throw new axios.CanceledError('操作权限已变化，请重新核对')
   }
 }
 
@@ -593,7 +601,7 @@ export const payloadClient = {
     const [path, query = ''] = url.split('?')
     const queryParams = new URLSearchParams(query)
     const params = config?.params instanceof URLSearchParams ? Object.fromEntries(config.params) : { ...config?.params }
-    const hasBatchParams = 'page' in params || 'pageSize' in params || queryParams.has('page') || queryParams.has('pageSize')
+    const hasBatchParams = config?.listBatchSize != null || 'page' in params || 'pageSize' in params || queryParams.has('page') || queryParams.has('pageSize')
     delete params.page; delete params.pageSize
     queryParams.delete('page'); queryParams.delete('pageSize')
     const encodedQuery = queryParams.toString()
@@ -602,7 +610,7 @@ export const payloadClient = {
       const response = await apiClient.get<T>(requestUrl, {
         ...fixedConfig,
         ...(page > 1 ? { _erpApiFallbackTried: true } : {}),
-        params: { ...params, ...(snapshotId ? { snapshotId } : {}), ...(hasBatchParams || page > 1 ? { page, pageSize: pageSize ?? 200 } : {}) },
+        params: { ...params, ...(snapshotId ? { snapshotId } : {}), ...(hasBatchParams || page > 1 ? { page, pageSize: pageSize ?? config?.listBatchSize ?? 200 } : {}) },
       })
       fixedConfig._apiBaseRevision = response.config._apiBaseRevision
       return unwrapPayload(response)

@@ -32,3 +32,16 @@ test('overreceive cannot reprice old committed return quotes or spend an exhaust
 test('overreceive with unprovable original price budget fails closed and negative pool never clamps',()=>{const basis=b();basis.items[0].amount='0.99';basis.gross='0.99';assert.throws(()=>m.cashTarget(basis,received(4)),e=>e.statusCode===409);assert.throws(()=>m.reserveReturn(b(),received(1),[{returnId:1,credit:'.34',items:[{purchaseItemId:1,quantity:1}]}],item(1)),e=>e.statusCode===409)})
 
 test('individual negative credit cannot be hidden by another positive fact',()=>{const basis=b(),negative={returnId:1,credit:'-0.01',items:[{purchaseItemId:1,quantity:1}]},positive={returnId:2,credit:'0.34',items:[{purchaseItemId:1,quantity:1}]};assert.throws(()=>m.reserveReturn(basis,received(3),[negative,positive],item(1)),e=>e.statusCode===409);assert.throws(()=>m.payableProjection(basis,received(3),[negative,positive]),e=>e.statusCode===409)})
+
+test('应付收货和退货凭据的空行均提示业务复核，不能用缺行凭据续冲', () => {
+  const basis = b()
+  const projection = m.payableProjection(basis, received(2), [])
+  for (const bad of [
+    { ...projection, auditedReceived: [null] },
+    { ...projection, executedReturns: [null] },
+    { ...projection, executedReturns: [{ returnId: 14, credit: '0.00', items: [null] }] },
+  ]) {
+    assert.throws(() => m.validateProjection(basis, bad, projection.payable),
+      { code: 'PURCHASE_CASH_BASIS_REQUIRED', statusCode: 409 })
+  }
+})

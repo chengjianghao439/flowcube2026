@@ -11,6 +11,7 @@ const { createRequire } = require('node:module')
 const { configureTestEnvironment, validateTestEnvironment } = require('./helpers/testEnvironment')
 configureTestEnvironment()
 const mysql = require('../backend/node_modules/mysql2/promise')
+const creditPrecision = require('./helpers/credit-precision')
 const { runMigrations, executeMigrationStatements } = require('../backend/src/database/migrate')
 const approved = require('./fixtures/qa-roles-approved-20261021.json').roles
 const root = path.resolve(__dirname, '..')
@@ -67,6 +68,7 @@ async function projection(conn) {
 test('真实新库CLI走001—295及新SQL后正常执行严格296，核对既有角色及新增复核员；重跑不改库', async () => schema(async ({ conn, name }) => {
   const result = await cli(name)
   assert.match(result.stdout, /新库初始化完成/)
+  await creditPrecision.assertShape(conn, 4)
   const templates = printModule('modules/print-templates/print-templates.service.js', conn)
   const list = await templates.findAll()
   assert.equal(list.some(item => item.type === 4), false)
@@ -541,4 +543,16 @@ test('真实SQL逐条执行同一工作单元，诊断/SQL错误立即停止、�
   await conn.rollback()
   assert.deepEqual((await query('SELECT n FROM sequence_probe ORDER BY n'))[0].map(r => r.n), [1, 2])
   assert.deepEqual((await query('SELECT filename FROM db_migrations'))[0].map(r => r.filename), ['success.sql'])
+}))
+
+test('365 升级至 366 保留历史额度、其它审批、索引和默认值，重跑不重建', async () => schema(async ({ conn }) => {
+  await runMigrations({ through: '295_role_duties_approval.sql', connection: conn })
+  await executeMigrationStatements(conn, bootstrapSql, 'bootstrap/new-install-role-defaults.sql')
+  await runMigrations({ through: '365_retention_time_indexes.sql', connection: conn })
+  await creditPrecision.seedOldCredit(conn)
+  await creditPrecision.verifyCreditUpgrade(conn)
+}))
+
+test('366 检查两张表后再修改，异常列形状停止，半程重跑不改已有值', async () => schema(async ({ conn }) => {
+  await creditPrecision.verifyCreditStop(conn)
 }))

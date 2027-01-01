@@ -12,6 +12,54 @@ const express = require('../backend/node_modules/express')
 const { PERMISSIONS } = require('../backend/src/constants/permissions')
 const { WT_STATUS } = require('../backend/src/constants/warehouseTaskStatus')
 const tables = { warehouses: 'inventory_warehouses', locations: 'warehouse_locations', racks: 'warehouse_racks', 'sorting-bins': 'sorting_bins' }
+async function checkMasterIds({ check, req, create, denied, reader, locBody, rackBody, locB }) {
+  const { warehouseId } = locBody
+  // 用两条没有引用的专属记录覆盖写入，前缀误匹配即使发生也不会影响主流程样本。
+  const extraRack = { ...rackBody, code: rackBody.code + 'I', warehouseId: String(warehouseId) }
+  const extraLoc = { ...locBody, position: '89', warehouseId: String(warehouseId) }
+  for (const [mod, body] of [['racks', extraRack], ['locations', extraLoc]]) {
+    const row = await create(mod, body)
+    assert.ok(row?.id)
+    const exported = await req('export', '/' + mod + '?warehouseId=' + warehouseId + '&keyword=' + encodeURIComponent(row.code))
+    check(mod, '有效导出只含所选记录', exported.codes, [row.code])
+    check(mod, '导出拒绝错误仓库', (await req('export', '/' + mod + '?warehouseId=' + warehouseId + 'abc')).status, 400)
+    check(mod, '导出拒绝重复区域', (await req('export', '/' + mod + '?zone=A&zone=B')).status, 400)
+    const suffix = '/' + row.id + 'suffix'
+    for (const value of [suffix, '/' + row.id + '.1', '/0', '/9007199254740992']) {
+      const r = await req(mod, value)
+      check(mod, '详情拒绝非规范编号 ' + value, [r.status, r.code], [400, 'INVALID_ID'])
+    }
+    check(mod, '先校验查看权限', (await req(mod, suffix, 'GET', undefined, denied)).status, 403)
+    check(mod, '先校验维护权限', (await req(mod, suffix, 'PUT', body, reader)).status, 403)
+    for (const [method, path, command] of [
+      ['POST', suffix + '/print-label', {}], ['PUT', suffix, { ...body, name: '不能改成这里' }], ['DELETE', suffix],
+    ]) {
+      const r = await req(mod, path, method, command)
+      check(mod, method + ' 不接受带后缀的编号', [r.status, r.code], [400, 'INVALID_ID'])
+    }
+    const after = await req(mod, '/' + row.id)
+    check(mod, '无效操作未改变原记录', [after.status, after.data?.name], [200, row.name])
+    for (const query of ['warehouseId=', 'warehouseId=bad', 'warehouseId=' + warehouseId + 'e0',
+      'warehouseId=' + warehouseId + '&warehouseId=1', 'warehouseId[]=' + warehouseId,
+      'zone=A&zone=B', 'keyword=A&keyword=B']) {
+      check(mod, '拒绝含糊筛选 ' + query, (await req(mod, '?' + query)).status, 400)
+    }
+  }
+  for (const field of ['rackId', 'productId', 'locationId', 'warehouseId']) {
+    const r = await req('racks', '/bindings?' + field + '=1&' + field + '=2')
+    check('racks', '绑定单值 ' + field, [r.status, r.code], [400, 'INVALID_ID'])
+  }
+  for (const path of ['/active?warehouseId=abc', '/bindings/resolve-target?code=R&code=H']) {
+    check('racks', '拒绝错误参数 ' + path, (await req('racks', path)).status, 400)
+  }
+  for (const path of ['/by-warehouse/' + warehouseId + 'e0', '/code/' + locB.barcode + '?warehouseId=bad', '?status=3', '?status=1&status=2']) {
+    check('locations', '拒绝错误参数 ' + path, (await req('locations', path)).status, 400)
+  }
+  check('locations', '仓库必须为单值', (await req('locations', '', 'POST', { ...locBody, position: '91', warehouseId: [warehouseId] })).status, 400)
+  check('racks', '仓库不接受指数', (await req('racks', '', 'POST', { ...rackBody, code: rackBody.code + 'J', warehouseId: warehouseId + 'e0' })).status, 400)
+  check('racks', '区域必须为单值', (await req('racks', '', 'POST', { ...rackBody, code: rackBody.code + 'K', areaId: [rackBody.areaId] })).status, 400)
+}
+
 async function main() {
   const mark = `WM${randomBytes(4).toString('hex')}`, owned = new Map(), counts = {}, failures = []
   const releaseKey = `${mark}-release`
@@ -36,6 +84,18 @@ async function main() {
       await insert('sys_roles', { id, code: `${mark}R${index}`, name: mark, is_system: 0 })
       users.push(await insert('sys_users', { username: `${mark}U${index}`, password: 'fixture-no-password-login', real_name: mark, role_id: id, role_name: mark }))
       if (index === 2) continue
+      if (index === 1) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, PERMISSIONS.REPORT_VIEW])
+      if (index === 0) {
+        for (const permission of [PERMISSIONS.RACK_PRINT_LABEL, PERMISSIONS.INVENTORY_VIEW,
+          PERMISSIONS.INVENTORY_TRACE_VIEW, PERMISSIONS.REPORT_VIEW, PERMISSIONS.INVENTORY_ADJUST,
+          PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW,
+          PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.TRANSFER_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_VIEW,
+          PERMISSIONS.LOGISTICS_VIEW, PERMISSIONS.INVENTORY_DISPOSAL_VIEW, PERMISSIONS.STOCKCHECK_ABC_VIEW,
+          PERMISSIONS.SALE_CREDIT_OVERRIDE_VIEW, PERMISSIONS.PICKING_WAVE_VIEW,
+          PERMISSIONS.STOCKCHECK_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW]) {
+          await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, permission])
+        }
+      }
       for (const prefix of ['WAREHOUSE', 'LOCATION', 'RACK', 'SORTING_BIN']) {
         const actions = index === 1 ? ['VIEW'] : prefix === 'SORTING_BIN' ? ['VIEW', 'MANAGE'] : ['VIEW', 'CREATE', 'UPDATE', 'DELETE']
         for (const action of actions) await pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES (?,?)', [id, PERMISSIONS[`${prefix}_${action}`]])
@@ -44,13 +104,34 @@ async function main() {
     ;[actor, reader, denied, scoped] = users
     const app = express(); app.use(express.json())
     for (const mod of Object.keys(tables)) app.use(`/api/${mod}`, require(`../backend/src/modules/${mod}/${mod}.routes`))
+    app.use('/api/inventory', require('../backend/src/modules/inventory/inventory.routes'))
+    app.use('/api/reports', require('../backend/src/modules/reports/reports.routes'))
+    app.use('/api/reports', require('../backend/src/modules/reports/reports.trade.routes'))
+    app.use('/api/export', require('../backend/src/modules/export/export.routes'))
     app.use(require('../backend/src/middleware/errorHandler'))
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
-    const req = async (mod, path='', method='GET', body, user=actor, requestKey) => {
+    const req = async (mod, path='', method='GET', body, user=actor, requestKey, deviceSession) => {
       const headers = { 'Content-Type': 'application/json' }
+      if (deviceSession !== undefined) headers['X-Client'] = 'pda'
+      if (deviceSession) headers['X-PDA-Session'] = deviceSession
       if (requestKey) headers['X-Request-Key'] = requestKey
       if (user) headers.Authorization = `Bearer ${await issueFixtureAccessToken(pool, user, { expiresIn: '10m' })}`
       const r = await fetch(`http://127.0.0.1:${server.address().port}/api/${mod}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
+      if (mod === 'export' && r.ok) {
+        const book = new (require('../backend/node_modules/exceljs').Workbook)()
+        await book.xlsx.load(Buffer.from(await r.arrayBuffer()))
+        const sheet = book.worksheets[0]
+        const column = name => sheet.columns.find(c => c.values[1] === name)?.values.slice(2)
+        return { status: r.status, codes: column('编码'), names: column('名称'), warehouses: column('仓库'),
+          counts: column('在库条码数'), capacities: column('容量'), productCodes: column('商品编码'),
+          quantities: column('库存数量')?.map(Number), changes: column('变动数量')?.map(Number),
+          times: column('时间'), units: column('单位'), logTypes: column('类型'), prices: column('单价'),
+          signedRaw: column('变动数量'), beforeQty: column('变动前'), afterQty: column('变动后'),
+          productNames: column('商品名称'),
+          statementOrders: column('关联单号'), statementBalances: column('余额')?.map(Number),
+          stockNumbers: column('库存数量'), costs: column('成本单价'), stockValues: column('库存价值'),
+          costSources: column('成本来源'), valuationNotes: column('估值说明') }
+      }
       const payload = await r.json()
       if (method === 'POST' && path === '' && payload.data?.id) remember(tables[mod], payload.data.id)
       if (mod === 'racks' && path === '/areas' && method === 'POST' && payload.data?.id) remember('warehouse_areas', payload.data.id)
@@ -153,6 +234,39 @@ async function main() {
     const container=await insert('inventory_containers',{barcode:mark,product_id:product,warehouse_id:whA.id,location_id:locA.id,remaining_qty:1,status:1})
     await expect('locations','真实容器引用禁止删除',`/${locA.id}`,'DELETE',undefined,409)
     await expect('racks','真实库位绑定禁止删除',`/${rackA.id}`,'DELETE',undefined,400)
+    const lookup = '/query-by-product?'
+    const scope = 'warehouseId=' + whA.id
+    for (const query of ['productId=' + product + 'e0', 'keyword=' + mark + '&warehouseId=bad',
+      'keyword=' + mark + '&' + scope + '&' + scope, 'productId[]=' + product + '&keyword=' + mark,
+      'keyword=a&keyword=b', 'keyword=x&productId=' + product, 'productId=' + product + '&page=2.4',
+      'productId=' + product + '&pageSize=0', 'productId=' + product + '&page=1&page=2',
+      'keyword=' + mark + '&page=2', 'keyword=' + mark + '&pageSize=201',
+      'productId=' + product + '&pageSize=2&page=9007199254740991']) {
+      check('inventory', '找货拒绝无效筛选 ' + query, (await req('inventory', lookup + query)).status, 400)
+    }
+    const group = (await req('inventory', lookup + 'productId=' + product + '&page=1&pageSize=12&' + scope)).data
+    check('inventory', '指定商品只查当前仓的容器', [group?.containerPage, group?.totalQty, group?.containers?.[0]?.containerId],
+      [{ page: 1, pageSize: 12, total: 1 }, 1, container])
+    check('inventory', '无库存查看权限不能找货', (await req('inventory', lookup + 'keyword=' + mark, 'GET', undefined, reader)).status, 403)
+    for (const [name, expected] of [['location', 'LOCATION_NOT_FOUND'], ['rack', 'RACK_OR_LOCATION_NOT_FOUND']]) {
+      const miss = await req('inventory', '/query-by-' + name + '?code=' + encodeURIComponent('N' + mark))
+      check('inventory', name + '仅不存在时允许继续识别', [miss.status, miss.code], [404, expected])
+    }
+    check('inventory', '同码货架必须明确目标仓或扫描唯一条码',
+      (await req('inventory', '/query-by-rack?code=' + encodeURIComponent(rackBody.code))).status, 400)
+    for (const [name, key, value] of [['barcode', 'barcode', mark], ['rack', 'code', rackA.barcode], ['location', 'code', locA.code]]) {
+      const route = '/query-by-' + name + '?' + key + '=' + encodeURIComponent(value)
+      for (const extra of ['&' + key + '=x', '&' + key + '[]=x']) {
+        const repeated = await req('inventory', route + extra)
+        check('inventory', name + '拒绝重复条码 ' + extra, [repeated.status, repeated.code], [400, 'INVALID_FILTER'])
+      }
+      if (name !== 'barcode') {
+        check('inventory', name + '拒绝错误页码', (await req('inventory', route + '&page=bad')).status, 400)
+        const current = await req('inventory', route + '&page=1&pageSize=1')
+        check('inventory', name + '明细分页和总量', [current.status, current.data?.containerPage, current.data?.summary?.totalQty],
+          [200, { page: 1, pageSize: 1, total: 1 }, 1])
+      }
+    }
     const inventoryHint=await expect('racks','商品实际在库提示','/scan-hint','POST',{warehouseId:whA.id,rackCode:rackBody.code,scanRaw:`P${product}`},200)
     check('racks','在库提示语义',inventoryHint?.kind,'binding')
     await pool.query('DELETE FROM inventory_containers WHERE id=?',[container])
@@ -213,6 +327,13 @@ async function main() {
       if(mod!=='sorting-bins')await expect(mod,'删除后详情404',`/${id}`,'GET',undefined,404)
     }
     await expect('warehouses','删除后详情404',`/${guardWh.id}`,'GET',undefined,404)
+    await checkMasterIds({ check, req, create, denied, reader, locBody, rackBody, locB })
+    await require('./helpers/warehouseMasterDevices')({
+      actor, areaA, areaB, check, create, locBody, mark, pool, rackBody, remember, req, whA, whB, warehouseName: whBody.name,
+    })
+    await require('./helpers/inventoryDeviceScope')({ actor, reader, roleId: roles[0], check, insert, mark, pool, remember, req })
+    await require('./helpers/locationDetails')({ check, create, insert, mark, pool, req, whA, whB })
+    await require('./helpers/warehouseMasterCounts')({ check, create, insert, mark, pool, product, reader, remember, req, whA, whB })
     for(const mod of ['warehouses','locations','racks']){
       check(mod,'分页上限',(await req(mod,'?pageSize=999999')).data.pagination.pageSize,500)
       check(mod,'筛选参数化',(await req(mod,`?keyword=${encodeURIComponent("' OR 1=1 --")}`)).data.pagination.total,0)
@@ -227,8 +348,9 @@ async function main() {
         const [[row]] = await pool.query('SELECT COUNT(*) n FROM operation_requests WHERE ' + where, params)
         assert.equal(Number(row.n), 0, 'cleanup sorting bin receipt')
       }
-      for(const [table,col,values] of [['auth_audit_logs','user_id',ids('sys_users')],['user_warehouse_scope','user_id',ids('sys_users')],['sys_role_permissions','role_id',ids('sys_roles')]])if(values.length){await pool.query(`DELETE FROM ${table} WHERE ${col} IN (?)`,[values]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE ${col} IN (?)`,[values]);assert.equal(Number(r.n),0)}
-      for(const table of ['warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','warehouse_areas','product_items','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
+      for(const [table,col,values] of [['pda_device_sessions','device_id',ids('pda_devices')],['auth_audit_logs','user_id',ids('sys_users')],['user_warehouse_scope','user_id',ids('sys_users')],['sys_role_permissions','role_id',ids('sys_roles')]])if(values.length){await pool.query(`DELETE FROM ${table} WHERE ${col} IN (?)`,[values]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE ${col} IN (?)`,[values]);assert.equal(Number(r.n),0)}
+      for(const table of ['payment_records','sale_order_items','sale_orders','purchase_orders','sale_customers','supply_suppliers',
+        'pda_devices','warehouse_task_items','warehouse_tasks','sorting_bins','inventory_containers','stock_reservations','inventory_stock','inventory_logs','warehouse_locations','warehouse_racks','warehouse_areas','product_items','product_categories','inventory_warehouses','sys_users','sys_roles'])if(ids(table).length){await pool.query(`DELETE FROM ${table} WHERE id IN (?)`,[ids(table)]);const [[r]]=await pool.query(`SELECT COUNT(*) n FROM ${table} WHERE id IN (?)`,[ids(table)]);assert.equal(Number(r.n),0,`cleanup ${table}`)}
       console.log('[warehouse-masterdata] cleanup verified: all owned IDs removed; no whole-table delete; sequences preserved')
     } finally {try { await cleanupFixtureSessionFamilies(pool) } finally { await pool.end() }}
   }

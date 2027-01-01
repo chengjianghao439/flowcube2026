@@ -14,6 +14,7 @@
  * 依赖真实 MySQL（与其它 smoke 一致），用全新商品实例保证现货=0，测完清理。
  */
 
+const { interleave } = require('./helpers/interleaved-read')
 const { randomUUID } = require('node:crypto')
 
 const {
@@ -104,7 +105,19 @@ async function main() {
       previewWh && Number(previewWh.physicalAvailable) === 0 && Number(previewWh.expectedAvailable) === 5 && Number(previewWh.available) === 5 && /^\d{4}-\d{2}-\d{2}$/.test(previewWh.earliestExpectedDate || ''),
       JSON.stringify(previewWh))
     const json = { expectedReserveFingerprint, items: [{ id: itemId, warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, qty: 5 }] }
-    const rv = await http.post(reservePath, { token, headers, json })
+    // 第二条连接在预览已读明细、尚未计算可用量时提交真实占库。
+    let rv
+    const during = await interleave(/FROM sale_order_items\b[^;]*\bWHERE\s+(?:i\.)?order_id\s*=\s*\?\s+ORDER BY\s+(?:i\.)?id/i,
+      () => http.get('/api/sale/' + saleId + '/reserve-preview', { token }),
+      async () => { rv = await http.post(reservePath, { token, headers, json }) })
+    const same = during.data?.data
+    const duringItem = same?.items?.find(i => Number(i.itemId) === itemId)
+    const duringWh = duringItem?.warehouses.find(w => Number(w.warehouseId) === Number(ctx.warehouse.id))
+    log.assert('并发占库不能拼接旧明细和新库存、绑定或事件',
+      during.ok && duringItem?.reservedQty === 0 && duringItem.boundQty === 0 && duringWh?.available === 5
+        && duringWh.expectedAvailable === 5 && same.reservationEventId === preview.data.data.reservationEventId
+        && same.reserveFingerprint === expectedReserveFingerprint,
+      JSON.stringify({ reserved: duringItem?.reservedQty, bound: duringItem?.boundQty, available: duringWh?.available, event: same?.reservationEventId }))
     const replay = await http.post(reservePath, { token, headers, json })
     log.assert('原预览与请求键重放仍可返回原成功', replay.ok, `status=${replay.status}`)
     log.assert('★ 现货 0 也可占库（采购单预计量支撑）', rv.ok,
@@ -121,6 +134,10 @@ async function main() {
       'SELECT COUNT(*) AS n FROM sale_order_expected_bindings WHERE purchase_order_id=? AND released_at IS NULL', [poId])
     log.assert('★ 超出现货部分已记录采购单绑定', Number(bind.n) > 0, `bindings=${bind.n}`)
 
+    const auditSql = require('../backend/scripts/audit-business-consistency.cjs').checks.find(x => x.id === 'reservation_coverage').sql
+    const coverage = () => dbQuery(pool, `SELECT * FROM (${auditSql}) q WHERE product_id=?`, [productId])
+    log.assert('整单仅由在途支撑时无虚假现货缺口', (await coverage()).length === 0)
+
     const cx = await http.post(`/api/purchase/${poId}/cancel`, { token })
     log.assert('★ 采购单取消被绑定拦截（409 BINDING_SALE_DEPENDENCY）',
       cx.status === 409 && cx.data?.code === 'BINDING_SALE_DEPENDENCY',
@@ -134,6 +151,8 @@ async function main() {
       'SELECT COUNT(*) AS n FROM sale_order_expected_bindings WHERE purchase_order_id=? AND released_at IS NULL', [poId])
     log.assert('★ 释放后绑定作废', Number(bind2.n) === 0, `bindings=${bind2.n}`)
 
+    log.assert('释放后原在途记录不再计入预占核对', (await coverage()).length === 0)
+
     // 已占满时不开放补占预览，单独建立部分绑定，核对交期后按原流程释放。
     const partial = await http.post(reservePath, {
       token, headers: { 'X-Request-Key': randomUUID() },
@@ -141,6 +160,13 @@ async function main() {
     })
     log.assert('部分占用在途量', partial.ok, `status=${partial.status}`)
     await checkPreviewDate(true)
+    const latest = await http.get('/api/sale/' + saleId + '/reserve-preview', { token })
+    const current = latest.data?.data
+    const latestItem = current?.items?.find(i => Number(i.itemId) === itemId)
+    log.assert('后续预览读取部分占用后的原单和采购交期',
+      latest.ok && latestItem?.reservedQty === 2 && latestItem.boundQty === 2 && latestItem.remainToReserve === 3
+      && latestItem.warehouses.find(w => Number(w.warehouseId) === Number(ctx.warehouse.id))?.available === 3
+      && current.reservationEventId > same?.reservationEventId)
     const clear = await http.post(`/api/sale/${saleId}/release`, { token, json: { items: [{ id: itemId, qty: 2 }] } })
     log.assert('释放部分绑定后仍可取消采购', clear.ok, `status=${clear.status}`)
 
@@ -215,6 +241,24 @@ async function main() {
       splits: [{ sourceItemId: item2Id, warehouseId: wh2Id, warehouseName: 'ATP分仓测试仓', qty: 4 }],
     }
     const sendSplit = json => http.post(`/api/sale/${sale2Id}/reserve`, { token, headers: splitHeaders, json })
+    // 在本次占库已读取明细、尚未核对分仓主档时，另一连接停用本测试专用的第二仓。
+    try {
+      const lostWarehouse = await interleave(/SELECT \* FROM sale_order_items WHERE order_id = \? ORDER BY id/,
+        () => sendSplit(splitBody),
+        () => pool.query('UPDATE inventory_warehouses SET is_active=0 WHERE id=?', [wh2Id]))
+      log.assert('提交中停用的目标仓拒绝分仓占库', lostWarehouse.status === 400 && /已停用/.test(lostWarehouse.data?.message),
+        'status=' + lostWarehouse.status)
+      const [unchanged] = await dbQuery(pool,
+        `SELECT COUNT(*) AS n, SUM(reserved_qty) AS reserved,
+          (SELECT COUNT(*) FROM stock_reservations WHERE ref_id=? AND ref_type='sale_order' AND status=1) AS active,
+          (SELECT COUNT(*) FROM sale_order_expected_bindings WHERE sale_order_id=? AND released_at IS NULL) AS bound
+         FROM sale_order_items WHERE order_id=?`, [sale2Id, sale2Id, sale2Id])
+      log.assert('目标仓停用后未留拆行、预占或采购绑定',
+        Number(unchanged.n) === 1 && Number(unchanged.reserved) === 0 && Number(unchanged.active) === 0 && Number(unchanged.bound) === 0,
+        JSON.stringify(unchanged))
+    } finally {
+      await pool.query('UPDATE inventory_warehouses SET is_active=1 WHERE id=?', [wh2Id])
+    }
     const okSplit = await sendSplit(splitBody)
     const repeatedSplit = await sendSplit(splitBody)
     log.assert('原键原分仓请求仍可重放', repeatedSplit.ok, `status=${repeatedSplit.status}`)

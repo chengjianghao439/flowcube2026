@@ -56,6 +56,10 @@ function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlement
     '../accounting/finance-period.guard': { async assertFinancePeriodOpen() { events.push('period'); return {} }, async tryRecordBackfillApplication() { events.push('backfill') } },
   }
   const payments = load('modules/payments/payments.service.js', {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
+    './payment-balances': require('../backend/src/modules/payments/payment-balances'),
+    './party-identity': require('../backend/src/modules/payments/party-identity'),
+    './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     ...common, '../../constants/settlementType': settlement,
     './payment-events.service': { PAYMENT_EVENT: { CREATED: 'created', PAYMENT_RECORDED: 'paid' }, async record(_conn, event) { events.push({ paymentEvent: event }) } },
     './reconciliation-statements.service': { async refreshSettlement() { events.push('statement') } },
@@ -257,9 +261,11 @@ function confirmationFixture() {
         assert.deepEqual(Array.from(args[0]), [1, 2])
         return [rows]
       }
-      if (sql.startsWith('SELECT pr.* FROM payment_records')) return [rows]
-      if (sql.startsWith('SELECT COUNT(*)')) return [[{ total: 2 }]]
-      if (sql.startsWith('SELECT COALESCE(SUM(')) return [[{ totalAmount: 60, paidAmount: 0, balance: 60 }]]
+      if (sql.startsWith('SELECT items.*, totals.*')) {
+        assert.deepEqual(Array.from(args), [1, 1, 20, 0])
+        assert.equal(sql.split('FROM payment_records pr WHERE pr.type=?').length, 3)
+        return [rows.map(row => ({ ...row, row_count: 2, sum_total: 60, sum_paid: 0, sum_balance: 60 }))]
+      }
       if (sql.includes('FROM inbound_tasks it') || sql.includes('FROM purchase_returns')) {
         assert.doesNotMatch(sql, /FOR UPDATE|FOR SHARE/)
         const ids = [args[0]].flat()
@@ -270,6 +276,10 @@ function confirmationFixture() {
     },
   }
   const svc = load('modules/payments/payments.service.js', {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
+    './payment-balances': require('../backend/src/modules/payments/payment-balances'),
+    './party-identity': require('../backend/src/modules/payments/party-identity'),
+    './payment-intent': require('../backend/src/modules/payments/payment-intent'),
     'node:crypto': require('node:crypto'), '../../config/db': { pool: { getConnection: async () => conn, query: conn.query } },
     '../../utils/AppError': AppError, '../../utils/decimalMoney': money, '../../utils/cashMoney': cash,
     '../../utils/pagination': require('../backend/src/utils/pagination'), '../../constants/settlementType': settlement,
@@ -311,7 +321,12 @@ test('待确认列表按页读取原单，一致快照与单笔明细相同，�
   const f = confirmationFixture()
   const plain = await f.svc.findAll({ type: 1 })
   assert.equal(plain.list[0].confirmationPreview, undefined)
-  assert.equal(f.calls.length, 3)
+  assert.equal(f.calls.length, 1)
+  assert.deepEqual({ ...plain.summary }, { totalAmount: 60, paidAmount: 0, balance: 60 })
+  assert.equal(plain.pagination.total, 2)
+  assert.equal(plain.list.length, 2)
+  assert.match(f.calls[0], /COUNT\(\*\).*SUM\(pr.total_amount\).*SUM\(pr.paid_amount\).*SUM\(pr.balance\)/)
+  assert.match(f.calls[0], /ORDER BY pr.created_at DESC, pr.id DESC LIMIT \? OFFSET \?/)
   f.calls.length = 0
   const { list } = await f.svc.findAll({ type: 1, includeConfirmation: '1' })
   assert.match(f.calls[1], /CONSISTENT SNAPSHOT/)
@@ -354,4 +369,71 @@ test('历史四位金额原样比对，不能舍入到分后确认', async () =>
   const latest = (await f.svc.settlementDetail(1)).record.confirmationPreview
   assert.equal((await f.svc.confirmRecord(1, operator, latest)).confirmStatus, 1)
   assert.equal(f.events[0].payload.totalAmount, 30.0032)
+})
+
+test('原账款用同一精度核对净余额，溢付只能有零余额，含分以下原值仍需待核', () => {
+  const { assertRecordBalance } = require('../backend/src/modules/payments/payment-balances')
+  const check = (total_amount, paid_amount, balance) => assertRecordBalance({ total_amount, paid_amount, balance })
+  for (const args of [['1.00', '0.90', '0.09'], ['1.00', '0.90', '0.11'], ['1', '1.01', '0.01'],
+    ['1', '-0.01', '1.01'], ['-0.01', '0', '0'], ['1', '1.01', '-0.01']]) {
+    assert.throws(() => check(...args), { statusCode: 409, code: 'PAYMENT_BALANCE_REVIEW_REQUIRED' })
+  }
+  assert.throws(() => check('1.0001', '0.9001', '0.1'), { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+  check('0.30', '0.10', '0.20')
+  check('1', '1.01', '0')
+  check('0', '0.01', '0.0000')
+})
+
+test('按原账款当前读生效调整，累计整数分，冲销不重复扣减', async () => {
+  const { activeAdjustmentCents, netAfterAdjustments } = require('../backend/src/modules/payments/record-adjustments')
+  const base = { status: 1, party_type: 1, party_id: 23, amount: '0.10' }
+  const read = rows => activeAdjustmentCents({ async query(sql, params) {
+    assert.match(sql, /FROM payment_adjustments WHERE payment_record_id=\? ORDER BY id FOR SHARE/)
+    assert.deepEqual(params, [73])
+    return [rows]
+  } }, { id: 73, party_id: 23 }, 1)
+  assert.equal(await read([]), 0n)
+  const adjustments = await read([base, { ...base, amount: '0.20' }, { ...base, status: 2 }])
+  assert.equal(adjustments, 30n)
+  assert.equal(netAfterAdjustments(30n, adjustments), 0n)
+  assert.equal(netAfterAdjustments(31n, adjustments), 1n)
+  const mismatch = { statusCode: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' }
+  assert.throws(() => netAfterAdjustments(29n, adjustments), mismatch)
+  for (const wrong of [{ amount: '0' }, { amount: '-0.01' }, { party_id: 7 }, { party_type: 2 }, { status: 0 }]) {
+    await assert.rejects(read([base, { ...base, ...wrong }]), mismatch)
+  }
+  await assert.rejects(read([{ ...base, amount: '0.1101' }]), { code: 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED' })
+})
+
+test('分批收发货即使原账款未填往来编号，也核对原单和生效折让', async () => {
+  const { activeAdjustmentCents } = require('../backend/src/modules/payments/record-adjustments')
+  const mismatch = { statusCode: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' }
+  for (const type of [1, 2]) {
+    const read = (owner, adjustment, status = 1) => activeAdjustmentCents({
+      query: async () => [[{ status, amount: '0.01', party_type: type, party_id: adjustment }]],
+    }, { id: 82, party_id: owner }, type, 21)
+    const twoParties = [21, 22].map(party_id => ({ status: 1, party_id, party_type: type, amount: '0.01' }))
+    await assert.rejects(activeAdjustmentCents({ query: async () => [twoParties] }, { id: 82 }, type), mismatch)
+    await assert.rejects(read(null, 22), mismatch)
+    await assert.rejects(read(22, 22), mismatch)
+    await assert.rejects(read(22, null), mismatch)
+    assert.equal(await read(null, 22, 2), 0n)
+    assert.equal(await read(21, null), 1n)
+    assert.equal(await read(null, '21'), 1n)
+    assert.equal(await read(null, null), 1n)
+  }
+})
+
+test('往来筛选只接受单个安全十进制编号，有编号必有方向，仅省略方向时允许两侧合查', () => {
+  const { parsePartyScope, positiveId } = require('../backend/src/modules/payments/payment-query')
+  for (const value of [[], ['1'], ['1','1'], {}, 0, '0', ' ', '-1', '+1', '1e2', '1.0', '0x10', true, false, Infinity, 1.1, '9007199254740992']) {
+    assert.throws(() => parsePartyScope(1, value), e => e.statusCode === 400)
+    assert.throws(() => parsePartyScope(value), e => e.statusCode === 400)
+    assert.throws(() => positiveId(value, '编号'), e => e.statusCode === 400)
+  }
+  assert.deepEqual(parsePartyScope('2','00071'), { type: 2, partyId: 71 })
+  assert.deepEqual(parsePartyScope(1, 9007199254740991), { type: 1, partyId: 9007199254740991 })
+  assert.deepEqual(parsePartyScope('',null), { type: null, partyId: null })
+  assert.throws(() => parsePartyScope('', 71), e => e.statusCode === 400)
+  assert.throws(() => parsePartyScope(3), e => e.statusCode === 400)
 })

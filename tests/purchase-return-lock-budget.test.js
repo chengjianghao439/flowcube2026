@@ -266,7 +266,7 @@ test('错挂已审核收货不得触发采购短装关单或重算应付，同�
   assert.deepEqual(own.stages, ['rc','begin','lock-po','payable','purchase_orders','commit'])
 })
 const input = { supplierId: 4, supplierName: 'fixture', warehouseId: 8, warehouseName: 'fixture', purchaseOrderId: 10, purchaseOrderNo: 'PO10', operator, scopeWarehouseIds: [8], items: [{ sourceItemId: 101, productId: 3, productName: 'fixture', quantity: 3, unitPrice: 99, unit: '个' }] }
-function fixture({ verified = true, photographed = true, waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false, replayData, sourceRead, shipReplay } = {}) {
+function fixture({ verified = true, photographed = true, waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false, replayData, sourceRead, shipReplay, reserveFailure } = {}) {
   const events = [], sqls = [], moves = [], inserts = [], cancelOptions = [], poLockIds = [], headroomInputs = []
   let isolation = 'RR', pendingRC = false, returned = 0
   const po = { id: 10, order_no: 'PO10', supplier_id: 4, supplier_name: 'fixture', warehouse_id: wrongPOWarehouse ? 9 : 8, status: 2, total_amount:120 }
@@ -394,9 +394,10 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
     './returns.helpers': returnHelpers,
     '../../utils/warehouseScope': scope, '../../utils/unitConversion': { foldEntryItems: async (_conn, items) => items.map(i => ({ ...i, entryQty: i.quantity, conversionRate: 1 })) }, '../../utils/pagination': {},
     './returns.purchase-lock': locks, '../warehouse-tasks/warehouse-tasks.service': taskSvc, '../../utils/qtyPrecision': qtyPrecision,
-    '../../engine/reservationEngine': { reserve: async actual => { assert.equal(actual, conn); events.push('reserve') }, releaseByRef: async actual => { assert.equal(actual, conn); events.push('release') } },
+    '../../engine/reservationEngine': { reserve: async actual => { assert.equal(actual, conn); events.push('reserve'); if (reserveFailure) throw reserveFailure }, releaseByRef: async actual => { assert.equal(actual, conn); events.push('release') } },
   })
   const ship = load('modules/warehouse-tasks/warehouse-tasks.ship.js', {
+    './warehouse-tasks.shipment-picks': require('../backend/src/modules/warehouse-tasks/warehouse-tasks.shipment-picks'),
     '../disposal/disposal.handling.target-guards': {}, // purchase_return has no SO/link; H3 exercised separately
     '../sale/sale.credit': { assertCreditWithinLimit: async () => null },
     '../logistics/logistics.direct-closure': { assertTaskDirectWaybillClosure: async () => ({ ready: true }) },
@@ -407,7 +408,7 @@ function fixture({ verified = true, photographed = true, waitBudget = false, leg
     '../../engine/inventoryEngine': { MOVE_TYPE: {}, moveStock: async (actual, item) => { assert.equal(actual, conn); events.push('inventory'); moves.push(item) } },
     '../../engine/containerEngine': { unlockContainersByTask: async () => {} }, '../../utils/statusTransition': transition, '../../utils/creditExposure': {}, '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => { throw Error('purchase return must not request sale credit approval') } }, '../../constants/warehouseTaskStatus': warehouseStatus,
     './warehouse-task-events.service': { WT_EVENT: {}, record: async () => {} }, '../../utils/operationRequest': request, '../sale/sale.contracts': {},
-    './warehouse-tasks.helpers': { ...require('./helpers/offlineWarehouseChecks'), assertTaskPickScanClosure: async () => {}, logSideEffectFailure: () => {} }, './warehouse-tasks.query': {},
+    './warehouse-tasks.helpers': { ...require('./helpers/offlineWarehouseChecks'), assertTaskPickScanClosure: async () => [61,62].map(cid => ({ cid, item_id:41, product_id:3, barcode:'I'+cid, qty:1 })), logSideEffectFailure: () => {} }, './warehouse-tasks.query': {},
     '../returns/returns.purchase-lock': locks, '../returns/returns.shipment-command': shipment,
   })
   const sources = load('modules/inbound-tasks/inbound-purchase-source.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
@@ -719,6 +720,8 @@ test('real settle opt-in keeps source assertions and strict first insert but avo
       unknown.push(`SQL ${sql}`); throw Error(`Unexpected SQL ${sql}`)
     } }
     const settle = load('modules/inbound-tasks/inbound-tasks.settle.js', {
+      '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
+      '../../utils/AppError': AppError,
       '../../constants/documentStatusRules': status, '../../constants/settlementType': { normalizeSettlementType: value => value, buildDueDateSql: () => ({ expr: 'NOW()', params: [] }) },
       '../../utils/statusTransition': transition, '../payments/reconciliation-statements.service':{refreshSettlement:async()=>{throw Error('unexpected statement in empty-members settle fixture')}}, './inbound-purchase-source': { assertPurchaseSettlementSources: async (actual, id) => { assert.equal(actual, conn); assert.equal(id, 10); order.push('source') } },
     })
@@ -746,6 +749,19 @@ test('default source assertion remains a pure module and keeps original canceled
   const sources = load('modules/inbound-tasks/inbound-purchase-source.js', { '../../utils/AppError': AppError })
   assert.deepEqual(Array.from(sources.validateSourceItems([{ purchase_order_id: 10, purchase_item_id: 101, product_id: 3, source_item_id: 101, source_order_id: 10, source_product_id: 3 }])), [10])
   await assert.rejects(sources.assertPurchaseOrderOpen({ query: async () => [[{ id: 10, order_no: 'PO10', status: 4 }]] }, 10), /已取消/)
+})
+
+test('采购退货库存不足按稳定错误码提示，预占核对异常和其他失败不改写，均回滚且不建任务', async () => {
+  for (const [reserveFailure, statusCode, code] of [
+    [new AppError('仓内剩余数量不够', 400, 'RESERVATION_STOCK_SHORTAGE'), 409, 'PURCHASE_RETURN_STOCK_INSUFFICIENT'],
+    [new AppError('预占明细冲突', 409, 'STOCK_RESERVATION_MISMATCH'), 409, 'STOCK_RESERVATION_MISMATCH'],
+    [new AppError('可用库存不足以通过其他校验', 400), 400, null],
+  ]) {
+    const f = fixture({ reserveFailure })
+    f.pr.status = 1
+    await assert.rejects(f.returns.confirmPR(11, operator, [8]), { statusCode, code, message: reserveFailure.message })
+    assert.deepEqual(f.events.filter(e => ['reserve', 'createWT', 'rollback', 'commit'].includes(e)), ['reserve', 'rollback'])
+  }
 })
 
 test('actual confirmPR passes exact locked PR identity to headroom only with linked PO, legacy text does not opt in', async () => {

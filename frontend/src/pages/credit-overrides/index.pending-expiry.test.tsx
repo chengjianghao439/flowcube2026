@@ -63,3 +63,25 @@ test('没有申请权仍能看到过期原因，但不能通过页面重新申�
  rights.apply=false;await mount();expect(host.textContent).toContain(reason)
  expect((await openCreditActions()).some(b => b.textContent?.trim() === '重新申请')).toBe(false);expect(writes).toEqual([])
 })
+
+test('超额放行列表与详情保留四位授信快照，显示申请时已用金额', async () => {
+  const saved = { ...expired }
+  try {
+    Object.assign(expired, { thisAmount: 20, creditLimit: 20.1233, usedCredit: 0.1234, overAmount: 0.0001, expiresAt: '2026-10-28 15:30:00' })
+    await mount()
+    expect(host.textContent).toContain('¥0.0001')
+    expect(host.textContent).toContain('¥20.1233')
+    await click('详情 / 记录')
+    await vi.waitFor(() => {
+      const summary = document.querySelector('[role="dialog"]')?.textContent
+      expect(summary).toContain('申请时已用')
+      expect(summary).toContain('¥0.1234')
+      expect(summary).toContain('¥0.0001')
+      expect(summary).not.toContain('驳回原因')
+      expect(summary).toContain('2026-10-28 15:30')
+    })
+    expect(writes).toEqual([])
+  } finally {
+    Object.assign(expired, saved)
+  }
+})

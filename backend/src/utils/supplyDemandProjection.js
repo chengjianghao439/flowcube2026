@@ -10,6 +10,29 @@ function normalizePairs(pairs) {
   ])).values()]
 }
 
+// 库存总览只需调入在途，复用采购预测的查询与状态条件，避免再读三类无关供需。
+async function getTransferInByPairs(conn, pairs) {
+  const list = normalizePairs(pairs)
+  if (!list.length) return new Map()
+  return readTransferIn(conn, list.map(() => '(?,?)').join(','), list.flat())
+}
+
+async function readTransferIn(conn, tuple, flat) {
+  const transferInByPair = new Map()
+  const [transferInRows] = await conn.query(
+    `SELECT c.product_id, t.to_warehouse_id AS warehouse_id, COALESCE(SUM(c.remaining_qty), 0) AS qty
+       FROM inventory_containers c
+       JOIN transfer_orders t ON t.id = c.transfer_order_id
+      WHERE t.deleted_at IS NULL AND t.status = 3
+        AND c.deleted_at IS NULL AND c.status = 4 AND c.remaining_qty > 0
+        AND (c.product_id, t.to_warehouse_id) IN (${tuple})
+      GROUP BY c.product_id, t.to_warehouse_id`,
+    flat,
+  )
+  for (const r of transferInRows) transferInByPair.set(`${Number(r.product_id)}:${Number(r.warehouse_id)}`, roundQty(Number(r.qty)))
+  return transferInByPair
+}
+
 /**
  * 共享供需补充投影（2026-12 采销协同单一事实源）：
  * - 供给侧补充：调拨在途（transfer status=3 容器）+ 销售退货质检合格待上架（PENDING_PUTAWAY 合格容器）
@@ -18,27 +41,17 @@ function normalizePairs(pairs) {
  */
 async function getExtraSupplyDemandByPairs(conn, pairs) {
   const list = normalizePairs(pairs)
-  const transferInByPair = new Map()
   const returnPendingByPair = new Map()
   const prDemandByPair = new Map()
   const transferOutDemandByPair = new Map()
   if (!list.length) {
-    return { transferInByPair, returnPendingByPair, prDemandByPair, transferOutDemandByPair }
+    return { transferInByPair: new Map(), returnPendingByPair, prDemandByPair, transferOutDemandByPair }
   }
   const tuple = list.map(() => '(?,?)').join(',')
   const flat = list.flat()
 
-  const [[transferInRows], [returnPendingRows], [prDemandRows], [transferOutRows]] = await Promise.all([
-    conn.query(
-      `SELECT c.product_id, t.to_warehouse_id AS warehouse_id, COALESCE(SUM(c.remaining_qty), 0) AS qty
-         FROM inventory_containers c
-         JOIN transfer_orders t ON t.id = c.transfer_order_id
-        WHERE t.deleted_at IS NULL AND t.status = 3
-          AND c.deleted_at IS NULL AND c.status = 4 AND c.remaining_qty > 0
-          AND (c.product_id, t.to_warehouse_id) IN (${tuple})
-        GROUP BY c.product_id, t.to_warehouse_id`,
-      flat,
-    ),
+  const [transferInByPair, [returnPendingRows], [prDemandRows], [transferOutRows]] = await Promise.all([
+    readTransferIn(conn, tuple, flat),
     conn.query(
       `SELECT c.product_id, c.warehouse_id, COALESCE(SUM(c.remaining_qty), 0) AS qty
          FROM inventory_containers c
@@ -68,7 +81,6 @@ async function getExtraSupplyDemandByPairs(conn, pairs) {
     ),
   ])
 
-  for (const r of transferInRows) transferInByPair.set(`${Number(r.product_id)}:${Number(r.warehouse_id)}`, roundQty(Number(r.qty)))
   for (const r of returnPendingRows) returnPendingByPair.set(`${Number(r.product_id)}:${Number(r.warehouse_id)}`, roundQty(Number(r.qty)))
   for (const r of prDemandRows) prDemandByPair.set(`${Number(r.product_id)}:${Number(r.warehouse_id)}`, roundQty(Number(r.qty)))
   for (const r of transferOutRows) transferOutDemandByPair.set(`${Number(r.product_id)}:${Number(r.warehouse_id)}`, roundQty(Number(r.qty)))
@@ -129,6 +141,7 @@ async function countLowStockWithInTransit(conn, scopeWarehouseIds = null) {
 }
 
 module.exports = {
+  getTransferInByPairs,
   getExtraSupplyDemandByPairs,
   countLowStockWithInTransit,
 }

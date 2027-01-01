@@ -3,6 +3,7 @@ const exportService = require('./export.service')
 const salePackingListService = require('../sale/sale.packing-list')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { getOperatorFromRequest } = require('../../utils/operator')
+const { masterScope, rackFilters, locationListQuery } = require('../../utils/warehouseMasterParams')
 
 async function sendExport(res, payload) {
   await exportXlsx(res, payload.filename, payload.sheetName, payload.columns, payload.rows)
@@ -10,7 +11,7 @@ async function sendExport(res, payload) {
 
 async function exportPurchase(req, res, next) {
   try {
-    await sendExport(res, await exportService.getPurchaseExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    await sendExport(res, await exportService.getPurchaseExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) }))
   } catch (error) {
     next(error)
   }
@@ -18,7 +19,7 @@ async function exportPurchase(req, res, next) {
 
 async function exportSale(req, res, next) {
   try {
-    await sendExport(res, await exportService.getSaleExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    await sendExport(res, await exportService.getSaleExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) }))
   } catch (error) {
     next(error)
   }
@@ -26,7 +27,7 @@ async function exportSale(req, res, next) {
 
 async function exportReconciliation(req, res, next) {
   try {
-    await sendExport(res, await exportService.getReconciliationExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    await sendExport(res, await exportService.getReconciliationExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) }))
   } catch (error) {
     next(error)
   }
@@ -34,7 +35,7 @@ async function exportReconciliation(req, res, next) {
 
 async function exportInboundTasks(req, res, next) {
   try {
-    await sendExport(res, await exportService.getInboundTasksExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    await sendExport(res, await exportService.getInboundTasksExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) }))
   } catch (error) {
     next(error)
   }
@@ -42,9 +43,7 @@ async function exportInboundTasks(req, res, next) {
 
 async function exportStock(req, res, next) {
   try {
-    const query = req.query && (req.query.productId || req.query.warehouseId)
-      ? { ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }
-      : (req.user?.warehouseIds ?? null)
+    const query = { ...require('../inventory/inventory.filters').stockFilters(req.query), scopeWarehouseIds: masterScope(req) }
     await sendExport(res, await exportService.getStockExportPayload(query))
   } catch (error) {
     next(error)
@@ -53,7 +52,8 @@ async function exportStock(req, res, next) {
 
 async function exportInventoryLogs(req, res, next) {
   try {
-    await sendExport(res, await exportService.getInventoryLogsExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    const query = { ...require('../inventory/inventory.filters').logFilters(req.query), scopeWarehouseIds: masterScope(req) }
+    await sendExport(res, await exportService.getInventoryLogsExportPayload(query))
   } catch (error) {
     next(error)
   }
@@ -61,7 +61,7 @@ async function exportInventoryLogs(req, res, next) {
 
 async function exportTransfer(req, res, next) {
   try {
-    await sendExport(res, await exportService.getTransferExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    await sendExport(res, await exportService.getTransferExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) }))
   } catch (error) {
     next(error)
   }
@@ -69,7 +69,7 @@ async function exportTransfer(req, res, next) {
 
 async function exportPurchaseReturns(req, res, next) {
   try {
-    await sendExport(res, await exportService.getPurchaseReturnsExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    await sendExport(res, await exportService.getPurchaseReturnsExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) }))
   } catch (error) {
     next(error)
   }
@@ -77,7 +77,7 @@ async function exportPurchaseReturns(req, res, next) {
 
 async function exportSaleReturns(req, res, next) {
   try {
-    await sendExport(res, await exportService.getSaleReturnsExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }))
+    await sendExport(res, await exportService.getSaleReturnsExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) }))
   } catch (error) {
     next(error)
   }
@@ -119,7 +119,7 @@ async function exportStatementDetail(req, res, next) {
 
 // ── 后加实体导出（v0.4.79 批量补齐）───────────────────────────────────────────
 async function exportWaybills(req, res, next) {
-  try { await sendExport(res, await exportService.getWaybillsExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getWaybillsExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
 }
 async function exportExpenseClaims(req, res, next) {
   try {
@@ -136,16 +136,16 @@ async function exportFinanceTransactions(req, res, next) {
   try { await sendExport(res, await exportService.getFinanceTransactionsExportPayload(req.query)) } catch (e) { next(e) }
 }
 async function exportDisposals(req, res, next) {
-  try { await sendExport(res, await exportService.getDisposalsExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getDisposalsExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
 }
 async function exportAbc(req, res, next) {
-  try { await sendExport(res, await exportService.getAbcExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getAbcExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
 }
 async function exportCreditOverrides(req, res, next) {
-  try { await sendExport(res, await exportService.getCreditOverridesExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getCreditOverridesExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
 }
 async function exportPickingWaves(req, res, next) {
-  try { await sendExport(res, await exportService.getPickingWavesExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getPickingWavesExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
 }
 async function exportUsers(req, res, next) {
   try { await sendExport(res, await exportService.getUsersExportPayload(req.query)) } catch (e) { next(e) }
@@ -157,16 +157,16 @@ async function exportCarriers(req, res, next) {
   try { await sendExport(res, await exportService.getCarriersExportPayload(req.query)) } catch (e) { next(e) }
 }
 async function exportPlasticBoxes(req, res, next) {
-  try { await sendExport(res, await exportService.getPlasticBoxesExportPayload({ ...req.query, scopeWarehouseIds: req.user.warehouseIds })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getPlasticBoxesExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
 }
 async function exportLocations(req, res, next) {
-  try { await sendExport(res, await exportService.getLocationsExportPayload({ ...req.query, scopeWarehouseIds: req.user.warehouseIds })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getLocationsExportPayload(locationListQuery(req))) } catch (e) { next(e) }
 }
 async function exportRacks(req, res, next) {
-  try { await sendExport(res, await exportService.getRacksExportPayload({ ...req.query, scopeWarehouseIds: req.user.warehouseIds })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getRacksExportPayload({ ...rackFilters(req.query), scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
 }
 async function exportSortingBins(req, res, next) {
-  try { await sendExport(res, await exportService.getSortingBinsExportPayload({ ...req.query, scopeWarehouseIds: req.user.warehouseIds })) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getSortingBinsExportPayload({ ...req.query, scopeWarehouseIds: masterScope(req) })) } catch (e) { next(e) }
 }
 async function exportSuppliers(req, res, next) {
   try { await sendExport(res, await exportService.getSuppliersExportPayload(req.query)) } catch (e) { next(e) }
@@ -180,7 +180,7 @@ async function exportProfitAnalysis(req, res, next) {
   try {
     const payload = await exportService.getProfitAnalysisExportPayload({
       ...req.query,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: masterScope(req),
     })
     await exportMultiSheetXlsx(res, payload.filename, payload.sheets)
   } catch (e) { next(e) }
@@ -199,7 +199,7 @@ async function exportSaleTrade(req, res, next) {
   try {
     const payload = await exportService.getSaleTradeExportPayload({
       ...req.query,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: masterScope(req),
     })
     await exportMultiSheetXlsx(res, payload.filename, payload.sheets)
   } catch (e) { next(e) }
@@ -210,7 +210,7 @@ async function exportPurchaseTrade(req, res, next) {
   try {
     const payload = await exportService.getPurchaseTradeExportPayload({
       ...req.query,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: masterScope(req),
     })
     await exportMultiSheetXlsx(res, payload.filename, payload.sheets)
   } catch (e) { next(e) }
@@ -221,7 +221,7 @@ async function exportPurchasePriceTrend(req, res, next) {
   try {
     await sendExport(res, await exportService.getPurchasePriceTrendExportPayload({
       ...req.query,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: masterScope(req),
     }))
   } catch (e) { next(e) }
 }
@@ -236,7 +236,7 @@ async function exportStockcheck(req, res, next) {
   try {
     await sendExport(res, await exportService.getStockcheckExportPayload({
       ...req.query,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: masterScope(req),
     }))
   } catch (e) { next(e) }
 }
@@ -245,7 +245,7 @@ async function exportWarehouseTasks(req, res, next) {
   try {
     await sendExport(res, await exportService.getWarehouseTasksExportPayload({
       ...req.query,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: masterScope(req),
     }))
   } catch (e) { next(e) }
 }
@@ -254,7 +254,7 @@ async function exportSalePackingList(req, res, next) {
   try {
     const packingList = await salePackingListService.getPackingList(+req.params.id, {
       taskId: req.query.taskId ?? null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: masterScope(req),
     })
     await exportPackingListXlsx(res, packingList, () => require('../settings/settings.service').getLogoImage())
   } catch (e) { next(e) }

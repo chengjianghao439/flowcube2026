@@ -112,13 +112,15 @@ const fulfillmentPayload = {
   canManage: true,
 }
 
-let previewOverride: typeof multiWhPreview & { warehouseChangesLocked?: boolean; reserveFingerprint?: string; reservationEventId?: number } = multiWhPreview
+const creditLock = { customerId: 3, creditLimit: 100, used: 80.0001, thisOrder: 20, overAmount: 0.0001, willExceed: true, originalWarehouseOnly: true }
+let creditOnSubmit = false
+let previewOverride: typeof multiWhPreview & { credit?: typeof creditLock; warehouseChangesLocked?: boolean; reserveFingerprint?: string; reservationEventId?: number } = multiWhPreview
 let capacityConflict = false
 let deliveryHeld = 0
 let freezeOnSubmit = false
 let mixedFailure: 'shortage' | 'refresh-failure' | 'uncertain' | 'peer' | 'release-failure' | 'frozen' | null = null
 let failNextRefresh = false
-let afterRelease: 'matched' | 'quantity' | 'event' | 'warehouse' | 'unavailable' | undefined
+let afterRelease: 'matched' | 'quantity' | 'event' | 'warehouse' | 'credit' | 'unavailable' | undefined
 
 const transport = async (input: RequestInfo | URL, init?: RequestInit) => {
   const req = input instanceof Request ? input : new Request(input, init)
@@ -155,6 +157,7 @@ const transport = async (input: RequestInfo | URL, init?: RequestInit) => {
           previewOverride.items[0].reservedQty++
           previewOverride.items[0].remainToReserve--
         }
+        if (afterRelease === 'credit') previewOverride.credit = creditLock
         if (afterRelease === 'warehouse') previewOverride.items[0].currentWarehouseId = 2
         failNextRefresh = afterRelease === 'unavailable'
       }
@@ -186,6 +189,14 @@ const transport = async (input: RequestInfo | URL, init?: RequestInit) => {
     ? { delivery: { items: [{ ...fulfillmentPayload.delivery.items[0], reservedQty: deliveryHeld, unreservedQty: 20 - deliveryHeld }] } }
     : fulfillmentPayload
   else if (req.method === 'POST' && path === '/api/sale/31/reserve') {
+    if (creditOnSubmit) {
+      creditOnSubmit = false
+      previewOverride = { ...multiWhPreview, credit: creditLock }
+      return new Response(JSON.stringify({
+        success: false, message: '批准仅覆盖原始明细', code: 'CREDIT_APPROVAL_INVALID',
+        data: { reasonCode: 'WAREHOUSE_CHANGE_NOT_APPROVED' },
+      }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+    }
     if (freezeOnSubmit) {
       freezeOnSubmit = false
       previewOverride = { ...multiWhPreview, warehouseChangesLocked: true }
@@ -209,6 +220,7 @@ beforeEach(() => {
   previewOverride = multiWhPreview
   capacityConflict = false
   freezeOnSubmit = false
+  creditOnSubmit = false
   mixedFailure = null
   failNextRefresh = false
   afterRelease = undefined
@@ -343,11 +355,12 @@ test('编辑时首发冻结，保存明确拒绝后重新读取，旧分仓不�
 
 test.each(['shortage', 'refresh-failure', 'uncertain', 'peer', 'release-failure', 'frozen'] as const)('释放和分仓连续办理遇到 %s，避免漏办和重复释放', async mode => {
   const onShortage = vi.fn()
+  const protection = vi.fn()
   mixedFailure = mode
   previewOverride = { ...multiWhPreview, items: [{ ...multiWhPreview.items[0], reservedQty: 6, remainToReserve: 14 }] }
   await act(async () => root.render(
     <MemoryRouter><QueryClientProvider client={qc}>
-      <SaleReservePanel orderId={31} canRelease canReserve defaultEditing onShortage={onShortage} />
+      <SaleReservePanel orderId={31} canRelease canReserve defaultEditing onShortage={onShortage} onProtectionChange={protection} />
     </QueryClientProvider></MemoryRouter>,
   ))
   const btn = (title: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === title)
@@ -391,6 +404,8 @@ test.each(['shortage', 'refresh-failure', 'uncertain', 'peer', 'release-failure'
     await waitForReact(() => expect(host.textContent).toContain('加载失败'))
     expect(btn('保存')?.disabled).toBe(true)
     expect(inputs()).toHaveLength(0)
+    expect(protection).toHaveBeenLastCalledWith(true)
+    expect(host.textContent).toContain('未保存')
     failNextRefresh = false
     await act(async () => btn('重试')!.click())
   }
@@ -404,6 +419,7 @@ test.each(['shortage', 'refresh-failure', 'uncertain', 'peer', 'release-failure'
   await act(async () => btn('保存')!.click())
   await waitForReact(() => expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
   expect(writes()).toEqual(['release', 'reserve', 'reserve'])
+  await waitForReact(() => expect(protection).toHaveBeenLastCalledWith(false))
   expect(calls.filter(c => c.method === 'POST').at(-1)?.body).toEqual({
     splits: [{ sourceItemId: 301, warehouseId: 2, warehouseName: '二号华东仓', qty: 8 }],
   })
@@ -446,7 +462,7 @@ test('已有部分预占的原行锁定原仓，但仍可通过+分仓把未占�
   })
 })
 
-test.each(['matched', 'quantity', 'event', 'warehouse', 'unavailable'] as const)(
+test.each(['matched', 'quantity', 'event', 'warehouse', 'credit', 'unavailable'] as const)(
   '分仓前只接受首步释放对应的最新占用，第二次核对为 %s', async stage => {
     const onShortage = vi.fn()
     mixedFailure = 'shortage'
@@ -555,4 +571,37 @@ test.each(['normal', 'delivery', 'render'])('同事占满后先对齐详情和�
   expect(writes).toHaveLength(2)
   expect(writes[1]).toMatchObject({ path: '/api/sale/31/release', body: { expectedReserveFingerprint: 'b'.repeat(64), items: [{ id: 301, qty: 4 }] } })
   expect(writes[1].body).not.toHaveProperty('expectedReservationEventId')
+})
+
+test.each([false, true])('超额按原单发货仓占库，拒绝旧分仓后不把数量挪到原仓，保存时才超额=%s', async changed => {
+  creditOnSubmit = changed
+  if (!changed) previewOverride = { ...multiWhPreview, credit: creditLock }
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={qc}>
+      <SaleReservePanel orderId={31} defaultEditing onShortage={vi.fn()} />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  const button = (name: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === name)
+  const writes = () => calls.filter(c => c.method === 'POST')
+  if (changed) {
+    await waitForReact(() => expect(button('分仓')).toBeTruthy())
+    const main = host.querySelector<HTMLInputElement>('input[aria-label="氮化镓快充头占用库存数量"]')!
+    await act(async () => setInputValue(main, '6'))
+    await act(async () => button('分仓')!.click())
+    expect(button('保存')?.disabled).toBe(false)
+    await act(async () => button('保存')!.click())
+  }
+  await waitForReact(() => expect(host.textContent).toContain('按原明细在原仓占库'))
+  expect(host.textContent).toContain('¥0.0001')
+  expect(host.textContent).not.toContain('首批已发货')
+  expect(button('分仓')).toBeUndefined()
+  expect(host.querySelector('[aria-label="氮化镓快充头发货仓库"]')).toBeNull()
+  expect(host.querySelectorAll('input[type="number"]')).toHaveLength(1)
+  expect(button('保存')?.disabled).toBe(true)
+  expect(writes()).toHaveLength(changed ? 1 : 0)
+  if (changed) expect(writes()[0].body).toMatchObject({splits:[{sourceItemId:301,warehouseId:2,qty:14}]})
+  await act(async () => button('一键全占')!.click())
+  await act(async () => button('保存')!.click())
+  await waitForReact(() => expect(toasts.success).toHaveBeenCalledWith('库存已占用'))
+  expect(writes().at(-1)?.body).toEqual({items:[{id:301,warehouseId:1,warehouseName:'一号华南仓',qty:6}]})
 })

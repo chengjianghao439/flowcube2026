@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict'
+const { warehouseScopeChange } = require('./helpers/warehouseScopeChange')
 
 /**
  * PDA 设备会话回归测试
@@ -295,7 +296,7 @@ async function scenarioSharedReads(ctx, log, admin, second) {
   const userId = created.data?.data?.id
   if (!userId) throw new Error(`创建读取测试账号失败 HTTP ${created.status}`)
   const scope = async warehouseIds => {
-    const response = await http.put(`/api/users/${userId}/warehouse-scope`, { token: admin, json: { warehouseIds } })
+    const response = await http.put(`/api/users/${userId}/warehouse-scope`, { token: admin, json: await warehouseScopeChange(http, admin, userId, warehouseIds) })
     if (!response.ok) throw new Error(`设置测试仓库范围失败 HTTP ${response.status}`)
   }
   try {

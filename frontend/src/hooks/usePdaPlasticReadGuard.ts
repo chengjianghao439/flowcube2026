@@ -1,25 +1,59 @@
-import { useEffect, useRef, useSyncExternalStore } from 'react'
+import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import { getApiClientBaseRevision } from '@/api/clientBase'
+import {
+  getDeviceBindingGeneration, getDeviceBindingSnapshot, getDeviceSession,
+  getLastKnownDeviceWarehouseId, subscribeDeviceBinding,
+} from '@/lib/pdaDeviceBinding'
 import { splitEndpoint, splitOwnerEpoch, splitServerEpoch, subscribeSplitRecovery } from '@/lib/pdaSplitRecovery'
 import { useAuthStore } from '@/store/authStore'
-export function plasticReadContext() {
-  const a = useAuthStore.getState()
-  return JSON.stringify([a.user?.id, a.sessionGeneration, splitOwnerEpoch(), splitServerEpoch(), splitEndpoint()])
+
+export function plasticWarehouseId() {
+  const session = getDeviceSession()
+  return (session ? session.warehouseId : getLastKnownDeviceWarehouseId()) ?? null
 }
-/** 三动作共享的扫描读取保护；隐藏实例不能接收晚到条码结果或反馈。 */
-export function usePdaPlasticReadGuard(active: boolean) {
-  // 裸fill深链没有父级恢复hook，也必须主动订阅合法改址/账号及权限变化。
+
+export function plasticReadContext(includeServerEpoch = true) {
+  const a = useAuthStore.getState()
+  return JSON.stringify([
+    a.user?.id, a.sessionGeneration, splitOwnerEpoch(), includeServerEpoch ? splitServerEpoch() : null, splitEndpoint(),
+    getDeviceBindingGeneration(), plasticWarehouseId(),
+  ])
+}
+
+export function plasticRequestConfig() {
+  const warehouseId = plasticWarehouseId()
+  return {
+    baseURL: splitEndpoint(),
+    _erpApiFallbackTried: true,
+    _apiBaseRevision: getApiClientBaseRevision(),
+    _authSessionGeneration: useAuthStore.getState().sessionGeneration,
+    _pdaBindingGeneration: getDeviceBindingGeneration(),
+    _hasPdaWarehouseSnapshot: warehouseId != null,
+    _pdaWarehouseId: warehouseId,
+    skipGlobalError: true,
+  }
+}
+
+export function usePlasticReadContext() {
+  useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot)
   useSyncExternalStore(subscribeSplitRecovery, splitServerEpoch)
   useAuthStore(s => s.user)
   useAuthStore(s => s.sessionGeneration)
-  const state = useRef({ active, epoch: 0, mounted: true })
-  if (state.current.active !== active) state.current = { ...state.current, active, epoch: state.current.epoch + 1 }
-  useEffect(() => { state.current.mounted = true; return () => { state.current.mounted = false } }, [])
-  return () => {
-    const endpoint = splitEndpoint(), server = splitServerEpoch(), owner = splitOwnerEpoch(), visible = state.current.epoch
-    return {
-      contextKey: plasticReadContext(),
-      current: () => state.current.mounted && state.current.active && state.current.epoch === visible && splitServerEpoch() === server && splitOwnerEpoch() === owner && splitEndpoint() === endpoint,
-      config: { baseURL: endpoint, _erpApiFallbackTried: true, skipGlobalError: true },
-    }
-  }
+  return plasticReadContext()
+}
+
+/** 隐藏、切仓和重新登录后，旧扫码回调及其读取结果均不能进入新作业。 */
+export function usePdaPlasticReadGuard(active: boolean) {
+  const contextKey = usePlasticReadContext()
+  const view = useMemo(() => ({ active, contextKey }), [active, contextKey])
+  const visible = useRef<typeof view | null>(null)
+  useLayoutEffect(() => {
+    visible.current = view
+    return () => { visible.current = null }
+  }, [view])
+  return () => ({
+    contextKey,
+    current: () => active && visible.current === view && plasticReadContext() === contextKey,
+    config: plasticRequestConfig(),
+  })
 }

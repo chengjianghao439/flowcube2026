@@ -5,15 +5,17 @@ const fs = require('node:fs'), path = require('node:path'), vm = require('node:v
 const qty = require('../backend/src/utils/qtyPrecision')
 const AppError = require('../backend/src/utils/AppError')
 const filename = path.join(__dirname, '../backend/src/engine/reservationEngine.js')
-function fixture(total, allowDecimal, transform = source => source) {
+function fixture(total, allowDecimal, transform = source => source, evidence = {}) {
   const events = [], writes = []
   const conn = { async query(sql, params) {
-    if (sql.includes('SUM(qty)')) { events.push('ledger-sum'); return [[{ total }]] }
+    if (sql.includes('SUM(qty)')) { events.push('ledger-sum'); return [[{ total, ...evidence }]] }
     if (sql.includes('allow_decimal_qty')) { events.push('current-policy'); return [[{ id: 7, name: '合成商品', allow_decimal_qty: allowDecimal }]] }
     if (sql.includes('ON DUPLICATE KEY UPDATE reserved=?')) { events.push('cache-write'); writes.push(params); return [{}] }
     throw Error('Unexpected SQL: ' + sql)
   } }
-  const module = { exports: {} }, deps = { '../utils/qtyPrecision': qty, '../utils/AppError': AppError }
+  const module = { exports: {} }, deps = { '../utils/qtyPrecision': qty, '../utils/AppError': AppError,
+    './reservationCoverage': { reservationMismatch: () => new AppError('待核', 409, 'STOCK_RESERVATION_MISMATCH') },
+  }
   vm.runInNewContext(transform(fs.readFileSync(filename, 'utf8')), { module, require: name => deps[name] ?? {} }, { filename })
   return { conn, events, writes, engine: module.exports }
 }
@@ -32,8 +34,21 @@ test('integer and two-decimal violations stop before reserved upsert; caller can
     assert.equal(f.writes.length, 0)
   }
 })
+test('current ledger facts must be positive and conform individually even if their sum looks valid', async () => {
+  for (const [smallest, fractional, code] of [
+    [-1, null, 'STOCK_RESERVATION_MISMATCH'], ['0.00', null, 'STOCK_RESERVATION_MISMATCH'],
+    ['0.25', '2.75', 'QTY_INTEGER_REQUIRED'],
+  ]) {
+    const f = fixture('3.00', 0, undefined, { smallest, fractional })
+    await assert.rejects(f.engine.syncReservedFromLedger(f.conn, 7, 8), { code })
+    assert.equal(f.writes.length, 0)
+  }
+  const f = fixture('3.00', 1, undefined, { smallest: '0.25', fractional: '2.75' })
+  assert.equal(await f.engine.syncReservedFromLedger(f.conn, 7, 8), 3)
+  assert.deepEqual(f.events, ['ledger-sum', 'current-policy', 'cache-write'])
+})
 test('negative guard: deleting the real pre-upsert policy call loses the established refusal', async () => {
-  const line = "  await assertQtyPrecision(conn, [{ productId, qty, label: '同步预占数量' }])"
+  const line = '  await assertQtyPrecision(conn, checks)'
   const f = fixture('0.30', 0, source => { assert.equal(source.split(line).length, 2); return source.replace(line, '') })
   await assert.rejects(async () => { await assert.rejects(f.engine.syncReservedFromLedger(f.conn, 7, 8), e => e.code === 'QTY_INTEGER_REQUIRED') }, e => e.code === 'ERR_ASSERTION')
   assert.equal(f.writes.length, 1)

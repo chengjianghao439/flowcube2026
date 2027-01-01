@@ -1,4 +1,5 @@
 import rawApiClient, { payloadClient as apiClient } from './client'
+import { parseOwnWarehouses } from '@/lib/userWarehouseReview'
 import { collectAllRecords } from './allRecords'
 import { useAuthStore } from '@/store/authStore'
 import type { PaginatedData, QueryParams } from '@/types'
@@ -41,6 +42,11 @@ export async function createUserApi(data: CreateUserParams): Promise<{ id: numbe
   return res
 }
 
+type PersonalConfig = Parameters<typeof apiClient.get>[1]
+function personalWrite(config: PersonalConfig) {
+  return { ...config, skipGlobalError: true, automaticReplay: false as const }
+}
+
 export interface MyInfo {
   id: number
   username: string
@@ -68,19 +74,20 @@ export interface UpdateMyProfileParams {
 }
 
 /** 当前登录用户信息（UserMenu 头像/姓名与个人资料弹窗用，仅需登录态） */
-export async function getMyInfoApi(): Promise<MyInfo | null> {
-  const res = await apiClient.get<MyInfo>('/users/me')
+export async function getMyInfoApi(config?: PersonalConfig): Promise<MyInfo | null> {
+  const res = await apiClient.get<MyInfo>('/users/me', { ...config, skipGlobalError: true })
   return res ?? null
 }
 
 /** 本人自助更新个人资料（仅限姓名/电话/邮箱/岗位/简介） */
-export async function updateMyProfileApi(data: UpdateMyProfileParams): Promise<MyInfo> {
-  return apiClient.put<MyInfo>('/users/me', data, { skipGlobalError: true })
+export async function updateMyProfileApi(data: UpdateMyProfileParams, config?: PersonalConfig): Promise<MyInfo> {
+  return apiClient.put<MyInfo>('/users/me', data, personalWrite(config))
 }
 
 /** 受鉴权拉取本人头像二进制 Blob（兼容浏览器与 Electron file:// 跨源） */
-export async function getMyAvatarBlobApi(version?: string | null, signal?: AbortSignal): Promise<Blob> {
+export async function getMyAvatarBlobApi(version?: string | null, signal?: AbortSignal, config?: PersonalConfig): Promise<Blob> {
   const res = await rawApiClient.get<Blob>('/users/me/avatar', {
+    ...config,
     params: version ? { v: version } : undefined,
     responseType: 'blob',
     skipGlobalError: true,
@@ -90,32 +97,26 @@ export async function getMyAvatarBlobApi(version?: string | null, signal?: Abort
 }
 
 /** 上传或更换本人头像（PNG / JPEG / WebP，≤2MB） */
-export async function uploadMyAvatarApi(file: File): Promise<{ hasAvatar: boolean; avatarUpdatedAt: string | null }> {
+export async function uploadMyAvatarApi(file: File, config?: PersonalConfig): Promise<{ hasAvatar: boolean; avatarUpdatedAt: string | null }> {
   const form = new FormData()
   form.append('file', file)
   return apiClient.post<{ hasAvatar: boolean; avatarUpdatedAt: string | null }>('/users/me/avatar', form, {
+    ...personalWrite(config),
     headers: { 'Content-Type': 'multipart/form-data' },
-    skipGlobalError: true,
   })
 }
 
 /** 移除本人头像，恢复首字母默认头像 */
-export async function removeMyAvatarApi(): Promise<{ hasAvatar: boolean; avatarUpdatedAt: null }> {
-  return apiClient.delete<{ hasAvatar: boolean; avatarUpdatedAt: null }>('/users/me/avatar', {
-    skipGlobalError: true,
+export async function removeMyAvatarApi(config?: PersonalConfig): Promise<{ hasAvatar: boolean; avatarUpdatedAt: null }> {
+  return apiClient.delete<{ hasAvatar: boolean; avatarUpdatedAt: null }>('/users/me/avatar', personalWrite(config))
+}
+
+/** 仅通过本人接口读取，缺失或旧版回包不能按不限仓展示。 */
+export async function getMyWarehouseScopeApi(userId: number, config?: PersonalConfig) {
+  const result = await apiClient.get('/users/me/warehouse-scope', {
+    ...config, params: { review: 1 }, skipGlobalError: true,
   })
-}
-
-interface WarehouseScopeItem {
-  warehouseId: number
-  warehouseName?: string
-  [key: string]: unknown
-}
-
-/** 当前用户仓库范围（UserMenu 展示限仓信息用） */
-export async function getMyWarehouseScopeApi(): Promise<WarehouseScopeItem[]> {
-  const res = await apiClient.get<WarehouseScopeItem[]>('/users/me/warehouse-scope')
-  return res ?? []
+  return parseOwnWarehouses(result, userId)
 }
 
 export async function updateUserApi(id: number, data: UpdateUserParams): Promise<void> {

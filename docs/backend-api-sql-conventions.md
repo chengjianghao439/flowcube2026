@@ -114,6 +114,12 @@
 
 ## 盘点作业回执
 
+`POST /api/stockcheck` 有原键时按账号与固定动作 `stockcheck.create.v2` 串行。事务内对实际下发内容使用 `stableStringify` 和 SHA-256，成功结果含 `id`、`checkNo`、`status`、`warehouseId`、`requestFingerprint`。不因候选变化而改用另一个创建动作。同键异内容拒绝并提示先核对原单，仓库或原单不符时优先按范围和资源保护处理。无键内部调用保留原事务约定，不承诺重试幂等。
+
+`GET /api/system/request-status/:key` 可用 `action=stockcheck.create` 查询当前账号的回执。新客户端同时传原 `warehouseId` 和 `requestFingerprint`。核对原单仓域和当前盘点创建或查看权限，核对回执绑定的实际资源、单号和原经办人。保留旧版正文指纹动作和裸动作的回查。不应仅凭统计数字或列表中出现一张单据判断原请求成功。
+
+盘点的单据、明细、库位和盘盈记录路径编号在登录、权限与端别检查后使用 `validatePositiveIntParam` 校验，要求十进制安全正整数。错误编号返回 `400 INVALID_ID`，不能因数字转换而读写另一资源。已停用的 ERP 手填入口仍按旧约定返回 410。运行 `npm run dev:test-db -- smoke:inventory-pda-boundary` 检查详情、草稿、审批、落账和扫码等路径，保留 PDA 会话与 ERP 限制。
+
 电脑用 `POST /api/stockcheck` 下发任务，草稿可移除明细、确认下发或通过 `POST /:id/cancel-draft` 取消。下发后只读。手填 `PUT /:id/items` 保留 410，不提供业务层手填函数。取消已下发的任务使用 PDA 专用的 `POST /:id/cancel`，不能复用草稿入口。草稿和已下发任务的取消请求分开记录回执。
 
 `POST /:id/items/:itemId/refresh` 在本仓 PDA 提交 `expectedFormalVersion` 和 `X-Request-Key`，保留该商品的重盘回执。审批与驳回分别用 `approve-diff`、`reject-diff`，校验 `stockcheck.approve`、PDA 会话、当前作业仓和 `scan-items` 中的 `reviewVersion`。客户端提交 `expectedReviewVersion`，旧结果返回 409 `STOCKCHECK_REVIEW_CHANGED`。重复提交原请求仅返回原回执，不能影响下一轮审批。
@@ -371,6 +377,18 @@ routes/controller/service 分工及统一 `successResponse` / `AppError` 信封�
 - **迁移必须逐条执行**：`backend/src/database/migrate.js` 经 `sqlStatements.js` 切分后逐条 `query`。整文件当一条多语句发送时，非末条 `CREATE TRIGGER ... <单语句>;` 的函数体会把结尾分号一起写进 `ACTION_STATEMENT`，mysqldump 导出成 `... ); */;;`，导入必然 1064 且备份不可恢复（2026-09-14 事故，见 `docs/backup-restore-trigger-terminator-2026-09-14.md`）。新增触发器迁移后要确认函数体不残留结尾分号；`sqlStatements.js` 不支持 `DELIMITER`，需要时先扩展再写迁移。
 - 后端启动不自动迁移；本地显式 migrate。生产由部署脚本执行，不能把两者混为一谈。
 - 数据库列注释可能过期，状态含义以常量和执行代码为准。不能凭历史迁移文本认定生产已经存在某列。
+
+### 期初送审轮次
+
+迁移 `368_stock_init_approval_round.sql` 在 `stock_init_batches` 末尾增加 `approval_round INT UNSIGNED NOT NULL DEFAULT 0`。保留历史批次及其状态，已有轮次重跑不归零。先查 InnoDB 表及同名列，遇到 `__stock_init_approval_round_368__` 停下核对结构。只尝试 `ALGORITHM=INSTANT`，不支持时停止。升级前检查元数据锁、备份可恢复性和版本兼容性。
+
+若加列后中断，先核对表结构、尝试记录与已执行记录，按迁移失败恢复流程处理，禁止盲目重试。升级后执行严格结构对账。旧客户端首次读取无需依赖新列，部署服务端后，已送审再退回的核实须刷新后重做。停写窗口内统一切换服务端，防止旧服务写入时不推进轮次。
+
+### 有效预占与在途绑定索引
+
+迁移 `367_reservation_active_indexes.sql` 只增加两个非唯一、可见的升序 BTREE 索引。预占按商品、仓库、状态、来源类型、来源编号排列，预计绑定按商品、仓库、释放时间、销售单排列。两组键列、表引擎、已建索引均在第一次改表前核对。遇到 `__reservation_index_shape_367__` 先检查两张表的结构、同名异形及其他名称下的等价索引，不能擅自删除已有索引或绕过预检。
+
+两张表分别以 `ALGORITHM=INPLACE, LOCK=NONE` 补缺。在线建键仍需临时空间和元数据锁，部署前核对磁盘余量、长事务和备份恢复条件。中断后须保留现场，按迁移尝试记录核查实际状态。SQL 能识别已完成的第一张表，执行器仍会拦截未核对的失败尝试。升级后用严格结构对账核验名称、列序、可见性、完整列与非唯一性。
 
 ### 内置模板增量升级
 
@@ -766,6 +784,18 @@ warehouse-tasks.ship的成本快照注释精确为本任务所发物料行在cos
 2026-11-18 仓库运营看板可选指标查询失败时仅将受影响的响应字段设为 `null`，并在 `unavailableMetrics` 返回指标键。错误率同时依赖对应的扫码计数和错误计数，缺任一计数时返回不可用。其余查询结果以及成功取到的零继续返回。恢复后的同一接口移除对应缺失键。详情见 `npm run smoke:warehouse-ops` 的真实 HTTP 降级回归。
 
 委派密码重置的授权helper只接受原`withLockedTarget`锁后actor/target；当前reset权限、既有角色子集和仓范围子集均先于原UPDATE。本批只调用纯读授权helper及完整service被mock的路由，禁止实际密码/凭据测试。采购范围第二批完成的是直接`purchase.create`及本人对应创建结果查询；采购计划转单旧键在scope之前的既有残留未修，不把direct创建修复泛化到convert链。
+
+## 创建回执的事务内重放
+
+调拨与盘点直接重试 POST，在同一连接用 `FOR SHARE` 核对实际命中的成功回执、资源绑定列、正文 ID 和当前原单仓域。调拨按当前调入、调出任一端可见。带创建指纹的调拨允许后续合法改单，原两端都不再可见时拒绝回放。盘点的作业仓必须一致。历史裸动作缺少正文指纹，调拨还要比对两端仓库和方向。同内容重试只返回原单，回执绑定不符报 409，仓域撤销报 403，不补建。
+
+其他出库申请与拣货异常转盘点草稿重试也复用仓库作业回执校验。原单、回执和本次作业仓必须一致。转盘草稿还要求所有已锁的异常都已转入该盘点单，条数与回执相符。其他出库的历史裸动作还要核对回执快照中的商品数量、供应商、单价、用途、备注和是否下发。回执不一致或证据不足时保留原记录，返回 409，不另建单。
+
+## ABC 分档结果与工作簿
+
+`GET /stockcheck/abc` 和 `GET /export/abc` 先应用登录人的仓库范围、有效商品和仓库，再按 `warehouseId`、`abcClass`、`keyword` 筛选。仓库、档位和搜索条件不接受重复参数。分档依仓库、指标降序和商品 ID 升序排列，表格与导出使用相同的次序。
+
+传入分页参数时每批最多 500 条。后续页与基于当前结果的导出携带首批的 `snapshotId`。整仓重算会换一批主键，即便条数不变，版本不符也返回 409 `ABC_RESULTS_CHANGED`。版本用于识别分档替换，不冻结商品名称等档案。旧客户端省略分页时仍返回数组。数组与工作簿均在一个只读快照内分批读取，超过 `EXPORT_MAX_ROWS` 明确拒绝。出库消耗金额按成本计，库存占用金额与统计天数无关。
 
 ## 2026-10-13 指定范围旁路与原销售操作
 

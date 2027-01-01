@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
+const { withReadSnapshot } = require('../../utils/readSnapshot')
 const AppError = require('../../utils/AppError')
-const { assertQtyPrecision, assertQtyScale } = require('../../utils/qtyPrecision')
+const { assertQtyScale } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
@@ -8,8 +9,10 @@ const { normalizePagination } = require('../../utils/pagination')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { outboundScanIntent } = require('../warehouse-tasks/outbound-scan-intent')
-const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { deductFromSpecificContainers, getStockProjection, lockStockDimension, SOURCE_TYPE } = require('../../engine/containerEngine')
+const { MOVE_TYPE, writeOutboundItemLogs, movementMismatch } = require('../../engine/inventoryEngine')
+const { deductOrderLines, scanEvidence, enqueueFinalLabels } = require('../warehouse-tasks/outbound-deduction')
+const { SOURCE_TYPE } = require('../../engine/containerEngine')
+const { prepareApplication } = require('./stock-outbound.application')
 
 const STATUS_NAME = { 1: '草稿', 2: '待出库', 3: '已完成', 4: '已取消' }
 const REASON_LABELS = {
@@ -43,11 +46,11 @@ function fmtOrder(r, items = [], scans = []) {
   }
 }
 
-async function loadItemsAndScans(connOrPool, orderIds) {
+async function loadItemsAndScans(conn, orderIds) {
   const itemsByOrder = new Map()
   const scansByOrder = new Map()
   if (!orderIds.length) return { itemsByOrder, scansByOrder }
-  const [itemRows] = await connOrPool.query(
+  const [itemRows] = await conn.query(
     `SELECT id, order_id, product_id, product_code, product_name, unit,
             required_qty, executed_qty, supplier_id, unit_price, remark
        FROM stock_outbound_order_items
@@ -73,7 +76,7 @@ async function loadItemsAndScans(connOrPool, orderIds) {
     })
     itemsByOrder.set(oid, arr)
   }
-  const [scanRows] = await connOrPool.query(
+  const [scanRows] = await conn.query(
     `SELECT id, order_id, item_id, container_id, barcode, deducted_qty, remaining_after,
             device_id, scanned_by, scanned_by_name, scanned_at
        FROM stock_outbound_order_scans
@@ -112,19 +115,21 @@ async function findAll({ page = 1, pageSize = 20, status = null, warehouseId = n
     where += ' AND (order_no LIKE ? OR warehouse_name LIKE ? OR remark LIKE ?)'
     params.push(like, like, like)
   }
-  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM stock_outbound_orders WHERE ${where}`, params)
-  const [rows] = await pool.query(
-    `SELECT * FROM stock_outbound_orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
-  )
-  const orderIds = rows.map(r => Number(r.id))
-  const { itemsByOrder, scansByOrder } = await loadItemsAndScans(pool, orderIds)
-  return {
-    list: rows.map(r => fmtOrder(r, itemsByOrder.get(Number(r.id)) || [], scansByOrder.get(Number(r.id)) || [])),
-    total: Number(total),
-    page: p,
-    pageSize: ps,
-  }
+  return withReadSnapshot(pool, async conn => {
+    const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total FROM stock_outbound_orders WHERE ${where}`, params)
+    const [rows] = await conn.query(
+      `SELECT * FROM stock_outbound_orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const orderIds = rows.map(r => Number(r.id))
+    const { itemsByOrder, scansByOrder } = await loadItemsAndScans(conn, orderIds)
+    return {
+      list: rows.map(r => fmtOrder(r, itemsByOrder.get(Number(r.id)) || [], scansByOrder.get(Number(r.id)) || [])),
+      total: Number(total),
+      page: p,
+      pageSize: ps,
+    }
+  })
 }
 
 async function listPendingForPda({ scopeWarehouseIds = null, page = 1, pageSize = 100 } = {}) {
@@ -132,11 +137,29 @@ async function listPendingForPda({ scopeWarehouseIds = null, page = 1, pageSize 
 }
 
 async function findById(id, scopeWarehouseIds = null) {
-  const [[row]] = await pool.query('SELECT * FROM stock_outbound_orders WHERE id = ? AND deleted_at IS NULL', [id])
+  return withReadSnapshot(pool, conn => readOrder(conn, id, scopeWarehouseIds))
+}
+
+async function readOrder(conn, id, scopeWarehouseIds) {
+  const [[row]] = await conn.query('SELECT * FROM stock_outbound_orders WHERE id = ? AND deleted_at IS NULL', [id])
   if (!row) throw new AppError('其他出库申请单不存在', 404)
   assertInScope(scopeWarehouseIds, row.warehouse_id, '其他出库申请单')
-  const { itemsByOrder, scansByOrder } = await loadItemsAndScans(pool, [Number(row.id)])
+  const { itemsByOrder, scansByOrder } = await loadItemsAndScans(conn, [Number(row.id)])
   return fmtOrder(row, itemsByOrder.get(Number(row.id)) || [], scansByOrder.get(Number(row.id)) || [])
+}
+
+// 历史创建动作没有请求指纹。只比对首次成功的内容，不因后续下发、执行或取消而改变重试判定。
+function matchesOriginalApplication(data, payload) {
+  if (!Array.isArray(data?.items) || data.items.length !== payload.items.length) return false
+  if (Number(data.warehouseId) !== payload.warehouseId || data.reasonType !== payload.reasonType
+    || Number(data.status) !== (payload.submit ? 2 : 1) || (data.remark ?? null) !== payload.remark) return false
+  return payload.items.every((item, i) => {
+    const original = data.items[i]
+    return !!original && Number(original.productId) === item.productId && Number(original.requiredQty) === item.quantity
+      && (original.supplierId == null ? null : Number(original.supplierId)) === item.supplierId
+      && (original.unitPrice == null ? null : Number(original.unitPrice)) === item.unitPrice
+      && (original.remark ?? null) === item.remark
+  })
 }
 
 async function create({ warehouseId, reasonType = 'other', remark = null, items = [], submit = true, operator, scopeWarehouseIds = null, requestKey = null }) {
@@ -150,72 +173,37 @@ async function create({ warehouseId, reasonType = 'other', remark = null, items 
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    const payload = {
+      warehouseId: Number(warehouseId),
+      reasonType: REASON_LABELS[reasonType] ? reasonType : 'other',
+      remark: remark || null,
+      submit: Boolean(submit),
+      items: items.map(i => ({
+        productId: Number(i.productId),
+        quantity: Number(i.quantity),
+        supplierId: i.supplierId ? Number(i.supplierId) : null,
+        unitPrice: i.unitPrice != null ? Number(i.unitPrice) : null,
+        remark: i.remark || null,
+      })),
+    }
     const requestState = await beginCreationOperationRequest(conn, {
       requestKey,
       action: 'stock_outbound.create',
       userId: operator?.userId ?? null,
-      payload: {
-        warehouseId: Number(warehouseId),
-        reasonType: REASON_LABELS[reasonType] ? reasonType : 'other',
-        remark: remark || null,
-        submit: Boolean(submit),
-        items: items.map(i => ({
-          productId: Number(i.productId),
-          quantity: Number(i.quantity),
-          supplierId: i.supplierId ? Number(i.supplierId) : null,
-          unitPrice: i.unitPrice != null ? Number(i.unitPrice) : null,
-          remark: i.remark || null,
-        })),
-      },
+      payload,
     })
     if (requestState.replay) {
+      const receipt = await require('../../utils/creationReplay').readCreationBinding(conn, requestState)
+      const { assertWorkReceipt, invalid } = require('../warehouse-tasks/warehouse-work-receipt')
+      await assertWorkReceipt(
+        conn, { ...receipt, status: 'success' }, scopeWarehouseIds,
+        { matchedAction: requestState.action, replayWarehouseId: warehouseId },
+      )
+      if (requestState.action === 'stock_outbound.create' && !matchesOriginalApplication(receipt.data, payload)) throw invalid()
       await conn.rollback()
       return requestState.responseData
     }
-    const [[wh]] = await conn.query(
-      'SELECT id, name FROM inventory_warehouses WHERE id = ? AND deleted_at IS NULL AND is_active = 1 FOR SHARE',
-      [warehouseId],
-    )
-    if (!wh) throw new AppError('出库仓库不存在或已停用', 404)
-
-    const pids = [...new Set(items.map(i => Number(i.productId)))].sort((a, b) => a - b)
-    const [prodRows] = await conn.query(
-      'SELECT id, code, name, unit FROM product_items WHERE id IN (?) AND deleted_at IS NULL FOR SHARE',
-      [pids],
-    )
-    const prodMap = new Map(prodRows.map(p => [Number(p.id), p]))
-    await assertQtyPrecision(conn, items.map(i => ({ productId: Number(i.productId), qty: Number(i.quantity), label: '申请出库数量' })))
-    const normalizedItems = items.map(item => {
-      const prod = prodMap.get(Number(item.productId))
-      if (!prod) throw new AppError(`商品 #${item.productId} 不存在`, 404)
-      const q = roundQty(Number(item.quantity))
-      if (!(q > 0)) throw new AppError(`商品「${prod.name}」出库数量必须大于 0`, 400)
-      return {
-        productId: Number(prod.id),
-        productCode: prod.code || '',
-        productName: prod.name || '',
-        unit: prod.unit || '',
-        requiredQty: q,
-        supplierId: item.supplierId ? Number(item.supplierId) : null,
-        unitPrice: item.unitPrice != null ? Number(item.unitPrice) : null,
-        remark: item.remark || null,
-      }
-    })
-
-    // 下发前只做只读可用量预检（不改容器，不预占现货）
-    if (submit) {
-      const qtyByProduct = new Map()
-      for (const it of normalizedItems) {
-        qtyByProduct.set(it.productId, roundQty((qtyByProduct.get(it.productId) || 0) + it.requiredQty))
-      }
-      for (const [pid, reqQty] of qtyByProduct.entries()) {
-        const { available } = await getStockProjection(conn, { productId: pid, warehouseId: Number(warehouseId) })
-        if (available + 1e-9 < reqQty) {
-          const prod = prodMap.get(pid)
-          throw new AppError(`商品「${prod?.name || pid}」当前可用库存 ${available} 不足申请量 ${reqQty}`, 400)
-        }
-      }
-    }
+    const { warehouse: wh, normalizedItems } = await prepareApplication(conn, payload)
 
     const orderNo = await generateDailyCode(conn, 'QTCK', 'stock_outbound_orders', 'order_no')
     const initialStatus = submit ? 2 : 1
@@ -248,29 +236,8 @@ async function create({ warehouseId, reasonType = 'other', remark = null, items 
         [itemValues],
       )
     }
-    const result = {
-      id: orderId,
-      orderNo,
-      warehouseId: Number(warehouseId),
-      warehouseName: wh.name || '',
-      reasonType: REASON_LABELS[reasonType] ? reasonType : 'other',
-      reasonLabel: REASON_LABELS[reasonType] || '其他出库',
-      remark: remark || null,
-      status: initialStatus,
-      statusName: STATUS_NAME[initialStatus] || String(initialStatus),
-      items: normalizedItems.map(it => ({
-        orderId,
-        productId: it.productId,
-        productCode: it.productCode,
-        productName: it.productName,
-        unit: it.unit,
-        requiredQty: it.requiredQty,
-        executedQty: 0,
-        supplierId: it.supplierId,
-        unitPrice: it.unitPrice,
-        remark: it.remark,
-      })),
-    }
+    // 明细编号和时间由数据库生成。在首次提交前固定创建回执，后续状态变更不改写首个响应。
+    const result = await readOrder(conn, orderId, scopeWarehouseIds)
     await completeOperationRequest(conn, requestState, {
       data: result,
       message: submit ? '已提交至 PDA 待出库' : '草稿已保存',
@@ -278,7 +245,7 @@ async function create({ warehouseId, reasonType = 'other', remark = null, items 
       resourceId: orderId,
     })
     await conn.commit()
-    return findById(orderId, scopeWarehouseIds)
+    return result
   } catch (e) {
     await conn.rollback()
     throw e
@@ -298,15 +265,18 @@ async function submitOrder(id, scopeWarehouseIds = null) {
     })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '其他出库申请单')
     if (Number(row.status) !== 1) throw new AppError('只有草稿状态的其他出库申请单可提交下发', 409)
-    const [items] = await conn.query('SELECT product_id, product_name, required_qty FROM stock_outbound_order_items WHERE order_id = ? ORDER BY id', [id])
-    if (!items.length) throw new AppError('申请单无商品明细', 400)
-    await assertQtyPrecision(conn, items.map(i => ({ productId: i.product_id, qty: i.required_qty, label: '申请出库数量' })))
+    const [items] = await conn.query(
+      'SELECT product_id AS productId, required_qty AS quantity, unit_price AS unitPrice FROM stock_outbound_order_items WHERE order_id = ? ORDER BY id FOR SHARE',
+      [id],
+    )
+    await prepareApplication(conn, { warehouseId: Number(row.warehouse_id), items, submit: true })
     await compareAndSetStatus(conn, {
       table: 'stock_outbound_orders', id, fromStatus: 1, toStatus: 2, entityName: '其他出库申请单',
       extraSet: { submitted_at: new Date() },
     })
+    const result = await readOrder(conn, id, scopeWarehouseIds)
     await conn.commit()
-    return findById(id, scopeWarehouseIds)
+    return result
   } catch (e) {
     await conn.rollback()
     throw e
@@ -383,71 +353,16 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
       [id],
     )
     if (!items.length) throw new AppError('其他出库单无商品明细', 400)
-    const itemMap = new Map(items.map(it => [Number(it.id), it]))
-
-    const scansByItem = new Map()
-    const scanPrecisionChecks = []
-    for (const s of scans) {
-      const itemId = Number(s.itemId)
-      const item = itemMap.get(itemId)
-      if (!item) throw new AppError(`出库明细 #${itemId} 不属于本单`, 400)
-      const rawQty = Number(s.qty)
-      assertQtyScale(rawQty, '扫码出库数量')
-      if (!(rawQty > 0)) throw new AppError('扫码出库数量必须大于 0', 400)
-      scanPrecisionChecks.push({ productId: Number(item.product_id), qty: rawQty, label: '扫码出库数量' })
-      const list = scansByItem.get(itemId) || []
-      list.push({ containerId: Number(s.containerId), qty: roundQty(rawQty) })
-      scansByItem.set(itemId, list)
-    }
-    await assertQtyPrecision(conn, scanPrecisionChecks)
+    const warehouseId = Number(row.warehouse_id)
+    const { byItem, productIds: lockProductIds } = await deductOrderLines(conn, { warehouseId, items, scans })
+    const { scanInsertRows, labels } = scanEvidence({
+      id, items, byItem, operator, deviceId,
+      labelKey: (item, d) => `stock_outbound_${id}_${item.id}_${d.containerId}_${d.remainingAfter}`,
+    })
+    const logs = []
     for (const item of items) {
-      const itemScans = scansByItem.get(Number(item.id)) || []
-      const sum = roundQty(itemScans.reduce((acc, s) => acc + s.qty, 0))
-      const reqQty = roundQty(Number(item.required_qty))
-      if (Math.abs(sum - reqQty) > 1e-6) {
-        throw new AppError(`商品「${item.product_name}」扫码数量 ${sum} 与申请量 ${reqQty} 不一致，请核对后再确认`, 400, 'SCAN_QTY_MISMATCH')
-      }
-    }
-
-    // 统一加锁顺序：按 product_id 升序先锁 inventory_stock 维度
-    const lockProductIds = [...new Set(items.map(it => Number(it.product_id)))].sort((a, b) => a - b)
-    for (const pid of lockProductIds) {
-      await lockStockDimension(conn, pid, Number(row.warehouse_id))
-    }
-
-    const scanInsertRows = []
-    const reprintTargets = []
-    for (const item of items) {
-      const itemScans = scansByItem.get(Number(item.id)) || []
-      const { before, after, primaryDeductContainerId, deducted } = await deductFromSpecificContainers(conn, {
-        productId: Number(item.product_id),
-        productName: item.product_name,
-        warehouseId: Number(row.warehouse_id),
-        allocations: itemScans,
-        respectReserved: true,
-      })
-      for (const d of deducted) {
-        scanInsertRows.push([
-          id, Number(item.id), d.containerId, d.barcode, d.taken, d.remainingAfter,
-          deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
-        ])
-        if (Number(d.remainingAfter) > 0) {
-          reprintTargets.push({
-            containerId: d.containerId,
-            barcode: d.barcode,
-            containerType: d.containerType,
-            qty: d.remainingAfter,
-            productName: item.product_name,
-            requestPurpose: 'reprint',
-            jobUniqueKey: `stock_outbound_${id}_${item.id}_${d.containerId}_${d.remainingAfter}`,
-          })
-        }
-      }
-      await conn.query(
-        'UPDATE stock_outbound_order_items SET executed_qty = ? WHERE id = ?',
-        [roundQty(Number(item.required_qty)), item.id],
-      )
-      await writeInventoryLog(conn, {
+      const { before, after, primaryDeductContainerId } = byItem.get(Number(item.id))
+      logs.push({
         moveType: MOVE_TYPE.MANUAL_OUT,
         type: 2,
         productId: Number(item.product_id),
@@ -469,26 +384,20 @@ async function executeByPda(id, { scans, operator, requestKey, scopeWarehouseIds
       })
     }
 
-    if (scanInsertRows.length) {
-      await conn.query(
-        `INSERT INTO stock_outbound_order_scans
-           (order_id, item_id, container_id, barcode, deducted_qty, remaining_after, device_id, scanned_by, scanned_by_name)
-         VALUES ?`,
-        [scanInsertRows],
-      )
-    }
-    let printJobIds = []
-    if (reprintTargets.length) {
-      const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
-      const printRes = await enqueueQtyChangedContainerLabels({
-        conn,
-        warehouseId: Number(row.warehouse_id),
-        createdBy: operator?.userId ?? null,
-        containers: reprintTargets,
-      })
-      const createdPrintIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
-      if (createdPrintIds.length) printJobIds = createdPrintIds
-    }
+    const [updated] = await conn.query(
+      'UPDATE stock_outbound_order_items SET executed_qty = required_qty WHERE order_id = ? AND executed_qty = 0',
+      [id],
+    )
+    if (updated.affectedRows !== items.length) throw movementMismatch()
+    await writeOutboundItemLogs(conn, logs)
+    const [recorded] = await conn.query(
+      `INSERT INTO stock_outbound_order_scans
+         (order_id, item_id, container_id, barcode, deducted_qty, remaining_after, device_id, scanned_by, scanned_by_name)
+       VALUES ?`,
+      [scanInsertRows],
+    )
+    if (recorded.affectedRows !== scanInsertRows.length) throw movementMismatch()
+    const printJobIds = await enqueueFinalLabels(conn, warehouseId, operator, labels)
 
     await compareAndSetStatus(conn, {
       table: 'stock_outbound_orders',

@@ -124,3 +124,15 @@ for (const status of [1, 2, 3]) test('persisted decimal-price PR keeps historica
     assert.equal(f.data.finance_account_transactions.filter(t => t.biz_type === 6).length, 0)
   }
 })
+
+test('两个退款夹具只识别指定采购空值标记，仍拒绝其他表、表达式或附加列', () => {
+  const { refundRows } = require('./helpers/supplier-refunds-projection')
+  const fields = '*, cash_basis IS NOT NULL AS has_cash_basis'
+  const source = [{ id: 1, cash_basis: null }, { id: 2, cash_basis: null, has_cash_basis: 1 }, { id: 3, cash_basis: false }]
+  assert.deepEqual(refundRows('purchase_orders', fields, source).map(r => r.has_cash_basis), [0, 1, 1])
+  assert.equal(Object.hasOwn(source[0], 'has_cash_basis'), false)
+  for (const [table, projection] of [['sale_orders', fields], ['purchase_orders', fields + ', total_amount'],
+    ['purchase_orders', fields.replace('NOT NULL', 'NULL')], ['purchase_orders', 'COUNT(*) AS id']]) {
+    assert.throws(() => refundRows(table, projection, source), /explicit fixture projection/)
+  }
+})

@@ -3,6 +3,9 @@
 // product price/cost lookup, stock actions or receipt-state transitions.
 const AppError=require('../../utils/AppError')
 const cash=require('../../utils/cashMoney')
+const { checkedPartyId } = require('../payments/party-identity')
+const { hasValidNetBalance } = require('../payments/payment-balances')
+const { adjustmentReview, summarizeAdjustments } = require('../payments/record-adjustments')
 const {decimalUnits,halfUp}=require('../accounting/voucher-sale-money')
 const {createHash}=require('node:crypto')
 const POLICY='cash-cents-v1'
@@ -13,7 +16,7 @@ function parseBasis(value){
   if(!snapshot||snapshot.version!==1||snapshot.cashPolicy!==POLICY||!positiveId(snapshot.orderId)||!positiveId(snapshot.supplierId)||!positiveId(snapshot.warehouseId)||!Array.isArray(snapshot.items)||!snapshot.items.length)review('缺少准确原采购身份及行预算')
   const gross=cash.storedCashCents(snapshot.gross,'原采购合计'),ids=new Set(),budgets=new Map()
   for(const row of snapshot.items){
-    if(!positiveId(row.id)||!positiveId(row.productId)||ids.has(Number(row.id))||typeof row.unit!=='string'||!row.unit)review('原采购行身份不唯一或单位缺失')
+    if(!row||!positiveId(row.id)||!positiveId(row.productId)||ids.has(Number(row.id))||typeof row.unit!=='string'||!row.unit)review('原采购行身份不唯一或单位缺失')
     ids.add(Number(row.id));const q=decimalUnits(row.quantity,2),price=decimalUnits(row.unitPrice,8),amount=cash.storedCashCents(row.amount,'原采购行金额')
     if(q<=0n||price<0n||amount<0n)review('原采购量价预算无效')
     budgets.set(Number(row.id),amount)
@@ -85,15 +88,58 @@ function payableProjection(snapshot,auditedRows,executed){
   if(credit<0n)review('已执行退货金额不能为负')
   return {version:1,cashPolicy:POLICY,orderId:Number(b.snapshot.orderId),basisHash:basisHash(snapshot),auditedReceived:vectorText(b,quantityVector(b,auditedRows)),gross:cash.cashText(gross),executedCredit:cash.cashText(credit),pendingCredit:cash.cashText(credit>gross?credit-gross:0n),payable:cash.cashText(gross>credit?gross-credit:0n),executedReturns:executed}
 }
+function proofRows(rows) {
+  return Array.isArray(rows) && rows.every(row => row && typeof row === 'object' && !Array.isArray(row))
+}
+
+function proofReturns(rows) {
+  return proofRows(rows) && rows.every(row => proofRows(row.items))
+}
+
 function parseProof(value){
   try{const p=typeof value==='string'?JSON.parse(value):value;if(p&&p.version===1&&p.cashPolicy===POLICY)return p}catch{}
   review('退货缺少创建时冻结分预算，请取消未执行旧单后重新创建或人工核对历史')
 }
 function returnItems(rows){return rows.map(i=>({id:Number(i.id),purchaseItemId:Number(i.purchase_item_id),productId:Number(i.product_id),unit:i.unit,quantity:String(i.quantity),unitPrice:String(i.unit_price),amount:cash.cashText(cash.storedCashCents(i.amount,'原采购退货行额'))}))}
+// 仅用于无原分预算的旧采购开退货单。应付已扣生效折让，原行退货报价不做二次分摊。
+function assertLegacyPayable(order, projection, rows) {
+  const expected = cash.storedCashCents(projection.payable)
+  if (!rows.length) {
+    if (expected > 0n) review('旧应付缺失或不唯一')
+    return
+  }
+  const record = rows[0]
+  if (rows.some(row => Number(row.id) !== Number(record.id)) || record.order_no !== order.order_no) {
+    review('旧应付来源冲突或不唯一')
+  }
+  const party = checkedPartyId(record.party_id, order.supplier_id, adjustmentReview)
+  const adjustments = rows.filter(row => row.adjustment_id != null).map(row => ({
+    amount: row.amount, status: row.adjustment_status, party_type: row.party_type, party_id: row.adjustment_party_id,
+  }))
+  const { cents } = summarizeAdjustments(adjustments, 1, party)
+  const total = cash.storedCashCents(record.total_amount, '旧应付总额')
+  const paid = cash.storedCashCents(record.paid_amount, '旧已付款')
+  const balance = cash.storedCashCents(record.balance, '旧应付余额')
+  if (total + cents !== expected || !hasValidNetBalance(total, paid, balance)) {
+    review('旧应付与已审收货、已退金额及生效调整不符')
+  }
+}
+
 function legacyBasis(order,rows){
   for(const i of rows){if(decimalUnits(i.unit_price,8)%100000000n!==0n||cash.storedCashCents(i.amount)!==cash.productCents(i.quantity,i.unit_price))review('旧采购小数价或行预算尚不能证明与分预算任意执行同口径')}
   return freezeBasis(order,rows)
 }
+// JSON null、false、0 不能走无冻结依据的旧单分支。原单查询保留数据库 NULL 标记。
+function hasOrderBasis(order) {
+  return order.cash_basis != null || Number(order.has_cash_basis) === 1
+}
+
+// 在新的报价、退货或资金操作前验证当前原单。已成功操作仍沿原回执核对保存的来源。
+function basisForExecution(order, original, row = null) {
+  if (hasOrderBasis(order)) return assertOrderBasis(order, original).snapshot
+  return row ? basisForReturn(order, row, original) : legacyBasis(order, original)
+}
+
 function basisForReturn(order,row,original){
   if(order.cash_basis)return order.cash_basis
   const p=row.cash_execution_basis?parseProof(row.cash_execution_basis):null
@@ -114,15 +160,40 @@ function freezeReturn(snapshot,row,rows,quote){
   validateReturn(snapshot,{...row,cash_execution_basis:p},rows)
   return p
 }
+function assertOriginalItems(basis, original) {
+  if (original.length !== basis.snapshot.items.length) review('原采购行已变化')
+  const byId = new Map(original.map(item => [Number(item.id), item]))
+  for (const source of basis.snapshot.items) {
+    const id = Number(source.id), row = byId.get(id)
+    if (!row || Number(row.order_id) !== Number(basis.snapshot.orderId)
+        || Number(row.product_id) !== Number(source.productId) || row.unit !== source.unit
+        || decimalUnits(row.quantity, 2) !== decimalUnits(source.quantity, 2)
+        || decimalUnits(row.unit_price, 8) !== decimalUnits(source.unitPrice, 8)
+        || cash.storedCashCents(row.amount, '原采购行额') !== basis.budgets.get(id)) {
+      review('原采购量价或行预算已变化')
+    }
+  }
+}
+
+// 冻结依据本身闭合仍不足以说明属于当前采购单。首次结算还没有应付凭据可以交叉核对。
+function assertOrderBasis(order, original) {
+  const basis = parseBasis(order.cash_basis)
+  if (Number(order.id) !== Number(basis.snapshot.orderId)
+      || Number(order.supplier_id) !== Number(basis.snapshot.supplierId)
+      || Number(order.warehouse_id) !== Number(basis.snapshot.warehouseId)
+      || cash.storedCashCents(order.total_amount, '原采购合计') !== basis.gross) {
+    review('原采购单、供应商、仓库或金额与冻结依据不符')
+  }
+  assertOriginalItems(basis, original)
+  return basis
+}
+
 function validateReturn(snapshot,row,rows,original=null){
   const b=parseBasis(snapshot),p=parseProof(row.cash_execution_basis)
   if(Number(row.purchase_order_id)!==Number(b.snapshot.orderId)||Number(row.supplier_id)!==Number(b.snapshot.supplierId)||Number(row.warehouse_id)!==Number(b.snapshot.warehouseId)
     ||p.orderId!==Number(b.snapshot.orderId)||p.basisHash!==basisHash(snapshot)||p.returnId!==Number(row.id)||p.returnNo!==row.return_no
-    ||p.supplierId!==Number(row.supplier_id)||p.warehouseId!==Number(row.warehouse_id)||!Array.isArray(p.items)||!Array.isArray(p.received)||!Array.isArray(p.priorReservations)||!rows.length)review('退货冻结来源身份不一致')
-  if(original){
-    if(original.length!==b.snapshot.items.length)review('原采购行已变化')
-    for(const s of b.snapshot.items){const r=original.find(i=>Number(i.id)===Number(s.id));if(!r||Number(r.order_id)!==Number(b.snapshot.orderId)||Number(r.product_id)!==Number(s.productId)||r.unit!==s.unit||decimalUnits(r.quantity,2)!==decimalUnits(s.quantity,2)||decimalUnits(r.unit_price,8)!==decimalUnits(s.unitPrice,8)||cash.storedCashCents(r.amount,'原采购行额')!==b.budgets.get(Number(s.id)))review('原采购量价或行预算已变化')}
-  }
+    ||p.supplierId!==Number(row.supplier_id)||p.warehouseId!==Number(row.warehouse_id)||!proofRows(p.items)||!proofRows(p.received)||!proofReturns(p.priorReservations)||!rows.length)review('退货冻结来源身份不一致')
+  if (original) assertOriginalItems(b, original)
   const actual=returnItems(rows),saved=new Map(p.items.map(i=>[Number(i.id),i])),ids=new Set()
   for(const i of actual){
     const old=saved.get(i.id),s=b.snapshot.items.find(v=>Number(v.id)===i.purchaseItemId)
@@ -138,7 +209,7 @@ function validateReturn(snapshot,row,rows,original=null){
 }
 function validateProjection(snapshot,value,total){
   const p=parseProof(value)
-  if(!Array.isArray(p.auditedReceived)||!Array.isArray(p.executedReturns))review('原应付缺少已审/已退投影')
+  if(!proofRows(p.auditedReceived)||!proofReturns(p.executedReturns))review('原应付缺少已审/已退投影')
   const expected=payableProjection(snapshot,p.auditedReceived,p.executedReturns)
   for(const key of ['orderId','basisHash','gross','executedCredit','pendingCredit','payable'])if(String(p[key])!==String(expected[key]))review('原应付投影金额或来源不闭合')
   if(cash.storedCashCents(total,'原应付金额')!==cash.storedCashCents(expected.payable))review('原应付金额与原投影不一致')
@@ -153,4 +224,4 @@ function appendReturn(snapshot,projection,total,fact){
   if(cash.storedCashCents(total)-cash.storedCashCents(fact.credit)<0n)review('本次退货超过现有应付总额')
   return next
 }
-module.exports={POLICY,parseBasis,freezeBasis,quantityVector,vectorText,receivedContribution,contribution,cashTarget,basisHash,reserveReturn,payableProjection,parseProof,legacyBasis,basisForReturn,legacyReturn,freezeReturn,validateReturn,validateProjection,appendReturn,review}
+module.exports={POLICY,parseBasis,assertLegacyPayable,assertOrderBasis,hasOrderBasis,basisForExecution,freezeBasis,quantityVector,vectorText,receivedContribution,contribution,cashTarget,basisHash,reserveReturn,payableProjection,parseProof,legacyBasis,basisForReturn,legacyReturn,freezeReturn,validateReturn,validateProjection,appendReturn,review}

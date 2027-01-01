@@ -1,6 +1,4 @@
 import { lazy, Suspense, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { getLowStockPageApi } from '@/api/dashboard'
 import PrioritySales from './PrioritySales'
 const RiskDetails = lazy(()=>import('./RiskDetails'))
 import {
@@ -20,6 +18,7 @@ import {
 import { useNavigate } from 'react-router-dom'
 import {
   useDashboardSummary,
+  useLowStock,
   useAging,
   usePendingApprovalsBrief,
   useCreditWarning,
@@ -186,9 +185,9 @@ function CreditRisk({onOpen}:{onOpen:()=>void}) {
   )
 }
 function StockRisk({onOpen}:{onOpen:()=>void}) {
-  const {data,error} = useQuery({queryKey:['dashboard-low-stock-summary'],queryFn:()=>getLowStockPageApi(1, 'summary')})
+  const { data, error } = useLowStock(10)
   return (
-    <RiskRow label="低库存预警" count={data?.pagination.total} unit="项" icon={Boxes} error={!!error}
+    <RiskRow label="低库存预警" count={error ? undefined : data?.pagination.total} unit="项" icon={Boxes} error={!!error}
       onClick={onOpen} hint="实物库存 ≤ 10 · 查看全部明细" />
   )
 }

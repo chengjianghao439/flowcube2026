@@ -1,3 +1,4 @@
+const { creditBalance, approvalAmountMismatch } = require('../../utils/creditAmounts')
 const { z } = require('zod')
 const {cashCents,cashNumber,roundCashCents}=require('../../utils/cashMoney')
 const AppError = require('../../utils/AppError')
@@ -161,17 +162,14 @@ function saleOperationAction(action, saleOrderId) {
 
 function isApprovedOverrideApplicable(approved, current) {
   if (!approved || !current || !approved.basis_hash || approved.basis_hash !== current.basisHash) return false
-  const sameMoney = (left, right) => Math.abs(Number(left) - Number(right)) <= 0.005
   return Number(approved.customer_id) === Number(current.customerId)
-    && sameMoney(approved.credit_limit, current.creditLimit)
-    && sameMoney(approved.this_amount, current.thisAmount)
-    && Number(approved.over_amount) + 0.005 >= Number(current.overAmount)
+    && approvalAmountMismatch(approved, current) === null
 }
 
 function getOutstandingOrderAmount(totalAmount, discountAmount, paidAmount) {
   const net = getNetOrderAmount(totalAmount, discountAmount)
   const paid = Math.max(0, Number(paidAmount) || 0)
-  return Math.round(Math.max(0, net - paid) * 10000) / 10000
+  return creditBalance(paid, 0, net).available
 }
 
 function calculateDiscountApplied({ discount, shippedGross, orderGross }) {
@@ -189,8 +187,14 @@ function scansForSaleItem(scans, tasks, item) {
   return scans.filter(scan => taskIds.has(Number(scan.task_id)) && Number(scan.product_id) === Number(item.productId))
 }
 
+// 只对数据库中已校验的两位数量求差。用户输入仍按原量校验精度。
+function remainingSaleQty(total, done) {
+  const units = Math.round(Number(total) * 100) - Math.round(Number(done ?? 0) * 100)
+  return Math.max(0, units) / 100
+}
+
 function selectDispatchRows(allRows, { items = null, itemIds = null } = {}) {
-  const availableQty = row => Math.max(0, Math.min(Number(row.quantity), Number(row.reserved_qty)) - Number(row.dispatched_qty))
+  const availableQty = row => remainingSaleQty(Math.min(Number(row.quantity), Number(row.reserved_qty)), row.dispatched_qty)
   let rows = allRows.filter(row => availableQty(row) > 0)
   if (Array.isArray(items) && items.length) {
     const requestedById = new Map()
@@ -245,5 +249,6 @@ module.exports = {
   getOutstandingOrderAmount,
   calculateDiscountApplied,
   scansForSaleItem,
+  remainingSaleQty,
   selectDispatchRows,
 }

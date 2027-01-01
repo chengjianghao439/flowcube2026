@@ -1,7 +1,7 @@
 import { AppliedDateRange } from '@/components/shared/AppliedDateRange'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
 import { REFUND_STATUS_OPTIONS } from './constants'
-import { money } from '@/lib/format'
+import { refundMoney } from './components/refundExecution'
 import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -141,7 +141,7 @@ function RefundWorkspace({ ignoreInitialSearch }: { ignoreInitialSearch: boolean
     { key: 'customerName', title: '客户', width: 120 },
     {
       key: 'amount', title: '退款金额', width: 120, align: 'right',
-      render: (v) => <span className="text-right tabular-nums">{money(Number(v))}</span>,
+      render: (v) => <span className="text-right tabular-nums">{refundMoney(Number(v))}</span>,
     },
     {
       key: 'status', title: '状态', width: 90,

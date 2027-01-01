@@ -5,11 +5,16 @@ const { filterInboundPurchaseRows, filterContainerInboundSources } = require('..
 const AppError = require('../../utils/AppError')
 const { MOVE_TYPE, MOVE_TYPE_LABEL, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { adjustContainerStock, SOURCE_TYPE } = require('../../engine/containerEngine')
-const { getInventoryDisplayProjectionSql } = require('./inventoryProjection')
+const { getInventoryDisplayProjectionSql, displayAvailableQty } = require('./inventoryProjection')
 const { normalizePagination } = require('../../utils/pagination')
 const { getExpectedStock } = require('../../utils/expectedStock')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { assertQtyPrecisionWith } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
+
+// 写入始终使用库存引擎的当前读。此处仅用于需要多次读取的展示或校验。
+function inventorySnapshot(read) {
+  return require('../../utils/readSnapshot').withReadSnapshot(pool, read)
+}
 
 // ─── 库存查询 ─────────────────────────────────────────────────────────────────
 
@@ -22,64 +27,49 @@ const { assertQtyPrecisionWith } = require('../../utils/qtyPrecision')  // 商�
 async function getStockSnapshotForDisplay({ page=1, pageSize=20, keyword='', warehouseId=null, productIds=null, scopeWarehouseIds=null }) {
   const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const like = `%${keyword}%`
-  const scope = scopeFilter(scopeWarehouseIds, 'dims.warehouse_id')
-  const whFilter = (warehouseId ? 'AND dims.warehouse_id=?' : '') + scope.sql
-  const productCondition = productIds ? 'product_id IN (?)' : ''
-  const dimensionFilter = productCondition ? ' WHERE ' + productCondition : ''
-  const containerFilter = productCondition ? ' AND ' + productCondition : ''
-  const filters = [...(productIds ? [productIds, productIds, productIds] : []), like, like,
-    ...(warehouseId ? [warehouseId] : []), ...scope.params]
+  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const dimension = (productIds ? ' AND product_id IN (?)' : '')
+    + (warehouseId ? ' AND warehouse_id = ?' : '') + scope.sql
+  const params = [...(productIds ? [productIds] : []), ...(warehouseId ? [warehouseId] : []), ...scope.params]
+  const filters = [...params, ...params, like, like]
 
-  const [rows] = await pool.query(
-    `SELECT COALESCE(s.id, -((dims.product_id * 1000000) + dims.warehouse_id)) AS id,
-            COALESCE(c.quantity, 0) AS quantity, COALESCE(s.reserved, 0) AS reserved,
-            p.id AS product_id, p.code AS product_code, p.name AS product_name, p.unit,
-            p.article_number, p.spec, p.color,
-            w.id AS warehouse_id, w.name AS warehouse_name
-     FROM (
-       SELECT product_id, warehouse_id FROM inventory_stock${dimensionFilter}
-       UNION
-       SELECT product_id, warehouse_id
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL${containerFilter}
-     ) dims
-     LEFT JOIN (
-       SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL${containerFilter}
+  // 两个来源先分别收紧仓库与商品范围，容器只扫描一次。quantity 只来自 ACTIVE 实物，
+  // 预占和库存行 ID 只来自缓存，缺任一来源时仍保留另一侧有量的维度。
+  const from = `FROM (
+       SELECT product_id, warehouse_id, MAX(stock_id) AS stock_id,
+              SUM(active_qty) AS quantity, SUM(held_qty) AS reserved
+       FROM (
+         SELECT product_id, warehouse_id, id AS stock_id, 0 AS active_qty, reserved AS held_qty
+         FROM inventory_stock WHERE 1=1${dimension}
+         UNION ALL
+         SELECT product_id, warehouse_id, NULL, remaining_qty, 0
+         FROM inventory_containers
+         WHERE status = 1 AND deleted_at IS NULL${dimension}
+       ) facts
        GROUP BY product_id, warehouse_id
-     ) c ON c.product_id = dims.product_id AND c.warehouse_id = dims.warehouse_id
-     LEFT JOIN inventory_stock s ON s.product_id = dims.product_id AND s.warehouse_id = dims.warehouse_id
-     JOIN product_items p ON dims.product_id=p.id AND p.deleted_at IS NULL
-     JOIN inventory_warehouses w ON dims.warehouse_id=w.id AND w.deleted_at IS NULL
-     WHERE (p.code LIKE ? OR p.name LIKE ?) ${whFilter}
-       AND (COALESCE(c.quantity, 0) > 0 OR COALESCE(s.reserved, 0) > 0)
-     ORDER BY p.name ASC, p.id ASC, w.id ASC LIMIT ? OFFSET ?`,
-    [...filters, ps, offset],
-  )
+       HAVING SUM(active_qty) > 0 OR SUM(held_qty) > 0
+     ) dims
+     JOIN product_items p ON dims.product_id = p.id AND p.deleted_at IS NULL
+     JOIN inventory_warehouses w ON dims.warehouse_id = w.id AND w.deleted_at IS NULL
+     WHERE (p.code LIKE ? OR p.name LIKE ?)`
 
-  const [[{total}]] = await pool.query(
-    `SELECT COUNT(*) AS total
-     FROM (
-       SELECT product_id, warehouse_id FROM inventory_stock${dimensionFilter}
-       UNION
-       SELECT product_id, warehouse_id
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL${containerFilter}
-     ) dims
-     JOIN product_items p ON dims.product_id=p.id AND p.deleted_at IS NULL
-     JOIN inventory_warehouses w ON dims.warehouse_id=w.id AND w.deleted_at IS NULL
-     LEFT JOIN (
-       SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL${containerFilter}
-       GROUP BY product_id, warehouse_id
-     ) c ON c.product_id = dims.product_id AND c.warehouse_id = dims.warehouse_id
-     LEFT JOIN inventory_stock s ON s.product_id = dims.product_id AND s.warehouse_id = dims.warehouse_id
-     WHERE (p.code LIKE ? OR p.name LIKE ?) ${whFilter}
-       AND (COALESCE(c.quantity, 0) > 0 OR COALESCE(s.reserved, 0) > 0)`,
-    filters,
-  )
+  async function readPage(conn) {
+    const [rows] = await conn.query(
+      `SELECT COALESCE(dims.stock_id, -((dims.product_id * 1000000) + dims.warehouse_id)) AS id,
+              dims.quantity, dims.reserved, COUNT(*) OVER() AS total,
+              p.id AS product_id, p.code AS product_code, p.name AS product_name, p.unit,
+              p.article_number, p.spec, p.color,
+              w.id AS warehouse_id, w.name AS warehouse_name
+       ${from}
+       ORDER BY p.name ASC, p.id ASC, w.id ASC LIMIT ? OFFSET ?`,
+      [...filters, ps, offset],
+    )
+    if (rows.length || !offset) return { rows, total: Number(rows[0]?.total ?? 0) }
+    // 末页之外没有窗口行携带总数，仅此时在同一个快照内补查。
+    const [[{ total }]] = await conn.query(`SELECT COUNT(*) AS total ${from}`, filters)
+    return { rows, total: Number(total) }
+  }
+  const { rows, total } = offset ? await inventorySnapshot(readPage) : await readPage(pool)
 
   return {
     list: rows.map(r => {
@@ -89,7 +79,7 @@ async function getStockSnapshotForDisplay({ page=1, pageSize=20, keyword='', war
         id: r.id,
         quantity:  onHand,
         reserved,
-        available: Math.max(0, onHand - reserved),
+        available: displayAvailableQty(onHand, reserved),
         productId: r.product_id, productCode: r.product_code, productName: r.product_name, unit: r.unit,
         articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null,
         warehouseId: r.warehouse_id, warehouseName: r.warehouse_name,
@@ -107,23 +97,32 @@ async function getStock(params) {
  * 指定产品在所有启用仓库的可用库存（含库存量为 0 的仓库，CROSS JOIN 保证组合齐全）。
  * 用于「占用库存」分仓选择弹窗——按产品展示各仓可用量供用户挑选，非关键业务判定。
  */
-async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null, includeExpected = false }) {
+async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null, includeExpected = false }, snapshot = null) {
   if (!productIds?.length) return []
+  const read = conn => readAvailability(conn, productIds, scopeWarehouseIds, includeExpected)
+  if (snapshot) return read(snapshot)
+  return includeExpected ? inventorySnapshot(read) : read(pool)
+}
+
+async function readAvailability(conn, productIds, scopeWarehouseIds, includeExpected) {
   const scope = scopeFilter(scopeWarehouseIds, 'w.id')
-  const [rows] = await pool.query(
+  const containerScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const [rows] = await conn.query(
     `SELECT p.id AS product_id, w.id AS warehouse_id, w.name AS warehouse_name,
-            COALESCE(c.quantity, 0) AS quantity, COALESCE(s.reserved, 0) AS reserved
+            COALESCE(c.quantity, 0) AS quantity, COALESCE(s.reserved, 0) AS reserved,
+            COALESCE(c.pickable_quantity, 0) AS pickable_quantity
      FROM product_items p
      CROSS JOIN inventory_warehouses w
      LEFT JOIN (
-       SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity
+       SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity,
+              SUM(CASE WHEN remaining_qty > 0 AND locked_by_task_id IS NULL THEN remaining_qty ELSE 0 END) AS pickable_quantity
        FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL AND product_id IN (?)
+       WHERE status = 1 AND deleted_at IS NULL AND product_id IN (?) ${containerScope.sql}
        GROUP BY product_id, warehouse_id
      ) c ON c.product_id = p.id AND c.warehouse_id = w.id
      LEFT JOIN inventory_stock s ON s.product_id = p.id AND s.warehouse_id = w.id
-     WHERE p.id IN (?) AND w.deleted_at IS NULL ${scope.sql}`,
-    [productIds, productIds, ...scope.params],
+     WHERE p.id IN (?) AND w.deleted_at IS NULL AND w.is_active = 1 ${scope.sql}`,
+    [productIds, ...containerScope.params, productIds, ...scope.params],
   )
 
   // 销售占库预览：把「已提交采购单预计到货量」算进可用（ATP）。默认 false ⇒ 其它场景不引入。
@@ -133,7 +132,7 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
   if (includeExpected && rows.length) {
     const { beijingTodayYmd } = require('../../utils/backendTime')
     const pairs = rows.map(r => ({ productId: r.product_id, warehouseId: r.warehouse_id }))
-    const exp = await getExpectedStock(pool, pairs)
+    const exp = await getExpectedStock(conn, pairs)
     expByPair = exp.byPair
     boundByPair = exp.boundByPair
     for (const item of exp.items) {
@@ -148,73 +147,62 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
     }
   }
 
-  const r2 = n => Math.round(Number(n) * 100) / 100
+  const { roundQty } = require('../../utils/unitConversion')
   return rows.map(r => {
     const key = `${Number(r.product_id)}:${Number(r.warehouse_id)}`
     const quantity = Number(r.quantity)
     const reserved = Number(r.reserved)
     const expected = includeExpected ? (expByPair.get(key) ?? 0) : 0
     const boundExpected = includeExpected ? (boundByPair.get(key) ?? 0) : 0
-    const physicalReserved = Math.max(0, r2(reserved - boundExpected))
-    const physicalAvailable = Math.max(0, r2(quantity - physicalReserved))
-    const expectedAvailable = includeExpected ? Math.max(0, r2(expected - boundExpected)) : 0
+    const physicalReserved = Math.max(0, roundQty(reserved - boundExpected))
+    const physicalAvailable = Math.max(0, roundQty(quantity - physicalReserved))
+    const expectedAvailable = includeExpected ? Math.max(0, roundQty(expected - boundExpected)) : 0
     return {
       productId: r.product_id,
       warehouseId: r.warehouse_id,
       warehouseName: r.warehouse_name,
       quantity,
+      pickableQuantity: Number(r.pickable_quantity),
       reserved,
       expected,
       boundExpected,
       physicalAvailable,
       expectedAvailable,
       earliestExpectedDate: earliestExpectedByPair.get(key) ?? null,
-      available: Math.max(0, r2(quantity + expected - reserved)),
+      available: Math.max(0, roundQty(quantity + expected - reserved)),
     }
   })
 }
 
 // ─── 流水记录 ─────────────────────────────────────────────────────────────────
 
-async function getLogs({ page=1, pageSize=20, type=null, productId=null, warehouseId=null, startDate=null, endDate=null, scopeWarehouseIds=null }) {
-  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
-  const conditions = ['1=1']
-  const params = []
-  if (type) { conditions.push('l.type=?'); params.push(type) }
-  if (productId) { conditions.push('l.product_id=?'); params.push(productId) }
-  if (warehouseId) { conditions.push('l.warehouse_id=?'); params.push(warehouseId) }
-  // 日期用半开区间，与 /export/inventory-logs 同一口径（流水按天累积，列表默认带窗口以免取齐全表）
-  if (startDate) { conditions.push('l.created_at >= ?'); params.push(`${String(startDate).slice(0, 10)} 00:00:00`) }
-  if (endDate) { conditions.push('l.created_at < DATE_ADD(?, INTERVAL 1 DAY)'); params.push(String(endDate).slice(0, 10)) }
-  const scope = scopeFilter(scopeWarehouseIds, 'l.warehouse_id')
-  const where = conditions.join(' AND ') + scope.sql
-
-  const [rows] = await pool.query(
-    `SELECT l.*, p.code AS product_code, p.name AS product_name, p.unit,
-            p.article_number, p.spec, p.color,
-            w.name AS warehouse_name, s.name AS supplier_name
-     FROM inventory_logs l
-     JOIN product_items p ON l.product_id=p.id
-     JOIN inventory_warehouses w ON l.warehouse_id=w.id
-     LEFT JOIN supply_suppliers s ON l.supplier_id=s.id
-     WHERE ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?`,
-    [...params, ...scope.params, ps, offset],
-  )
-
-  const [[{total}]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM inventory_logs l WHERE ${where}`, [...params, ...scope.params],
-  )
-
-  const TYPE_NAMES = { 1:'入库', 2:'出库', 3:'调整' }
+async function getLogs(query) {
+  const { page: currentPage, pageSize: ps, offset } = normalizePagination(query)
+  const { logQuery, logIdentity } = require('./inventory.filters')
+  const { from, where, params } = logQuery(query)
+  const { rows, total } = await inventorySnapshot(async conn => {
+    const [page] = await conn.query(
+      `SELECT l.id, l.type, l.product_id, l.warehouse_id, l.supplier_id, l.operator_id, l.created_at,
+              l.quantity, l.before_qty, l.after_qty, l.unit_price, l.remark, l.operator_name,
+              p.code AS product_code, p.name AS product_name, p.unit, w.name AS warehouse_name,
+              l.container_id, l.log_source_type, l.log_source_ref_id,
+              p.article_number, p.spec, p.color, s.name AS supplier_name
+       ${from}
+       LEFT JOIN supply_suppliers s ON l.supplier_id=s.id
+       WHERE ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    )
+    const [[count]] = await conn.query(`SELECT COUNT(*) AS total FROM inventory_logs l WHERE ${where}`, params)
+    return { rows: page, total: Number(count.total) }
+  })
   return {
     list: rows.map(r => ({
-      id: r.id, type: r.type, typeName: TYPE_NAMES[r.type],
-      productId: r.product_id, productCode: r.product_code, productName: r.product_name, unit: r.unit,
+      id: r.id, type: r.type, ...logIdentity(r),
+      productId: r.product_id, unit: r.unit, warehouseId: r.warehouse_id,
       articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null,
-      warehouseId: r.warehouse_id, warehouseName: r.warehouse_name,
       supplierId: r.supplier_id, supplierName: r.supplier_name,
       quantity: Number(r.quantity), beforeQty: Number(r.before_qty), afterQty: Number(r.after_qty),
-      unitPrice: r.unit_price ? Number(r.unit_price) : null,
+      unitPrice: r.unit_price != null ? Number(r.unit_price) : null,
       remark: r.remark, operatorId: r.operator_id, operatorName: r.operator_name,
       containerId: r.container_id ?? null,
       logSourceType: r.log_source_type ?? null,
@@ -339,11 +327,17 @@ async function changeStock({ type, productId, warehouseId, supplierId, quantity,
 
 // ─── 库存总览（含分类路径、汇总统计、分页） ───────────────────────────────────
 
-async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, categoryId=null, scopeWarehouseIds=null }) {
-  const { page: currentPage, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+async function getOverview(options) {
+  const pagination = normalizePagination(options)
+  return inventorySnapshot(conn => readOverview(conn, pagination, options))
+}
+
+async function readOverview(conn, { page: currentPage, pageSize: ps, offset }, filters) {
+  const { roundQty } = require('../../utils/unitConversion')
+  const { getTransferInByPairs } = require('../../utils/supplyDemandProjection')
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
   // 1. 加载所有分类，用于路径重建和后代展开
-  const [catRows] = await pool.query(
+  const [catRows] = await conn.query(
     'SELECT id, name, parent_id, path FROM product_categories',
   )
   const catMap = Object.fromEntries(catRows.map(c => [c.id, c]))
@@ -352,48 +346,21 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
     if (!catId || !catMap[catId]) return ''
     const parts = []
     let cur = catMap[catId]
-    while (cur) {
+    const visited = new Set()
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id)
       parts.unshift(cur.name)
       cur = cur.parent_id ? catMap[cur.parent_id] : null
     }
     return parts.join(' > ')
   }
 
-  // 2. 展开 categoryId → 包含所有后代
-  let catIds = null
-  if (categoryId) {
-    const ids = [categoryId]
-    catRows.forEach(c => {
-      if (c.path) {
-        const ancestors = c.path.split('/').filter(Boolean).map(Number)
-        if (ancestors.includes(Number(categoryId))) ids.push(c.id)
-      }
-    })
-    catIds = [...new Set(ids)]
-  }
-
-  // 3. 构建 WHERE 条件
-  const conditions = ['p.deleted_at IS NULL']
-  const baseParams = []
-  if (keyword) {
-    conditions.push('(p.code LIKE ? OR p.name LIKE ?)')
-    baseParams.push(`%${keyword}%`, `%${keyword}%`)
-  }
-  if (warehouseId) {
-    conditions.push('ip.warehouse_id = ?')
-    baseParams.push(warehouseId)
-  }
-  if (catIds) {
-    conditions.push(`p.category_id IN (${catIds.map(() => '?').join(',')})`)
-    baseParams.push(...catIds)
-  }
-  const scope = scopeFilter(scopeWarehouseIds, 'ip.warehouse_id')
-  const where = conditions.join(' AND ') + scope.sql
-  baseParams.push(...scope.params)
+  const { where, baseParams } = require('./inventory.filters').displayWhere(filters, catRows)
 
   // 4. 汇总统计（基于当前筛选条件，含仓库过滤）
-  const [[statsRow]] = await pool.query(
+  const [[statsRow]] = await conn.query(
     `SELECT
+       COUNT(*) AS total,
        COUNT(DISTINCT ip.product_id)     AS total_skus,
        COALESCE(SUM(ip.quantity), 0)     AS total_on_hand,
        COALESCE(SUM(ip.reserved), 0)     AS total_reserved
@@ -407,7 +374,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   // 分单位统计来自同一条只读 SQL，不能由多批明细拼成一个假定同步的全局数量。
   // CAST AS BINARY 保留单位的精确身份，不按数据库默认不区分大小写的排序规则合并别名。
   // 首批携带全局统计，续批由现有 collectAllRecords 保留首批字段，避免重复聚合。
-  const unitRows = currentPage === 1 ? (await pool.query(
+  const unitRows = currentPage === 1 ? (await conn.query(
     `SELECT MIN(p.unit) AS quantity_unit, COUNT(*) AS matched_rows,
        COALESCE(SUM(ip.quantity), 0) AS total_on_hand,
        COALESCE(SUM(ip.reserved), 0) AS total_reserved
@@ -420,11 +387,11 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
   ))[0] : null
 
   // 5. 分页列表
-  const [rows] = await pool.query(
+  const [rows] = await conn.query(
     `SELECT
        -((ip.product_id * 1000000) + ip.warehouse_id) AS id,
        ip.quantity, ip.reserved,
-       NULL AS updated_at,
+       ip.updated_at,
        p.id AS product_id, p.code AS product_code, p.name AS product_name,
        p.unit, p.category_id, p.article_number, p.spec, p.color,
        w.id AS warehouse_id, w.name AS warehouse_name
@@ -436,23 +403,11 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
     [...baseParams, ps, offset],
   )
 
-  // 6. 总条数
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM ${inventoryDisplayProjectionSql} ip
-     JOIN product_items p ON ip.product_id = p.id
-     JOIN inventory_warehouses w ON ip.warehouse_id = w.id AND w.deleted_at IS NULL
-     WHERE ${where}`,
-    baseParams,
-  )
-
+  // 只读取当前页需要的供给，和在库、预占共用一个时点。
   const pairs = rows.map(r => ({ productId: Number(r.product_id), warehouseId: Number(r.warehouse_id) }))
-  const [expected, extraSupply] = pairs.length
-    ? await Promise.all([
-      getExpectedStock(pool, pairs, { includePendingApproval: true }),
-      require('../../utils/supplyDemandProjection').getExtraSupplyDemandByPairs(pool, pairs),
-    ])
-    : [{ byPair: new Map() }, { transferInByPair: new Map() }]
-
+  const expected = pairs.length ? await getExpectedStock(conn, pairs, { includePendingApproval: true }) : null
+  const transferInByPair = pairs.length ? await getTransferInByPairs(conn, pairs) : null
+  const total = Number(statsRow.total)
   const totalOnHand   = Number(statsRow.total_on_hand)
   const totalReserved = Number(statsRow.total_reserved)
 
@@ -461,7 +416,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
       totalSkus:      Number(statsRow.total_skus),
       totalOnHand,
       totalReserved,
-      totalAvailable: Math.max(0, totalOnHand - totalReserved),
+      totalAvailable: displayAvailableQty(totalOnHand, totalReserved),
       ...(unitRows ? { quantitiesByUnit: {
         complete: true,
         matchedRows: unitRows.reduce((sum, row) => sum + Number(row.matched_rows), 0),
@@ -477,14 +432,14 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
       const reserved = Number(r.reserved)
       const dimKey = `${Number(r.product_id)}:${Number(r.warehouse_id)}`
       const poInTransit = Number(expected.byPair.get(dimKey) || 0)
-      const transferInTransit = Number(extraSupply.transferInByPair.get(dimKey) || 0)
+      const transferInTransit = Number(transferInByPair.get(dimKey) || 0)
       return {
         id:           r.id,
         productId:    r.product_id,
         productCode:  r.product_code,
         productName:  r.product_name,
         unit:         r.unit,
-        inTransitQty: Math.round((poInTransit + transferInTransit) * 100) / 100,
+        inTransitQty: roundQty(poInTransit + transferInTransit),
         poInTransitQty: poInTransit,
         transferInTransitQty: transferInTransit,
         articleNumber: r.article_number || null,
@@ -496,7 +451,7 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
         warehouseName: r.warehouse_name,
         onHand,
         reserved,
-        available:    Math.max(0, onHand - reserved),
+        available:    displayAvailableQty(onHand, reserved),
         updatedAt:    r.updated_at,
       }
     }),
@@ -506,8 +461,12 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
 
 // ─── 容器列表（只读，仅返回 ACTIVE 容器）────────────────────────────────────
 
-async function getContainers({ productId, warehouseId, includeLegacy = false, scopeWarehouseIds = null }) {
-  if (warehouseId) assertInScope(scopeWarehouseIds, warehouseId, '库存容器')
+async function getContainers(params) {
+  if (params.warehouseId != null) assertInScope(params.scopeWarehouseIds, params.warehouseId, '库存容器')
+  return inventorySnapshot(conn => readContainers(conn, params))
+}
+
+async function readContainers(conn, { productId, warehouseId, includeLegacy = false, scopeWarehouseIds = null }) {
   const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
   const conditions = [
     'c.product_id = ?',
@@ -525,7 +484,7 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
     params.push(warehouseId)
   }
 
-  const [rows] = await pool.query(
+  const [rows] = await conn.query(
     `SELECT
        c.id, c.barcode,
        c.container_type, c.initial_qty, c.remaining_qty,
@@ -538,13 +497,13 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
        loc.code AS location_code
      FROM inventory_containers c
      JOIN inventory_warehouses w ON c.warehouse_id = w.id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
      WHERE ${conditions.join(' AND ')}${scope.sql}
      ORDER BY c.created_at ASC, c.id ASC`,
     [...params, ...scope.params],
   )
 
-  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  const visible = await filterContainerInboundSources(conn, scopeWarehouseIds, rows)
   return visible.map(r => ({
     id:           r.id,
     barcode:      r.barcode,
@@ -864,104 +823,24 @@ async function traceByProductId(productId, {
  * reports.avgCostReconciliation（成本对账页面）共用，避免同一不变量两套 SQL。
  * 纯只读。scopeWarehouseIds 语义同 scopeFilter（null=不限仓）。
  */
-async function findStockDrift({ productId = null, warehouseId = null, scopeWarehouseIds = null } = {}) {
-  const [scC, scS] = [scopeFilter(scopeWarehouseIds, 'c.warehouse_id'), scopeFilter(scopeWarehouseIds, 's.warehouse_id')]
-  const condC = ['c.status = 1', 'c.deleted_at IS NULL']
-  const paramsC = []
-  if (productId) { condC.push('c.product_id = ?'); paramsC.push(productId) }
-  if (warehouseId) { condC.push('c.warehouse_id = ?'); paramsC.push(warehouseId) }
-
-  // 容器主视角：有 ACTIVE 容器的商品×仓（含缓存为 0 或缺失的）
-  const [cRows] = await pool.query(
-    `SELECT c.product_id AS productId, c.warehouse_id AS warehouseId, MAX(w.name) AS warehouseName,
-            SUM(c.remaining_qty) AS containerQty,
-            COALESCE(s.quantity, 0) AS cacheQty
-     FROM inventory_containers c
-     LEFT JOIN inventory_stock s ON s.product_id = c.product_id AND s.warehouse_id = c.warehouse_id
-     LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     WHERE ${condC.join(' AND ')}${scC.sql}
-     GROUP BY c.product_id, c.warehouse_id`,
-    [...paramsC, ...scC.params],
-  )
-
-  // 缓存主视角补查：缓存有量但无容器（LEFT JOIN 不到的行，仅此方向会漏）
-  const condS = ['s.quantity > 0.0001']
-  const paramsS = []
-  if (productId) { condS.push('s.product_id = ?'); paramsS.push(productId) }
-  if (warehouseId) { condS.push('s.warehouse_id = ?'); paramsS.push(warehouseId) }
-
-  const [sRows] = await pool.query(
-    `SELECT s.product_id AS productId, s.warehouse_id AS warehouseId, w.name AS warehouseName, s.quantity AS cacheQty
-     FROM inventory_stock s
-     LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
-     LEFT JOIN (
-       SELECT product_id, warehouse_id, SUM(remaining_qty) AS sq
-       FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL
-       GROUP BY product_id, warehouse_id
-     ) x ON x.product_id = s.product_id AND x.warehouse_id = s.warehouse_id
-     WHERE ${condS.join(' AND ')}${scS.sql}
-       AND (x.sq IS NULL OR x.sq = 0)`,
-    [...paramsS, ...scS.params],
-  )
-
-  const rows = new Map()
-  for (const r of cRows) {
-    rows.set(`${r.productId}-${r.warehouseId}`, { productId: Number(r.productId), warehouseId: Number(r.warehouseId), warehouseName: r.warehouseName ?? null, containerQty: Number(r.containerQty), cacheQty: Number(r.cacheQty), note: null })
+async function findStockDrift({
+  productId = null, warehouseId = null, scopeWarehouseIds = null, includeReserved = false, previewLimit = null,
+} = {}) {
+  if (previewLimit != null && (!Number.isSafeInteger(previewLimit) || previewLimit < 1)) {
+    throw new AppError('库存对账预览行数无效', 400)
   }
-  for (const r of sRows) {
-    const key = `${r.productId}-${r.warehouseId}`
-    if (rows.has(key)) continue
-    rows.set(key, { productId: Number(r.productId), warehouseId: Number(r.warehouseId), warehouseName: r.warehouseName ?? null, containerQty: 0, cacheQty: Number(r.cacheQty), note: '库存表有量但无在库容器汇总' })
-  }
-
-  let list = [...rows.values()].map(row => {
-    const diffQty = Math.round((row.cacheQty - row.containerQty) * 1000) / 1000
-    return { ...row, diffQty, drifted: Math.abs(row.cacheQty - row.containerQty) > 0.0001 }
+  const { readStockQuantities, readDriftProducts, describeStockDrift } = require('./inventory.drift')
+  const filters = { productId, warehouseId, scopeWarehouseIds }
+  const { rows, reserved, products, matchedRows } = await inventorySnapshot(async conn => {
+    const { rows, matchedRows } = await readStockQuantities(conn, filters, { previewLimit })
+    const reserved = includeReserved
+      ? await require('./inventory.resync').readReservedDrift(conn, scopeWarehouseIds, filters)
+      : undefined
+    const products = await readDriftProducts(conn, rows, reserved)
+    return { rows, reserved, products, matchedRows }
   })
-
-  // 产品信息与单位成本（批量取，避免 N+1）
-  if (list.length) {
-    const [pRows] = await pool.query(
-      `SELECT id, code, name, unit, article_number, spec, color, COALESCE(NULLIF(avg_cost,0), NULLIF(cost_price,0), 0) AS unit_cost,
-         CASE WHEN NULLIF(avg_cost,0) IS NOT NULL THEN 'avg_cost'
-              WHEN NULLIF(cost_price,0) IS NOT NULL THEN 'cost_price'
-              ELSE 'zero_fallback' END AS unit_cost_source
-       FROM product_items WHERE id IN (?) AND deleted_at IS NULL`,
-      [list.map(r => r.productId)],
-    )
-    const pmap = new Map(pRows.map(r => [Number(r.id), r]))
-    list = list.map(row => {
-      const p = pmap.get(row.productId)
-      const unitCost = p ? Number(p.unit_cost) : 0
-      const cacheQty = row.cacheQty
-      const containerQty = row.containerQty
-      return {
-        rowKey: `${row.productId}-${row.warehouseId}`,
-        productId: row.productId,
-        productCode: p ? p.code : '—',
-        productName: p ? p.name : '—',
-        unit: p ? p.unit : '',
-        articleNumber: p ? (p.article_number || null) : null,
-        spec: p ? (p.spec || null) : null,
-        color: p ? (p.color || null) : null,
-        warehouseId: row.warehouseId,
-        warehouseName: row.warehouseName,
-        unitCost,
-        unitCostSource: p ? p.unit_cost_source : 'zero_fallback',
-        cacheQty,
-        containerQty,
-        diffQty: row.diffQty,
-        cacheValue: Math.round(cacheQty * unitCost * 100) / 100,
-        containerValue: Math.round(containerQty * unitCost * 100) / 100,
-        diffValue: Math.round(row.diffQty * unitCost * 100) / 100,
-        drifted: row.drifted,
-        note: row.note,
-      }
-    })
-    list.sort((a, b) => Math.abs(b.diffQty) - Math.abs(a.diffQty) || (a.productName < b.productName ? -1 : 1))
-  }
-  return { list }
+  const result = describeStockDrift(products, rows, reserved)
+  return previewLimit == null ? result : { ...result, matchedRows }
 }
 
 /** 校验容器汇总（ACTIVE）与 inventory_stock.quantity 是否一致（运维入口） */
@@ -993,18 +872,26 @@ async function checkStockConsistency({ productId = null, warehouseId = null, lim
  * 发现时的候选只用于选维度和响应，不把旧汇总写入缓存；重复执行仍幂等。
  * 纯修复动作,不改容器事实(容器是唯一真相,这里只校准缓存)。
  */
-async function resyncStock({ scopeWarehouseIds = null } = {}) {
-  const { list } = await findStockDrift({ scopeWarehouseIds })
-  const drifted = list.filter(r => r.drifted)
-  return require('./inventory.resync').resyncDimensions(pool, drifted, scopeWarehouseIds)
+async function resyncStock({ scopeWarehouseIds = null, confirmation = null } = {}) {
+  const { readStockQuantities } = require('./inventory.drift')
+  const { readReservedDrift, resyncDimensions } = require('./inventory.resync')
+  const { drifted, reserved } = await inventorySnapshot(async conn => {
+    const { rows } = await readStockQuantities(conn, { scopeWarehouseIds }, { differencesOnly: true })
+    const reserved = await readReservedDrift(conn, scopeWarehouseIds)
+    return { drifted: rows.filter(row => row.drifted), reserved }
+  })
+  require('./inventory.reconciliation').assertStockConfirmation(confirmation, scopeWarehouseIds, drifted, reserved)
+  return resyncDimensions(pool, drifted, scopeWarehouseIds, reserved)
 }
 
-async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
-  const [[raw]] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+async function barcodeRows(conn, bc, scopeWarehouseIds) {
+  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
+  const [rows] = await conn.query(
+    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, loc.id AS location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
+            c.remark,
             c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
-            c.locked_by_task_id, p.allow_decimal_qty,
+            c.locked_by_task_id IS NOT NULL AS is_locked, lt.id AS locked_by_task_id, p.allow_decimal_qty,
             p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
             loc.code AS location_code,
@@ -1012,15 +899,31 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
      FROM inventory_containers c
      LEFT JOIN product_items p ON p.id = c.product_id
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
-     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.warehouse_id = c.warehouse_id AND loc.deleted_at IS NULL
+     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id AND lt.warehouse_id = c.warehouse_id
      WHERE c.barcode = ? AND c.deleted_at IS NULL
-       AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))`,
-    [barcode],
+       AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))
+       ${scope.sql}
+     LIMIT 10`,
+    [bc, ...scope.params],
   )
+  return rows
+}
+
+async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
+  return inventorySnapshot(conn => readOperationBarcode(conn, barcode, scopeWarehouseIds))
+}
+
+async function readOperationBarcode(conn, barcode, scopeWarehouseIds) {
+  // 作业入口保留条码存在但无权访问时的 403，随后才检查锁和来源。
+  const [raw] = await barcodeRows(conn, barcode, null)
   if (!raw) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
   assertInScope(scopeWarehouseIds, raw.warehouse_id, '库存条码')
-  const [row] = await filterContainerInboundSources(pool, scopeWarehouseIds, [raw])
+  // 作业端旧版本依赖任务编号拦截。锁的归属不明时不能返回一个看似未锁的容器。
+  if (Number(raw.is_locked) && raw.locked_by_task_id == null) {
+    throw new AppError('该条码仍被锁定，请先核对所属仓库和作业任务', 409, 'CONTAINER_LOCKED')
+  }
+  const [row] = await filterContainerInboundSources(conn, scopeWarehouseIds, [raw])
   return {
     containerId:   row.id,
     barcode:       row.barcode,
@@ -1056,38 +959,21 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
 
 /**
  * PDA 只读库存查询（按条码）：命中容器则返回容器详情（含商品/仓库/库位/剩余量）。
- * 仅查 ACTIVE(1) 与待上架(4) 容器；按 scopeFilter 做仓库数据权限过滤，未命中抛 404。
+ * 查 ACTIVE(1)、待上架(4) 与用空(2)的散件盒；按 scopeFilter 做仓库数据权限过滤，未命中抛 404。
  * 只读接口，不产生任何库存副作用。
  */
 async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
   const bc = String(barcode || '').trim()
   if (!bc) throw new AppError('条码不能为空', 400)
-  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
-            c.remark,
-            c.source_type, c.source_ref_id, c.source_ref_type, c.source_ref_no, c.is_legacy,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            loc.code AS location_code,
-            lt.task_no AS locked_task_no
-     FROM inventory_containers c
-     LEFT JOIN product_items p ON p.id = c.product_id
-     LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
-     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-     WHERE c.barcode = ? AND c.deleted_at IS NULL
-       AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))
-       ${scope.sql}
-     LIMIT 10`,
-    [bc, ...scope.params],
-  )
+  return inventorySnapshot(conn => readBarcodeLookup(conn, bc, scopeWarehouseIds))
+}
+
+async function readBarcodeLookup(conn, bc, scopeWarehouseIds) {
+  const rows = await barcodeRows(conn, bc, scopeWarehouseIds)
   if (!rows.length) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'INVENTORY_BARCODE_NOT_FOUND')
   const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
-  const bindingsMap = await loadProductBindingsMap(pool, rows.map(r => r.product_id), scopeWarehouseIds)
-  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
+  const bindingsMap = await loadProductBindingsMap(conn, rows.map(r => r.product_id), scopeWarehouseIds)
+  const visible = await filterContainerInboundSources(conn, scopeWarehouseIds, rows)
   return visible.map(r => {
     const productBindings = (bindingsMap.get(Number(r.product_id)) || [])
       .filter(b => Number(b.warehouseId) === Number(r.warehouse_id))
@@ -1116,6 +1002,7 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
       containerStatus: Number(r.status) === 4 ? 'waiting_putaway' : Number(r.status) === 2 ? 'empty' : 'stored',
       inTransit:     Number(r.status) === 4 && r.transfer_order_id != null,
       individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
+      locked:         !!Number(r.is_locked),
       lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
       lockedByTaskNo: r.locked_task_no || null,
       isLegacy:      !!Number(r.is_legacy),
@@ -1129,208 +1016,58 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
  * PDA 只读库位查货：扫描库位条码（R…）或库位编码，列出该库位全部在库 ACTIVE 库存条码与散件盒。
  * 受 scopeWarehouseIds（用户范围 ∩ 设备仓）约束，无副作用。
  */
-async function queryByLocation(code, { scopeWarehouseIds = null } = {}) {
+async function queryByLocation(code, options = {}) {
   const cleanCode = String(code || '').trim()
   if (!cleanCode) throw new AppError('库位条码或编码不能为空', 400)
+  const { scopeWarehouseIds = null } = options
   const { findByCode } = require('../locations/locations.service')
-  const loc = await findByCode(cleanCode, scopeWarehouseIds)
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
-            c.inbound_task_id, c.source_type, c.source_ref_type, c.source_ref_id, c.source_ref_no,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            lt.task_no AS locked_task_no
-       FROM inventory_containers c
-       LEFT JOIN product_items p ON p.id = c.product_id
-       LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-      WHERE c.location_id = ? AND c.warehouse_id = ?
-        AND c.status = 1 AND c.remaining_qty > 0 AND c.deleted_at IS NULL
-      ORDER BY c.container_type DESC, p.code ASC, c.id ASC`,
-    [loc.id, loc.warehouseId],
-  )
-  const visible = await filterContainerInboundSources(pool, scopeWarehouseIds, rows)
-  const containers = visible.map(r => ({
-    containerId: r.id,
-    barcode: r.barcode,
-    productId: r.product_id,
-    productCode: r.product_code,
-    productName: r.product_name,
-    articleNumber: r.article_number || null,
-    spec: r.spec || null,
-    color: r.color || null,
-    warehouseId: r.warehouse_id,
-    warehouseName: r.warehouse_name || loc.warehouseName || '',
-    locationId: loc.id,
-    locationCode: loc.code,
-    remainingQty: Number(r.remaining_qty),
-    unit: r.unit,
-    containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-    containerStatus: 'stored',
-    individual: Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-    lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-    lockedByTaskNo: r.locked_task_no || null,
-    isLegacy: !!Number(r.is_legacy),
-    remark: r.remark || null,
-  }))
-  const skuSet = new Set(containers.map(c => c.productId))
-  const totalQty = Math.round(containers.reduce((s, c) => s + Number(c.remainingQty || 0), 0) * 100) / 100
-  return {
-    location: {
-      id: loc.id,
-      code: loc.code,
-      barcode: loc.barcode || null,
-      warehouseId: loc.warehouseId,
-      warehouseName: loc.warehouseName || '',
-      status: loc.status,
-    },
-    summary: {
-      containerCount: containers.length,
-      skuCount: skuSet.size,
-      totalQty,
-    },
-    containers,
-  }
+  const { placeStock } = require('./inventory.place-lookup')
+  return inventorySnapshot(async conn => {
+    const loc = await findByCode(cleanCode, scopeWarehouseIds, null, conn)
+    const data = await placeStock(conn, { locationId: loc.id, warehouseId: loc.warehouseId }, scopeWarehouseIds, options)
+    return {
+      location: {
+        id: loc.id, code: loc.code, barcode: loc.barcode || null, warehouseId: loc.warehouseId,
+        warehouseName: loc.warehouseName || data.containers[0]?.warehouseName || '', status: loc.status,
+      },
+      ...data,
+    }
+  })
 }
 
-/**
- * PDA 只读库存查询（按商品×仓库）：列出该商品在指定仓库的全部在库（ACTIVE）容器。
- * 复用 scopeFilter 过滤仓库数据权限；不提供任何写操作。
- */
-async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null }) {
-  const pid = Number(productId)
-  if (!Number.isFinite(pid) || pid <= 0) throw new AppError('productId 无效', 400)
-  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
-  const wh = warehouseId ? Number(warehouseId) : null
-  const whCond = wh ? 'AND c.warehouse_id = ?' : ''
-  const params = wh ? [pid, wh, ...scope.params] : [pid, ...scope.params]
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit,
-            c.source_type, c.source_ref_id,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            loc.code AS location_code,
-            lt.task_no AS locked_task_no
-     FROM inventory_containers c
-     JOIN product_items p ON p.id = c.product_id
-     JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
-     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-     WHERE c.product_id = ? AND c.status = 1 AND c.deleted_at IS NULL
-       AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
-       ${whCond}
-       ${scope.sql}
-     ORDER BY c.warehouse_id ASC, c.id ASC`,
-    params,
-  )
-  if (!rows.length) return []
-  const first = rows[0]
-  return {
-    productId:     first.product_id,
-    productCode:   first.product_code,
-    productName:   first.product_name,
-    unit:          first.unit,
-    articleNumber: first.article_number || null,
-    spec:          first.spec || null,
-    color:         first.color || null,
-    containers: rows.map(r => ({
-      containerId:   r.id,
-      barcode:       r.barcode,
-      warehouseId:   r.warehouse_id,
-      warehouseName: r.warehouse_name,
-      locationCode:  r.location_code || null,
-      remainingQty:  Number(r.remaining_qty),
-      containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-      individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-      lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-      lockedByTaskNo: r.locked_task_no || null,
-    })),
-  }
+// 商品详情与关键词找货复用相同的容器范围、锁定量与分页口径。
+async function scopedProductGroups(params) {
+  assertInScope(params.scopeWarehouseIds, params.warehouseId, '库存')
+  const { productGroups } = require('./inventory.product-lookup')
+  return inventorySnapshot(conn => productGroups(conn, params))
+}
+
+async function queryByProduct(params) {
+  const [group] = await scopedProductGroups(params)
+  return group ?? []
 }
 
 /**
  * PDA 只读货架查货：扫描货架条码（H…/RCK…）或货架编码，
  * 返回该货架已绑定商品清单 + 该货架全部库位上的在库 ACTIVE 库存条码与散件盒。
  */
-async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function queryByRack(code, options = {}) {
   const cleanCode = String(code || '').trim()
   if (!cleanCode) throw new AppError('货架条码或编码不能为空', 400)
+  const { scopeWarehouseIds = null, pdaWarehouseId = null } = options
   const { resolveTarget } = require('../racks/rack-bindings.service')
-  const resolved = await resolveTarget(cleanCode, { scopeWarehouseIds, pdaWarehouseId })
-  const rack = resolved.rack
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
-            c.inbound_task_id, c.source_type, c.source_ref_type, c.source_ref_id, c.source_ref_no,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            loc.code AS location_code,
-            lt.task_no AS locked_task_no
-       FROM inventory_containers c
-       JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.deleted_at IS NULL
-       LEFT JOIN product_items p ON p.id = c.product_id
-       LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
-       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-      WHERE c.warehouse_id = ? AND TRIM(loc.rack) = ?
-        AND c.status = 1 AND c.remaining_qty > 0 AND c.deleted_at IS NULL
-        AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
-      ORDER BY loc.code ASC, c.container_type DESC, p.code ASC, c.id ASC
-      LIMIT 200`,
-    [resolved.warehouseId, String(rack.code || '').trim()],
-  )
-  // 此入口的账号范围和设备仓分开传递。resolveTarget 已核对交集，来源展示沿用该设备仓。
-  const sourceScope = pdaWarehouseId == null ? scopeWarehouseIds : [Number(resolved.warehouseId)]
-  const visible = await filterContainerInboundSources(pool, sourceScope, rows)
-  const containers = visible.map(r => ({
-    containerId: r.id,
-    barcode: r.barcode,
-    productId: r.product_id,
-    productCode: r.product_code,
-    productName: r.product_name,
-    articleNumber: r.article_number || null,
-    spec: r.spec || null,
-    color: r.color || null,
-    warehouseId: r.warehouse_id,
-    warehouseName: r.warehouse_name || resolved.warehouseName || '',
-    locationId: r.location_id,
-    locationCode: r.location_code || null,
-    remainingQty: Number(r.remaining_qty),
-    unit: r.unit,
-    containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-    containerStatus: 'stored',
-    individual: Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-    lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-    lockedByTaskNo: r.locked_task_no || null,
-    isLegacy: !!Number(r.is_legacy),
-    remark: r.remark || null,
-  }))
-  const skuSet = new Set(containers.map(c => c.productId))
-  const totalQty = Math.round(containers.reduce((s, c) => s + Number(c.remainingQty || 0), 0) * 100) / 100
-  return {
-    rack: {
-      id: rack.id,
-      code: rack.code,
-      name: rack.name || '',
-      barcode: rack.barcode || null,
-      zone: rack.zone || '',
-      warehouseId: resolved.warehouseId,
-      warehouseName: resolved.warehouseName || '',
-      activeLocationCount: rack.activeLocationCount,
-    },
-    summary: {
-      containerCount: containers.length,
-      skuCount: skuSet.size,
-      totalQty,
-      bindingCount: resolved.bindings.length,
-    },
-    bindings: resolved.bindings,
-    containers,
-  }
+  const { placeStock } = require('./inventory.place-lookup')
+  return inventorySnapshot(async conn => {
+    const resolved = await resolveTarget(cleanCode, { scopeWarehouseIds, pdaWarehouseId }, conn)
+    const { warehouseId, rack, bindings } = resolved
+    // 来源可见范围也必须服从设备仓，不能仅按账号包含的仓库判断。
+    const sourceScope = pdaWarehouseId == null ? scopeWarehouseIds : [Number(warehouseId)]
+    const data = await placeStock(conn, { warehouseId, rackCode: rack.code.trim() }, sourceScope, options)
+    return {
+      rack: { ...rack, warehouseId, warehouseName: resolved.warehouseName || '' },
+      bindings, ...data, summary: { ...data.summary, bindingCount: bindings.length },
+    }
+  })
 }
 
 /**
@@ -1339,123 +1076,8 @@ async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = nu
  * 并同时汇总本仓在库总量、可拣量、已锁定占用量及容器分布。
  * 复用 scopeFilter 过滤仓库数据权限；不提供任何写操作。
  */
-async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehouseIds = null }) {
-  const kw = String(keyword || '').trim()
-  if (!kw) throw new AppError('请输入商品编码、名称、货号或扫描商品条码', 400)
-  if (kw.length > 80) throw new AppError('搜索关键词过长', 400)
-
-  const prdMatch = /^(?:P|PRD)(\d+)$/i.exec(kw)
-  const prdId = prdMatch ? Number(prdMatch[1]) : null
-  const like = `%${kw}%`
-  const productCond = prdId
-    ? '(p.id = ? OR p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ? OR p.barcode LIKE ?)'
-    : '(p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ? OR p.barcode LIKE ?)'
-  const productParams = prdId
-    ? [prdId, like, like, like, like, prdId, kw, kw, kw]
-    : [like, like, like, like, kw, kw, kw]
-  const orderExact = prdId
-    ? '(p.id = ?) DESC, (p.barcode = ?) DESC, (p.code = ?) DESC, (p.article_number = ?) DESC, p.code ASC'
-    : '(p.barcode = ?) DESC, (p.code = ?) DESC, (p.article_number = ?) DESC, p.code ASC'
-
-  const [products] = await pool.query(
-    `SELECT p.id, p.code, p.name, p.barcode, p.unit, p.article_number, p.spec, p.color
-       FROM product_items p
-      WHERE p.deleted_at IS NULL
-        AND ${productCond}
-      ORDER BY ${orderExact}
-      LIMIT 20`,
-    productParams,
-  )
-  if (!products.length) return []
-
-  const productIds = products.map(p => Number(p.id))
-  const wh = warehouseId ? Number(warehouseId) : null
-  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
-  const whCond = wh ? 'AND c.warehouse_id = ?' : ''
-  const containerParams = wh ? [productIds, wh, ...scope.params] : [productIds, ...scope.params]
-
-  const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
-  const [bindingsMap, [rows]] = await Promise.all([
-    loadProductBindingsMap(pool, productIds, scopeWarehouseIds, wh),
-    pool.query(
-      `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-              c.remaining_qty, c.initial_qty, c.unit,
-              c.locked_by_task_id,
-              w.name AS warehouse_name,
-              loc.code AS location_code,
-              lt.task_no AS locked_task_no
-       FROM inventory_containers c
-       JOIN inventory_warehouses w ON w.id = c.warehouse_id
-       LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
-       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-       WHERE c.product_id IN (?) AND c.status = 1 AND c.deleted_at IS NULL
-         AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
-         ${whCond}
-         ${scope.sql}
-       ORDER BY c.warehouse_id ASC, (loc.code IS NULL) ASC, loc.code ASC, c.id ASC
-       LIMIT 200`,
-      containerParams,
-    ),
-  ])
-
-  const containersByProduct = new Map()
-  for (const r of rows) {
-    const pid = Number(r.product_id)
-    const list = containersByProduct.get(pid) || []
-    list.push({
-      containerId:    r.id,
-      barcode:        r.barcode,
-      warehouseId:    r.warehouse_id,
-      warehouseName:  r.warehouse_name,
-      locationCode:   r.location_code || null,
-      remainingQty:   Number(r.remaining_qty),
-      containerKind:  Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-      individual:     Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-      lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-      lockedByTaskNo: r.locked_task_no || null,
-    })
-    containersByProduct.set(pid, list)
-  }
-
-  return products.map(p => {
-    const pid = Number(p.id)
-    const containers = containersByProduct.get(pid) || []
-    let totalQty = 0
-    let availableQty = 0
-    let lockedQty = 0
-    for (const c of containers) {
-      totalQty += c.remainingQty
-      if (c.lockedByTaskId != null) lockedQty += c.remainingQty
-      else availableQty += c.remainingQty
-    }
-    const bindings = (bindingsMap.get(pid) || []).map(b => ({
-      id: b.id,
-      warehouseId: b.warehouseId,
-      warehouseName: b.warehouseName,
-      rackId: b.rackId,
-      rackCode: b.rackCode,
-      rackName: b.rackName,
-      rackBarcode: b.rackBarcode,
-      locationId: b.locationId,
-      locationCode: b.locationCode,
-      isPrimary: b.isPrimary,
-    }))
-    return {
-      productId:     pid,
-      productCode:   p.code,
-      productName:   p.name,
-      productBarcode: p.barcode || null,
-      unit:          p.unit || null,
-      articleNumber: p.article_number || null,
-      spec:          p.spec || null,
-      color:         p.color || null,
-      totalQty:      Math.round(totalQty * 100) / 100,
-      availableQty:  Math.round(availableQty * 100) / 100,
-      lockedQty:     Math.round(lockedQty * 100) / 100,
-      bindings,
-      containers,
-    }
-  })
+async function queryByProductKeyword(params) {
+  return scopedProductGroups(params)
 }
 
 /**

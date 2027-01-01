@@ -6,7 +6,7 @@
  * "同客户两单并发都读到旧已用值、双双放行、合计超限"的竞态（docs/claude-md-archive-2026-09-04.md 第 11 节）。
  */
 const { decimalUnits, halfUp } = require('../modules/accounting/voucher-sale-money')
-const { moneyNumber } = require('./decimalMoney')
+const { creditNumber } = require('./creditAmounts')
 const { cashNumber, cashText } = require('./cashMoney')
 const { frozenAmountColumns, frozenAmountJoin, readFrozenAmounts } = require('../modules/sale/sale.frozen-amounts')
 
@@ -19,7 +19,7 @@ function exposureUnits(value) {
   return text.startsWith('-') ? -decimalUnits(text.slice(1), EXPOSURE_SCALE) : decimalUnits(text, EXPOSURE_SCALE)
 }
 function usedAmount(units) {
-  return units > 0n ? moneyNumber(halfUp(units, FOUR_PLACES)) : 0
+  return units > 0n ? creditNumber(halfUp(units, FOUR_PLACES)) : 0
 }
 
 // Keep the unfrozen / legacy DECIMAL calculation intact. For a frozen order, the two cash
@@ -130,7 +130,7 @@ async function getCreditWarningRows(conn) {
         WHERE type=2 AND deleted_at IS NULL AND balance > 0 AND party_id IS NOT NULL
         GROUP BY party_id
      ) adv ON adv.customer_id = c.id
-     WHERE c.deleted_at IS NULL AND c.credit_limit IS NOT NULL AND c.credit_limit > 0`,
+     WHERE c.deleted_at IS NULL AND c.credit_limit IS NOT NULL`,
   )
   const customers = new Map()
   for (const row of rows) {
@@ -140,8 +140,9 @@ async function getCreditWarningRows(conn) {
     }
     if (row.order_id != null) customers.get(id).units += openUnits(readFrozenAmounts(row), row.used_open)
   }
-  return [...customers.values()].filter(c => c.units > 0n).map(({ id, name, credit_limit, units }) =>
-    ({ id, name, credit_limit, used: usedAmount(units) }))
+  // 额度为零表示不允许赊欠。只有未启用（NULL）和合计取四位后没有占用的客户免于预警。
+  return [...customers.values()].map(({ id, name, credit_limit, units }) =>
+    ({ id, name, credit_limit, used: usedAmount(units) })).filter(c => c.used > 0)
 }
 
 module.exports = { getCustomerCreditUsed, getCustomerCreditUsedForOrders, getSaleCreditExposure, getCreditWarningRows }

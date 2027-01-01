@@ -29,3 +29,16 @@ test.each([
   const data = batch(1, 100, true); data.stats.quantitiesByUnit = source
   expect(summarizeInventoryQuantities(data).state).toBe('summary_unavailable')
 })
+
+test.each([0.001, 1.234, -0.01, Number.MAX_SAFE_INTEGER])('汇总异常值 %s 不舍入成可信库存', value => {
+  for (const field of ['onHand', 'reserved'] as const) {
+    const data = batch(1, 100, true)
+    data.stats.quantitiesByUnit!.groups[0][field] = value
+    expect(summarizeInventoryQuantities(data)).toEqual({ state: 'unknown_quantity', groups: [] })
+  }
+})
+test('允许两位数量的计算噪声和预占大于在库，不出现负可用', () => {
+  const data = batch(1, 100, true)
+  Object.assign(data.stats.quantitiesByUnit!.groups[0], { onHand: 0.1 + 0.2, reserved: 0.31 })
+  expect(summarizeInventoryQuantities(data).groups[0]).toEqual({ unit: '个', onHand: 0.3, reserved: 0.31, available: 0 })
+})

@@ -1,5 +1,6 @@
 const { createHash } = require('node:crypto')
 const AppError = require('../../utils/AppError')
+const { lockCountLabels, updateCountLabels } = require('../../engine/countLabelEvidence')
 const { roundQty } = require('../../utils/unitConversion')
 
 function jsonValue(value) {
@@ -162,6 +163,44 @@ function assertCountEvidence(check, item, book, scans, surplus) {
   }
 }
 
+function surplusChanged() {
+  // 归属失效时连取消也可能被拒绝，刷新账面不能修复新标本身。
+  return new AppError('盘盈条码的数量、库位或归属已变化，请暂停操作，联系仓库主管核对原箱和库位', 409, 'STOCKCHECK_SCOPE_CHANGED')
+}
+
+function surplusOwner(check) {
+  return {
+    document: check,
+    refType: 'stockcheck_surplus',
+    changed: surplusChanged,
+  }
+}
+
+// 已持有单头锁。只查本次复扫的明细，或核对整单。缺失的商品行不能被内连接静默丢掉。
+async function readSurplusLabels(conn, check, { surplusId, write = false } = {}) {
+  const [entries] = await conn.query(
+    `SELECT s.*, i.product_id AS owner_product_id
+       FROM inventory_check_surplus_entries s
+       LEFT JOIN inventory_check_items i ON i.id=s.check_item_id AND i.check_id=s.check_id
+      WHERE s.check_id=?${surplusId == null ? '' : ' AND s.id=?'}
+      ORDER BY s.id ASC ${write ? 'FOR UPDATE OF s FOR SHARE OF i' : 'FOR SHARE OF s, i'}`,
+    surplusId == null ? [check.id] : [check.id, surplusId],
+  )
+  if (entries.some(e => !e.owner_product_id || Number(e.product_id) !== Number(e.owner_product_id))) {
+    throw surplusChanged()
+  }
+  return entries
+}
+
+async function lockSurplusLabels(conn, check, entries, execute = false) {
+  await lockCountLabels(conn, surplusOwner(check), entries, { execute })
+}
+
+async function voidSurplusLabels(conn, check) {
+  const entries = await readSurplusLabels(conn, check, { write: true })
+  return updateCountLabels(conn, surplusOwner(check), [], entries)
+}
+
 // 送审、批准和落账共用同一轮核对。单头锁串行化正式表修改，容器当前读防止沿用事务旧快照。
 async function verifyCount(conn, check, itemRows, execute = false) {
   const items = itemRows || (await conn.query(
@@ -188,27 +227,19 @@ async function verifyCount(conn, check, itemRows, execute = false) {
     if (scan.expected_location_id != null) assertLocationInScope(scope, scan.expected_location_id)
     byItem.get(Number(scan.check_item_id)).scans.push(scan)
   }
-  const [surplus] = await conn.query(
-    `SELECT s.*, c.id AS pending_id
-       FROM inventory_check_surplus_entries s
-       LEFT JOIN inventory_containers c ON c.id=s.container_id AND c.product_id=s.product_id
-         AND c.warehouse_id=? AND c.location_id=s.location_id AND c.status=4 AND c.deleted_at IS NULL
-         AND c.remaining_qty=s.qty AND c.barcode=s.barcode AND c.locked_by_task_id IS NULL
-         AND c.source_ref_type='stockcheck_surplus' AND c.source_ref_id=s.check_id
-      WHERE s.check_id=? ORDER BY s.id ASC ${execute ? 'FOR UPDATE' : 'FOR SHARE'}`,
-    [check.warehouse_id, check.id],
-  )
+  const surplus = await readSurplusLabels(conn, check, { write: execute })
   for (const entry of surplus) {
     if (!entry.label_confirmed_at) {
       throw new AppError('还有盘盈新建条码未复扫确认标签，请先复扫', 409, 'STOCKCHECK_SURPLUS_UNCONFIRMED')
     }
     assertLocationInScope(scope, entry.location_id)
     const book = byItem.get(Number(entry.check_item_id))
-    if (!entry.pending_id || !book || book !== books.get(Number(entry.product_id))) {
-      throw changed(check, '盘盈条码的数量、库位或归属已变化')
+    if (!book || book !== books.get(Number(entry.product_id))) {
+      throw surplusChanged()
     }
     book.surplus.push(entry)
   }
+  await lockSurplusLabels(conn, check, surplus, execute)
   for (const item of items) {
     const book = byItem.get(Number(item.id))
     assertCountEvidence(check, item, book, book.scans, book.surplus)
@@ -233,5 +264,6 @@ async function verifyCount(conn, check, itemRows, execute = false) {
 
 module.exports = {
   locationScope, lockLocationScope, assertLocationInScope, scopeLockedError,
+  readSurplusLabels, lockSurplusLabels, voidSurplusLabels,
   readCountBooks, bookBaseline, recordCountScope, countEvidence, fullyCounted, verifyCount,
 }

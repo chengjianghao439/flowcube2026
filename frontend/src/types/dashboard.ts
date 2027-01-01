@@ -1,6 +1,8 @@
 export interface DashboardSummary {
   totalSkus: number
+  /** 旧接口保留合计，仅用于交叉核对。界面按基本单位分别显示。 */
   totalQty: number
+  unitTotals?: Array<{ unit: string | null; qty: number | null }>
   totalValue: number
   pendingPurchaseOrders: number
   saleStatusCounts?: Record<string, number>
@@ -30,8 +32,9 @@ export interface CreditWarning {
     customerName: string
     creditLimit: number
     used: number
-    usageRate: number
-    usageRatePct: number
+    usageRate: number | null
+    usageRatePct: number | null
+    overAmount?: number
     over: boolean
   }>
 }

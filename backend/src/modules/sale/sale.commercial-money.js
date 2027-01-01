@@ -2,24 +2,26 @@
 // Commercial money adapters only; quantities remain WT/WTI and real QA facts.
 const cash=require('../../utils/cashMoney')
 const {financialTarget,assertLegacyCut}=require('./sale.commercial-financial')
-const AppError = require('../../utils/AppError')
+const { invalid, assertReceivableRow, lockConfirmedDispatch } = require('./sale.commercial-ledger')
 const { loadGroups } = require('./sale.commercial-store')
 const { snapshot } = require('./sale.commercial-resolver')
 const { projectCommercialBatch } = require('./sale.commercial-money.math')
 const { roundQty } = require('../../utils/unitConversion')
-function invalid(reason) { throw new AppError(`套单执行记录不完整：${reason}`,409,'SALE_COMMERCIAL_SOURCE_INVALID') }
-async function orderMoney(conn, orderId) {
-  // Current reads select only evidence rows, never the source-budget mutex or another return document.
-  const [dispatch] = await conn.query('SELECT id,confirmed_gross,basis_origin,order_gross_basis,discount_basis FROM sale_dispatch_groups WHERE order_id=? AND confirmed_at IS NOT NULL ORDER BY id FOR SHARE', [orderId])
-  if(dispatch.some(d=>!['real_confirmation','legacy_verified'].includes(d.basis_origin)))invalid('原出库批次的折扣依据尚未核对')
-  if (dispatch.some(d => d.confirmed_gross == null)) invalid('原出库批次缺少成交金额')
+async function orderMoney(conn, orderId, currentTaskId = null) {
+  const { basis, gross, earned, previous } = await lockConfirmedDispatch(conn, orderId, currentTaskId)
   const [returns] = await conn.query('SELECT id,refund_amount,financial_amount FROM sale_commercial_refund_receipts WHERE order_id=? ORDER BY id FOR SHARE', [orderId])
   if(returns.some(r=>r.financial_amount==null))invalid('原退货批次缺少实际账款减少额')
-  const gross=dispatch.reduce((n,d)=>n+cash.storedCashCents(d.confirmed_gross,'套单已确认毛额'),0n),returned=returns.reduce((n,r)=>n+cash.storedCashCents(r.refund_amount,'套单已退毛额'),0n),actual=returns.reduce((n,r)=>n+cash.storedCashCents(r.financial_amount,'套单实际已退净额'),0n)
-  const basis=dispatch.length?{orderGross:dispatch[0].order_gross_basis,discount:dispatch[0].discount_basis}:{orderGross:0,discount:0}
-  if(dispatch.some(d=>cash.storedCashCents(d.order_gross_basis,'套单原总额')!==cash.storedCashCents(basis.orderGross)||cash.storedCashCents(d.discount_basis,'套单原折扣')!==cash.storedCashCents(basis.discount)))invalid('套单出库依据不一致')
-  if(actual!==financialTarget(basis,cash.cashText(returned)))invalid('套单已退实际净额与原分预算不一致')
-  return {returnedFinancial:cash.cashNumber(actual),shippedGross:cash.cashNumber(gross),returnedGross:cash.cashNumber(returned),netEarned:cash.cashNumber(financialTarget(basis,cash.cashText(gross))),financialBasis:basis}
+  const returned = returns.reduce((n, row) => n + cash.storedCashCents(row.refund_amount, '套单已退毛额'), 0n)
+  const actual = returns.reduce((n, row) => n + cash.storedCashCents(row.financial_amount, '套单实际已退净额'), 0n)
+  if (actual !== financialTarget(basis, cash.cashText(returned))) invalid('套单已退实际净额与原分预算不一致')
+  return {
+    returnedFinancial: cash.cashNumber(actual),
+    shippedGross: cash.cashNumber(gross),
+    returnedGross: cash.cashNumber(returned),
+    netEarned: cash.cashNumber(earned),
+    previousReceivable: cash.cashNumber(previous - actual),
+    financialBasis: basis,
+  }
 
 }
 async function prepareShipment(conn, task, sale) {
@@ -78,7 +80,7 @@ async function prepareShipment(conn, task, sale) {
     cumulative+=money.reduce((n,m)=>n+cash.storedCashCents(m.projection.grossAmount),0n)
     assertLegacyCut(basis,cash.cashText(cumulative))
   }
-  return { money,basis, items:wti.map(i => ({ productId:Number(i.product_id),productName:i.product_name,quantity:Number(i.picked_qty),unitPrice:prices.get(Number(i.product_id)) })) }
+  return { money,basis, items:wti.map(i => ({ taskItemId:Number(i.id),productId:Number(i.product_id),productName:i.product_name,quantity:Number(i.picked_qty),unitPrice:prices.get(Number(i.product_id)) })) }
 }
 async function confirmShipment(conn, prepared) {
   const rows = prepared.money.flatMap(m => m.group.components.map((c,n) => [m.dispatchId,c.id,m.group.kind==='kit'?roundQty(c.baseQty*m.quantity):m.quantity,m.projection.components[n].amount]))
@@ -88,4 +90,4 @@ async function confirmShipment(conn, prepared) {
     await conn.query(`UPDATE sale_dispatch_groups SET confirmed_gross=CASE id ${cases} ELSE confirmed_gross END,confirmed_at=NOW(),basis_origin='real_confirmation',order_gross_basis=?,discount_basis=? WHERE id IN (?) AND confirmed_at IS NULL`,[...prepared.money.flatMap(m=>[m.dispatchId,m.projection.grossAmount]),prepared.basis.orderGross,prepared.basis.discount,prepared.money.map(m=>m.dispatchId)])
   }
 }
-module.exports = { orderMoney, prepareShipment, confirmShipment, invalid }
+module.exports = { orderMoney, assertReceivableRow, prepareShipment, confirmShipment, invalid }

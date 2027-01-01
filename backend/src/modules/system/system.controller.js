@@ -132,8 +132,13 @@ const requestStatus = async (req, res, next) => {
     if (/^transfer\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../transfer/transfer.create-receipt').assertTransferCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
-    if (/^stockcheck\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
+    if (receiptContext.requestedAction === 'stockcheck.create' || /^stockcheck\.create(?:\.(?:[a-f0-9]{16}|v2))?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../stockcheck/stockcheck.create-receipt').assertStockcheckCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+      const { requireAnyPermission } = require('../../middleware/auth')
+      const { PERMISSIONS } = require('../../constants/permissions')
+      await new Promise((resolve, reject) => requireAnyPermission([PERMISSIONS.STOCKCHECK_CREATE, PERMISSIONS.STOCKCHECK_VIEW])(
+        req, res, error => error ? reject(error) : resolve(),
+      ))
     }
     if (/^procurement\.plan\.convert(?:\.[1-9]\d*)?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../procurement/procurement.convert-receipt').assertConvertReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
@@ -154,6 +159,11 @@ const requestStatus = async (req, res, next) => {
       if (kinds.size) data.refundRequestVersion = 1
     }
     const assertWorkReceipt = await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
+    // 仅完整的单据动作可声明支持拒绝回查。旧服务或歧义结果的 not_found 不可用于重新提交。
+    if (data.status === 'not_found' && !receiptContext.ambiguous
+        && /^stock_init\.(verify|complete)\.[1-9]\d*$/.test(receiptContext.requestedAction)) {
+      data.stockInitReceiptVersion = 1
+    }
     // 只进入四种打印动作。宽前缀用实际命中动作，查无时仅明确动作可声明协议。
     if (/^print\.(?:sortingBins?|printerTest|jobRetry)$/.test(receiptContext.matchedAction ?? receiptContext.requestedAction)) {
       await require('../print-jobs/print-jobs.issue').checkProtocol(req, res, receiptContext, data)

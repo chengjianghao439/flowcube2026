@@ -1,4 +1,5 @@
 const handlingGuards = require('../disposal/disposal.handling.target-guards')
+const { planTaskDeductions } = require('./warehouse-tasks.shipment-picks')
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')
 const { commitFulfillment } = require('../fulfillment/fulfillment.refresh')
 const { pool } = require('../../config/db')
@@ -131,7 +132,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     await assertQtyPrecision(conn, shipmentRows.map(item => ({ productId: item.product_id,
       productName: item.product_name, qty: item.picked_qty, label: '实际出库数量' })))
   }
-  await assertTaskPickScanClosure(conn, id)
+  const pickScans = await assertTaskPickScanClosure(conn, id, { shipment: true })
   if (strategy.requiresSaleReturnReverseClosure) {
     await assertSaleReturnReverseClosure(conn, id)
   }
@@ -168,7 +169,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
 
   // 与占库侧（sale.service.reserveStock）保持同一加锁顺序：moveStock 会对
   // inventory_stock 行加 FOR UPDATE，多个任务并发出库时若商品顺序不一致会互相等待成死锁。
-  const shipOrder = [...items].sort((a, b) => Number(a.productId) - Number(b.productId))
+  const shipOrder = planTaskDeductions(items, pickScans)
   for (const item of shipOrder) {
     await moveStock(conn, {
       moveType: MOVE_TYPE.TASK_OUT,
@@ -185,6 +186,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       operatorId: operator.userId,
       operatorName: operator.realName,
       lockedByTaskId: id,
+      pickedContainers: item.pickedContainers,
     })
   }
 
@@ -317,7 +319,7 @@ async function getLockedSaleShipItems(conn, task, rows) {
     if (Number(row.picked_qty) && (!price || Number(price.product_id) !== Number(row.product_id))) {
       throw new AppError('出库任务缺少对应的原单明细，请核对',409,reverse ? 'SALE_RETURN_ITEM_LINK_MISSING' : 'SALE_SHIP_SOURCE_CHANGED')
     }
-    return { productId:Number(row.product_id), productName:row.product_name, quantity:Number(row.picked_qty),
+    return { taskItemId:Number(row.id), productId:Number(row.product_id), productName:row.product_name, quantity:Number(row.picked_qty),
       unitPrice:price?.unit_price == null ? null : Number(price.unit_price) }
   })
 }
@@ -338,7 +340,7 @@ async function getLockedPurchaseReturnShipContext(conn, taskRow, lockedReturn) {
       throw new AppError('采购退货任务明细关联或数量不一致，请核对原行后重建任务', 409, 'PURCHASE_RETURN_ITEM_LINK_MISSING')
     }
     used.add(Number(source.id))
-    return { productId: Number(row.product_id), productName: row.product_name, quantity: Number(row.picked_qty), unitPrice: Number(source.unit_price) }
+    return { taskItemId: Number(row.id), productId: Number(row.product_id), productName: row.product_name, quantity: Number(row.picked_qty), unitPrice: Number(source.unit_price) }
   })
   if (used.size !== lockedReturn.items.length) throw new AppError('采购退货任务未覆盖完整原明细，请核对', 409, 'PURCHASE_RETURN_ITEM_LINK_MISSING')
   return { warehouseId: Number(taskRow.warehouse_id), items, totalAmount: items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0) }

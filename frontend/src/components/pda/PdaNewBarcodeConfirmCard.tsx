@@ -1,3 +1,4 @@
+import SplitLocationVerification from './SplitLocationVerification'
 import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { AlertTriangle, CircleCheck, MapPin, ScanBarcode } from 'lucide-react'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -6,6 +7,7 @@ import PdaScanner from '@/components/pda/PdaScanner'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
 import type { NewBarcodeConfirmState } from '@/hooks/useNewBarcodeConfirm'
+import { labelCode } from '@/lib/labelCode'
 import { qty as formatQty } from '@/lib/format'
 
 export interface PdaNewBarcodeConfirmCardProps {
@@ -33,14 +35,11 @@ export default function PdaNewBarcodeConfirmCard({
   confirm,
   readOnly = false,
 }: PdaNewBarcodeConfirmCardProps) {
-  const { items, totalCount, restrictToLoadedItems, confirmedSet, confirmedCount, sessionConfirmedCount, allConfirmed, pct, notice } = confirm
+  const { items, totalCount, restrictToLoadedItems, confirmedSet, confirmedCount, allConfirmed, pct, notice } = confirm
+  if (!readOnly && confirm.replacement) return <SplitLocationVerification confirm={confirm} />
   if (!items.length && totalCount <= 0) return null
   const displayTotal = totalCount > 0 ? totalCount : items.length
-  const progressBadge = restrictToLoadedItems
-    ? `${confirmedCount} / ${displayTotal}`
-    : sessionConfirmedCount > 0
-      ? `本次 +${sessionConfirmedCount} · 剩余 ${displayTotal}`
-      : `剩余 ${displayTotal} 个`
+  const progressBadge = restrictToLoadedItems ? `${confirmedCount} / ${displayTotal}` : null
 
   return (
     <section
@@ -56,16 +55,15 @@ export default function PdaNewBarcodeConfirmCard({
           </p>
           {subtitle && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{subtitle}</p>}
         </div>
-        <PdaQuantityBadge tone={allConfirmed ? 'success' : 'info'}>{progressBadge}</PdaQuantityBadge>
+        {progressBadge && <PdaQuantityBadge tone={allConfirmed ? 'success' : 'info'}>{progressBadge}</PdaQuantityBadge>}
       </div>
 
-      {/* 进度条 */}
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-        <div
-          className={`h-full transition-all duration-200 ${allConfirmed ? 'bg-success' : 'bg-primary'}`}
-          style={{ width: `${pct}%` }}
-        />
-      </div>
+      {restrictToLoadedItems && (
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+          <div className={`h-full transition-all duration-200 ${allConfirmed ? 'bg-success' : 'bg-primary'}`}
+            style={{ width: `${pct}%` }} />
+        </div>
+      )}
 
       {/* 旧条码失效提示 */}
       {oldBarcodes.length > 0 && (
@@ -88,7 +86,7 @@ export default function PdaNewBarcodeConfirmCard({
       )}
 
       {/* 第二步引导（扫码槽固定在页面最底部的 PdaBottomBar） */}
-      {!readOnly && !allConfirmed && (
+      {!readOnly && restrictToLoadedItems && !allConfirmed && (
         <div className="space-y-1 border-t border-border/60 pt-2.5">
           <p className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
             <ScanBarcode className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
@@ -121,7 +119,7 @@ export default function PdaNewBarcodeConfirmCard({
       {/* 新条码逐箱核对清单 */}
       <ul className="divide-y divide-border/60 rounded-xl border border-border/70 bg-background/60">
         {items.map((item) => {
-          const confirmed = confirmedSet.has(item.barcode.trim().toUpperCase())
+          const confirmed = confirmedSet.has(labelCode(item.barcode))
           return (
             <li key={`${item.containerId}-${item.barcode}`} className="flex items-center justify-between gap-2 px-3 py-2">
               <div className="min-w-0 flex-1 space-y-0.5">
@@ -144,7 +142,7 @@ export default function PdaNewBarcodeConfirmCard({
                   {item.productName && <span className="break-words max-w-[160px]">{item.productName}</span>}
                   <span>数量 {formatQty(item.qty)}{item.unit ? ` ${item.unit}` : ''}</span>
                   {item.locationCode && (
-                    <span className="inline-flex items-center gap-0.5 font-mono">
+                    <span className="inline-flex min-w-0 max-w-full items-center gap-0.5 font-mono [overflow-wrap:anywhere]">
                       <MapPin className="h-3 w-3 shrink-0" aria-hidden="true" />
                       {item.locationCode}
                     </span>
@@ -187,11 +185,15 @@ export function PdaNewBarcodeConfirmBottomBar({
       </PdaBottomBar>
     )
   }
+  const target = confirm.replacement
+  const scanTarget = target ? JSON.stringify([target.barcode, target.location?.id]) : 'new-label'
   return (
     <PdaBottomBar>
       <PdaScanner
+        key={scanTarget}
+        scanTarget={scanTarget}
         onScan={confirm.handleScan}
-        placeholder="扫描刚贴好的新条码确认"
+        placeholder={!target ? '扫描刚贴好的新条码确认' : target.location ? '复扫同一新条码' : '扫描实物所在库位'}
         busy={confirm.busy}
         disabled={confirm.busy || !confirm.active}
       />

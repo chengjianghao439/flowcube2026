@@ -98,7 +98,14 @@ test('customer refund execute denies wrong warehouse before raw stored amount',a
   beginTransaction:async()=>{},rollback:async()=>{},release(){},
   query:async()=>[[{sale_order_id:1}]],
  }
- const svc=load('modules/refunds/refund-orders.service.js',{'../../utils/cashMoney':cash,'../../config/db':{pool:{getConnection:async()=>conn,query:conn.query}},'../../utils/AppError':AppError,'../../utils/backendTime':{},'../../utils/codeGenerator':{},'../../utils/statusTransition':{async lockStatusRow(){return {id:1,sale_order_id:1,status:2,amount:'0.0067'}}},'../../utils/operationRequest':{},'../../constants/documentStatusRules':{assertStatusAction(){}},'../../utils/requestContext':{},'../payments/payment-events.service':{},'../payments/reconciliation-statements.service':{},'../finance/finance-accounts.service':{},'../../utils/pagination':{},'../../utils/saleDocumentScope':{async assertSaleDocumentInScope(){throw new AppError('范围拒绝',403,'WAREHOUSE_SCOPE_DENIED')}},'../../utils/selfApprove':{async assertNotSelfApproval(){}}})
+ const svc=load('modules/refunds/refund-orders.service.js',{
+    '../../utils/dateRange': require('../backend/src/utils/dateRange'),
+  '../../utils/readSnapshot': require('../backend/src/utils/readSnapshot'),
+  './refund-orders.proof': require('../backend/src/modules/refunds/refund-orders.proof'),
+  '../payments/advance-refund-proof': require('../backend/src/modules/payments/advance-refund-proof'),
+  '../payments/party-identity': require('../backend/src/modules/payments/party-identity'),
+  '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
+  '../../utils/cashMoney':cash,'../../config/db':{pool:{getConnection:async()=>conn,query:conn.query}},'../../utils/AppError':AppError,'../../utils/backendTime':{},'../../utils/codeGenerator':{},'../../utils/statusTransition':{async lockStatusRow(){return {id:1,sale_order_id:1,status:2,amount:'0.0067'}}},'../../utils/operationRequest':{},'../../constants/documentStatusRules':{assertStatusAction(){}},'../../utils/requestContext':{},'../payments/payment-events.service':{},'../payments/reconciliation-statements.service':{},'../finance/finance-accounts.service':{},'../../utils/pagination':{},'../../utils/saleDocumentScope':{async assertSaleDocumentInScope(){throw new AppError('范围拒绝',403,'WAREHOUSE_SCOPE_DENIED')}},'../../utils/selfApprove':{async assertNotSelfApproval(){}}})
  await assert.rejects(svc.execute(1,{},[2],'key'),e=>e.statusCode===403&&e.code==='WAREHOUSE_SCOPE_DENIED'&&!e.data?.rawAmount)
 })
 test('RT receive/check/putaway deny wrong scope/PDA before money proof or RT locks',async()=>{

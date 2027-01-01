@@ -102,6 +102,19 @@ async function main() {
   }
   const tests = []
   const test = (name, run, isolation = 'REPEATABLE READ') => tests.push({ name, run, isolation })
+  require('./helpers/stockInitLiveEvidence')(test, { conn, unique, operator, warehouse: () => wh, ce })
+  require('./helpers/fifoStockDeduction')(test, { conn, unique, warehouse: () => wh, ce })
+  require('./helpers/physicalLossCoverage')(test, { conn, operator, unique, warehouse: () => wh })
+  test('盘点逐箱结算跨批原箱及盘盈，整仓只同步一次并保留每箱流水', async f => {
+    await require('./helpers/stockcheckBatchPosting').batchPosting({
+      conn, serviceConn, productId: f.productId, wh, ref: unique('SC'), operator,
+    })
+  })
+  test('期初逐箱重核分批更新，激活同商品新标后只同步一次库存', async f => {
+    await require('./helpers/stockInitBatchPosting').batchPosting({
+      conn, serviceConn, productId: f.productId, wh, ref: unique('INIT'), operator,
+    })
+  })
   test('首次上架仅建立一次库存维度，后续上架先锁已有行，再锁条码、汇总及原行回写', async f => {
     const first = await f.container(7, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
     const second = await f.container(3, ce.CONTAINER_STATUS.PENDING_PUTAWAY)
@@ -142,9 +155,18 @@ async function main() {
     } }
     const held = await ce.lockStockDimension(traced, f.productId, wh)
     rereads = 0
+    await conn.query('UPDATE inventory_stock SET quantity=39 WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    assert.equal(await ce.readLockedContainerQuantity(traced, f.productId, wh, held), 0)
+    const [[unchanged]] = await conn.query('SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+    assert.equal(+unchanged.quantity, 39, '锁读容器前量不覆盖原缓存')
+    await assert.rejects(ce.readLockedContainerQuantity(traced, f.productId, wh), { code: 'STOCK_DIMENSION_CHANGED' })
     assert.equal(await ce.syncStockFromContainers(traced, f.productId, wh, held), 0)
     assert.equal(rereads, 1)
+    rereads = 0
+    assert.equal(await ce.syncStockFromContainers(traced, f.productId, wh, held), 0)
+    assert.equal(rereads, 1, '同量写回仍以锁读确认')
     for (const args of [[conn, f.productId, wh], [traced, f.productId + 1, wh], [traced, f.productId, wh + 1]]) {
+      await assert.rejects(ce.readLockedContainerQuantity(...args, held), { code: 'STOCK_DIMENSION_CHANGED' })
       await assert.rejects(ce.syncStockFromContainers(...args, held), { code: 'STOCK_DIMENSION_CHANGED' })
     }
     await conn.query('DELETE FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
@@ -389,6 +411,206 @@ async function main() {
     const [[active]] = await conn.query('SELECT SUM(qty) AS qty FROM stock_reservations WHERE product_id=? AND status=1', [f.productId])
     assert.equal(stock.reserved, Number(active.qty))
   })
+  const mismatch = error => error.statusCode === 409 && error.code === 'STOCK_RESERVATION_MISMATCH'
+  function reserveReturn(f, amount) {
+    return re.reserve(conn, { productId: f.productId, warehouseId: wh, qty: amount, refType: 'purchase_return',
+      refId: f.poId, refNo: '测试退货', includeExpected: false })
+  }
+  for (const kind of ['销售占库', '采购退货']) {
+    test(kind + '拒绝复用少记的预占缓存并保留现场', async f => {
+      await f.container(5)
+      await f.reserve(await f.sale(5), 5)
+      await conn.query('UPDATE inventory_stock SET reserved=4 WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+      const attempted = kind === '销售占库' ? f.reserve(await f.sale(1), 1) : reserveReturn(f, 1)
+      await assert.rejects(attempted, mismatch)
+      assert.equal((await f.stock()).reserved, 4)
+      const [[row]] = await conn.query('SELECT COUNT(*) n, SUM(qty) q FROM stock_reservations WHERE product_id=? AND status=1', [f.productId])
+      assert.deepEqual([Number(row.n), Number(row.q)], [1, 5])
+      assert.equal(await f.bindingQty(), 0)
+    })
+  }
+  test('采购退货只能占未被预占的实物，销售已绑定采购不能再占同等现货', async f => {
+    await f.reserve(await f.sale(3), 3)
+    await f.container(1.01)
+    await reserveReturn(f, 1.01)
+    await assert.rejects(reserveReturn(f, 0.01), { statusCode: 400, code: 'RESERVATION_STOCK_SHORTAGE' })
+    assert.equal((await f.stock()).reserved, 4.01)
+    assert.equal(await f.bindingQty(), 3)
+  })
+  async function additionalSupply(f, count, quantity) {
+    const rows = Array.from({ length: count }, () => [f.poId, f.productId, f.code, '库存回归', '个', quantity, 10, quantity * 10])
+    const [result] = await conn.query(`INSERT INTO purchase_order_items
+      (order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount) VALUES ?`, [rows])
+    return result.insertId
+  }
+  for (const kind of ['单行超占', '采购主单错配', '采购明细丢失', '来源跨仓']) {
+    test('销售预占不能用其他采购行的余量掩盖' + kind, async f => {
+      await f.reserve(await f.sale(5), 5)
+      await additionalSupply(f, 1, 10)
+      if (kind === '单行超占') await conn.query('UPDATE purchase_order_items SET quantity=4 WHERE id=?', [f.poiId])
+      if (kind === '采购主单错配') await conn.query('UPDATE sale_order_expected_bindings SET purchase_order_id=? WHERE purchase_item_id=?', [f.poId + 10000, f.poiId])
+      if (kind === '采购明细丢失') await conn.query('UPDATE sale_order_expected_bindings SET purchase_item_id=? WHERE purchase_item_id=?', [f.poiId + 10000, f.poiId])
+      if (kind === '来源跨仓') await conn.query('UPDATE sale_order_expected_bindings SET warehouse_id=? WHERE purchase_item_id=?', [wh + 10000, f.poiId])
+      await assert.rejects(f.reserve(await f.sale(1), 1), mismatch)
+      assert.equal((await f.stock()).reserved, 5)
+      assert.equal(await f.bindingQty(), 5)
+    })
+  }
+  for (const table of ['inventory_stock', 'stock_reservations', 'sale_order_expected_bindings']) {
+    test('预占写入未命中可回滚整笔并重试 ' + table, async f => {
+      await f.container(1)
+      const sale = await f.sale(2)
+      await conn.query('SAVEPOINT reserve_before')
+      let hits = 0
+      const instrumented = { query(sql, args) {
+        if (new RegExp('^(?:INSERT INTO|UPDATE) ' + table + ' ', 'i').test(sql.trim().replace(/\s+/g, ' ')) &&
+            (table !== 'inventory_stock' || /reserved\s*=.*\+/.test(sql))) {
+          hits++
+          return [{ affectedRows: 0 }]
+        }
+        return conn.query(sql, args)
+      } }
+      await assert.rejects(f.reserve(sale, 2, null, instrumented), mismatch)
+      assert.equal(hits, 1)
+      await conn.query('ROLLBACK TO SAVEPOINT reserve_before')
+      assert.equal((await f.stock()).reserved, 0)
+      assert.equal(await f.bindingQty(), 0)
+      await f.reserve(sale, 2)
+      assert.equal((await f.stock()).reserved, 2)
+      assert.equal(await f.bindingQty(), 1)
+    })
+  }
+  test('销售锁内仅查一次预计供给，502 条绑定分两批精确落账', async f => {
+    await additionalSupply(f, 501, 0.01)
+    const sale = await f.sale(15.01)
+    let writes = 0, supplyReads = 0
+    const observed = { query(sql, args) {
+      if (/INSERT INTO sale_order_expected_bindings/.test(sql)) writes++
+      if (/poi.quantity AS ordered_qty/.test(sql) && /FOR UPDATE/.test(sql)) supplyReads++
+      return conn.query(sql, args)
+    } }
+    await f.reserve(sale, 15.01, null, observed)
+    assert.equal((await f.stock()).reserved, 15.01)
+    assert.equal(await f.bindingQty(sale), 15.01)
+    const [rows] = await conn.query('SELECT purchase_item_id,qty FROM sale_order_expected_bindings WHERE sale_order_id=? ORDER BY id', [sale.saleId])
+    assert.equal(rows.length, 502)
+    assert.deepEqual([Number(rows[0].purchase_item_id), Number(rows[0].qty)], [f.poiId, 10])
+    assert.ok(rows.slice(1).every((r, i) => Number(r.qty) === 0.01 && Number(r.purchase_item_id) > Number(rows[i].purchase_item_id)))
+    assert.deepEqual({ writes, supplyReads }, { writes: 2, supplyReads: 1 })
+  })
+  for (const mode of ['缓存少记', '缓存多记', '在途超出所属预占', '绑定无所属预占', '负数被同单正数抵消']) {
+    test('出库在动箱之前拒绝' + mode, async f => {
+      const box = await f.container(2)
+      await f.container(3)
+      const sale = await f.sale(2), other = await f.sale(4), expectedSale = await f.sale(3)
+      await f.reserve(sale, 1)
+      await f.reserve(other, 4)
+      await f.reserve(expectedSale, 3)
+      if (mode === '缓存少记' || mode === '缓存多记') {
+        if (mode === '缓存多记') await f.container(2)
+        await conn.query('UPDATE inventory_stock SET reserved=? WHERE product_id=? AND warehouse_id=?',
+          [mode === '缓存少记' ? 7 : 9, f.productId, wh])
+      } else if (mode === '在途超出所属预占') {
+        await conn.query('UPDATE sale_order_expected_bindings SET qty=4 WHERE sale_order_id=?', [expectedSale.saleId])
+      } else if (mode === '绑定无所属预占') {
+        const empty = await f.sale(3)
+        await conn.query('UPDATE sale_order_expected_bindings SET sale_order_id=?,sale_order_item_id=? WHERE sale_order_id=?',
+          [empty.saleId, empty.itemId, expectedSale.saleId])
+      } else {
+        await conn.query('UPDATE stock_reservations SET qty=5 WHERE ref_id=? AND product_id=?', [other.saleId, f.productId])
+        await conn.query(`INSERT INTO stock_reservations(product_id,warehouse_id,qty,ref_type,ref_id,ref_no,status)
+          VALUES (?,?,-1,'sale_order',?,'负数预占',1)`, [f.productId, wh, other.saleId])
+      }
+      await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [sale.saleId, box])
+      const snapshot = async () => {
+        const rows = []
+        for (const table of ['stock_reservations', 'sale_order_expected_bindings', 'inventory_containers', 'inventory_stock', 'inventory_logs']) {
+          rows.push((await conn.query('SELECT * FROM ?? WHERE product_id=? AND warehouse_id=? ORDER BY id', [table, f.productId, wh]))[0])
+        }
+        return rows
+      }
+      const before = await snapshot()
+      const requested = mode === '绑定无所属预占' || mode === '负数被同单正数抵消' ? 1 : 2
+      await assert.rejects(f.ship(sale, box, requested), mismatch)
+      assert.deepEqual(await snapshot(), before)
+      if (mode === '缓存少记' || mode === '缓存多记') {
+        assert.equal(await re.syncReservedFromLedger(conn, f.productId, wh), 8)
+        if (mode === '缓存少记') {
+          await assert.rejects(f.ship(sale, box, 2), e => e.code === 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT')
+          await f.container(1)
+        }
+        await f.ship(sale, box, 2)
+        assert.equal((await f.stock()).reserved, 7)
+        assert.equal(await f.bindingQty(expectedSale), 3)
+      }
+    })
+  }
+  test('出库预占扣减未命中时整笔失败，回滚后原箱可继续履约', async f => {
+    const box = await f.container(1.25)
+    const sale = await f.sale(1.25)
+    await f.reserve(sale, 1.25)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [sale.saleId, box])
+    const before = await f.stock()
+    const interrupted = { query(sql, args) {
+      if (/^UPDATE inventory_stock SET reserved\s*=/i.test(sql.trim())) return [{ affectedRows: 0 }]
+      return conn.query(sql, args)
+    } }
+    await conn.query('SAVEPOINT before_fulfill')
+    try {
+      await assert.rejects(ie.moveStock(interrupted, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId,
+        warehouseId: wh, qty: 1.25, refType: 'warehouse_task', refId: sale.saleId, refNo: '未命中',
+        reservationRefType: 'sale_order', reservationRefId: sale.saleId, lockedByTaskId: sale.saleId }), mismatch)
+    } finally { await conn.query('ROLLBACK TO SAVEPOINT before_fulfill') }
+    assert.deepEqual(await f.stock(), before)
+    await f.ship(sale, box, 1.25)
+    const after = await f.stock()
+    assert.deepEqual([after.quantity, after.reserved], [0, 0])
+  })
+  async function shortageFixture(f) {
+    const box = await f.container(7.01)
+    const lost = await f.container(3.01)
+    const own = await f.sale(7.01), other = await f.sale(3.01), expectedSale = await f.sale(2.50)
+    await f.reserve(own, 7.01)
+    await f.reserve(other, 3.01)
+    await f.reserve(expectedSale, 2.50)
+    assert.equal(await f.bindingQty(expectedSale), 2.50)
+    await conn.query('UPDATE sale_order_items SET reserved_qty=quantity WHERE id IN (?)',
+      [[own.itemId, other.itemId, expectedSale.itemId]])
+    // 模拟历史短少，预占和缓存仍相互吻合。第三单完全依赖在途，不能计为现货负担。
+    await conn.query('UPDATE inventory_containers SET status=? WHERE id=?', [ce.CONTAINER_STATUS.VOID, lost])
+    await ce.syncStockFromContainers(conn, f.productId, wh)
+    return { box, own, other, expectedSale }
+  }
+  test('历史短少后本单预占7.01但现货只能取4，另单3.01与在途2.50均受保护', async f => {
+    const { box, own, expectedSale } = await shortageFixture(f)
+    const state = await f.stock()
+    assert.equal(state.quantity, 7.01)
+    assert.equal(state.reserved, 12.52)
+    await assert.rejects(f.ship(own, box, 7.01), e => e.statusCode === 409 && e.code === 'SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT')
+    assert.deepEqual(await f.stock(), state)
+    const [[logs]] = await conn.query('SELECT COUNT(*) n FROM inventory_logs WHERE product_id=? AND ref_type=?', [f.productId, 'warehouse_task'])
+    assert.equal(+logs.n, 0)
+    const check = qty => ie.assertOutboundPhysicalAvailable(conn, { productId: f.productId, warehouseId: wh, qty,
+      reservationRefType: 'sale_order', reservationRefId: own.saleId })
+    await assert.rejects(check(4.01), e => e.statusCode === 409)
+    assert.equal((await check(4)).physicalAvailable, 4)
+    await f.container(3.01)
+    await f.ship(own, box, 7.01)
+    const after = await f.stock()
+    assert.equal(after.quantity, 3.01)
+    assert.equal(after.reserved, 5.51)
+    assert.equal(await f.bindingQty(expectedSale), 2.50)
+  })
+  test('履约预计现货与派单同口径，不能把相同的短少加回每张订单', async f => {
+    const { own, other, expectedSale } = await shortageFixture(f)
+    const { saleDelivery } = require('../backend/src/modules/fulfillment/fulfillment.delivery')
+    const inspect = async sale => (await saleDelivery(conn, { id: sale.saleId, warehouse_id: wh, warehouse_name: '测试仓库',
+      status: 2 }, { roleId: 1 })).items[0]
+    const a = await inspect(own), b = await inspect(other), c = await inspect(expectedSale)
+    assert.deepEqual([a.physical, b.physical, c.physical, c.boundQty], [4, 0, 0, 2.50])
+    assert.equal(a.physicalAvailable, 0)
+    assert.equal(a.stockQty, 7.01)
+  })
   test('出库5件只核销本单2件预占，另单10件保持可履约', async f => {
     const containerId = await f.container(15)
     const sale = await f.sale(5), other = await f.sale(10)
@@ -421,6 +643,115 @@ async function main() {
       })
     }
   }
+  test('一箱对应两条取货明细时只扣一次实物，逐行保留各自数量和原价', async f => {
+    const sale = await f.sale(0.3), box = await f.container(0.3)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [sale.saleId, box])
+    const [[{ barcode }]] = await conn.query('SELECT barcode FROM inventory_containers WHERE id=?', [box])
+    const { planTaskDeductions } = require('../backend/src/modules/warehouse-tasks/warehouse-tasks.shipment-picks')
+    const [group] = planTaskDeductions([
+      { taskItemId:1, productId:f.productId, quantity:0.1, unitPrice:7 },
+      { taskItemId:2, productId:f.productId, quantity:0.2, unitPrice:11 },
+    ], [
+      { cid:box, item_id:1, product_id:f.productId, barcode, qty:'0.10' },
+      { cid:box, item_id:2, product_id:f.productId, barcode, qty:'0.20' },
+    ])
+    const result = await ie.moveStock(conn, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId, warehouseId: wh,
+      qty: group.quantity, pickedContainers: group.pickedContainers, unitPrice: group.unitPrice, lockedByTaskId: sale.saleId,
+      refType: 'warehouse_task', refId: sale.saleId, operatorId:2, operatorName:'验收', refNo:'合成同箱' })
+    assert.deepEqual(result, { before:0.3, after:0 })
+    const [logs] = await conn.query('SELECT container_id,quantity,unit_price,before_qty,after_qty FROM inventory_logs WHERE product_id=? ORDER BY id', [f.productId])
+    assert.deepEqual(logs.map(r => [r.container_id,+r.quantity,+r.unit_price,+r.before_qty,+r.after_qty]),
+      [[box,0.1,7,0.3,0.2],[box,0.2,11,0.2,0]])
+  })
+  test('任务批量出库逐箱保留百分位结余，写入跨批次且不动其他任务', async f => {
+    const sale = await f.sale(5.01)
+    const other = await f.container(0.13)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [sale.saleId + 1, other])
+    const boxes = Array.from({ length: 501 }, () => [unique('C'), f.productId, wh, '个', '0.01', '0.01', 1, sale.saleId])
+    await conn.query(`INSERT INTO inventory_containers
+      (barcode,product_id,warehouse_id,unit,initial_qty,remaining_qty,status,locked_by_task_id) VALUES ?`, [boxes])
+    await ce.syncStockFromContainers(conn, f.productId, wh)
+    const [ordered] = await conn.query('SELECT id FROM inventory_containers WHERE locked_by_task_id=? AND product_id=? ORDER BY created_at,id',
+      [sale.saleId, f.productId])
+    const writes = { containers: 0, logs: 0 }, rawBalances = []
+    const traced = { query(sql, params) {
+      if (/^UPDATE inventory_containers SET remaining_qty/.test(sql.trim())) writes.containers++
+      if (/^INSERT INTO inventory_logs/.test(sql.trim())) {
+        writes.logs++
+        for (const row of Array.isArray(params[0]) ? params[0] : [params]) rawBalances.push([row[6], row[7]])
+      }
+      return conn.query(sql, params)
+    } }
+    const result = await ie.moveStock(traced, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId, warehouseId: wh,
+      qty: 5.01, unitPrice: 1.25, lockedByTaskId: sale.saleId, refType: 'warehouse_task', refId: sale.saleId,
+      operatorId: 2, operatorName: '验收', refNo: '批量出库', remark: '合成逐箱实扣' })
+    const [logs] = await conn.query(`SELECT container_id,quantity,before_qty,after_qty,unit_price,log_source_type,
+        log_source_ref_id,ref_id,ref_type,operator_id,remark FROM inventory_logs WHERE product_id=? ORDER BY id`, [f.productId])
+    console.log('逐箱出库实测', { ...writes, count: logs.length, first: rawBalances[0], last: rawBalances.at(-1) })
+    assert.equal(result.before, 5.14)
+    assert.equal(result.after, 0.13)
+    assert.equal(logs.length, 501)
+    assert.equal(ordered.length, 501)
+    for (const [i, row] of logs.entries()) {
+      assert.deepEqual([row.container_id, +row.quantity, +row.before_qty, +row.after_qty],
+        [ordered[i].id, 0.01, (514 - i) / 100, (513 - i) / 100])
+      assert.deepEqual([+row.unit_price,row.log_source_type,+row.log_source_ref_id,+row.ref_id,row.ref_type,+row.operator_id,row.remark],
+        [1.25,'sale_task',sale.saleId,sale.saleId,'warehouse_task',2,'合成逐箱实扣'])
+    }
+    const [left] = await conn.query('SELECT id,remaining_qty FROM inventory_containers WHERE product_id=? AND status=1', [f.productId])
+    assert.deepEqual(left.map(r => [r.id, +r.remaining_qty]), [[other, 0.13]])
+    assert.deepEqual(writes, { containers: 2, logs: 2 })
+    assert.deepEqual(rawBalances, logs.map(r => [+r.before_qty, +r.after_qty]))
+  })
+  for (const fault of ['container', 'stock', 'log', 'containerBatch', 'logBatch']) {
+    test('逐箱出库漏写或结余异常时阻止成功并可回滚，故障位置=' + fault, async f => {
+      const late = fault.endsWith('Batch')
+      const qty = late ? 5.01 : 0.30
+      const sale = await f.sale(qty)
+      if (late) {
+        const boxes = Array.from({ length: 501 }, () => [unique('C'), f.productId, wh, '个', '0.01', '0.01', 1, sale.saleId])
+        await conn.query(`INSERT INTO inventory_containers
+          (barcode,product_id,warehouse_id,unit,initial_qty,remaining_qty,status,locked_by_task_id) VALUES ?`, [boxes])
+        await ce.syncStockFromContainers(conn, f.productId, wh)
+      } else {
+        const ids = [await f.container(0.1), await f.container(0.2)]
+        await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id IN (?)', [sale.saleId, ids])
+      }
+      await f.reserve(sale, qty)
+      const facts = async () => ({
+        containers: (await conn.query('SELECT id,remaining_qty,status FROM inventory_containers WHERE product_id=? ORDER BY id', [f.productId]))[0],
+        cache: (await conn.query('SELECT quantity,reserved FROM inventory_stock WHERE product_id=?', [f.productId]))[0],
+        reserves: (await conn.query('SELECT qty,status FROM stock_reservations WHERE product_id=? ORDER BY id', [f.productId]))[0],
+        logs: (await conn.query('SELECT id FROM inventory_logs WHERE product_id=?', [f.productId]))[0],
+      })
+      const original = await facts()
+      await conn.query('SAVEPOINT partial_task_out')
+      let injected = 0, matched = 0
+      const traced = { async query(sql, params) {
+        const update = /^UPDATE inventory_containers SET remaining_qty/.test(sql.trim())
+        const insert = /^INSERT INTO inventory_logs/.test(sql.trim())
+        if ((fault.startsWith('container') && update) || (fault.startsWith('log') && insert)) matched++
+        if (!injected && matched === (late ? 2 : 1)) {
+          injected++
+          return [{ affectedRows: 0 }]
+        }
+        const result = await conn.query(sql, params)
+        if (!injected && fault === 'stock' && /SUM\(remaining_qty\).* AS total/i.test(sql)) {
+          injected++
+          result[0][0].total = '0.01'
+        }
+        return result
+      } }
+      try {
+        await assert.rejects(ie.moveStock(traced, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId, warehouseId: wh,
+          qty, lockedByTaskId: sale.saleId, refType: 'warehouse_task', refId: sale.saleId,
+          reservationRefType: 'sale_order', reservationRefId: sale.saleId }),
+        { statusCode: 409, code: 'INVENTORY_MOVEMENT_MISMATCH' })
+        assert.equal(injected, 1)
+      } finally { await conn.query('ROLLBACK TO SAVEPOINT partial_task_out') }
+      assert.deepEqual(await facts(), original)
+    })
+  }
   for (const locked of [true, false]) {
     test(`出库跳过零余量 ACTIVE 盒且流水指向实扣容器，任务锁定=${locked}`, async f => {
       const sale = await f.sale(1)
@@ -452,6 +783,226 @@ async function main() {
     })
   }
 
+  async function fragmentedReservation(f) {
+    const a = await f.sale(5.05)
+    await f.reserve(a, 5.05)
+    await conn.query('UPDATE stock_reservations SET qty=0.01 WHERE product_id=?', [f.productId])
+    await conn.query('UPDATE sale_order_expected_bindings SET qty=0.01 WHERE product_id=?', [f.productId])
+    const parts = Array.from({ length: 501 }, (_, i) => i === 500 ? '0.04' : '0.01')
+    await conn.query(`INSERT INTO stock_reservations(product_id,warehouse_id,qty,ref_type,ref_id,ref_no,status) VALUES ?`,
+      [parts.map(q => [f.productId, wh, q, 'sale_order', a.saleId, '分批预占', 1])])
+    await conn.query(`INSERT INTO sale_order_expected_bindings
+      (sale_order_id,sale_order_item_id,purchase_order_id,purchase_item_id,product_id,warehouse_id,qty) VALUES ?`,
+      [parts.map(q => [a.saleId, a.itemId, f.poId, f.poiId, f.productId, wh, q])])
+    return a
+  }
+  const { syncExpectedBindingsAfterRebuild } = require('../backend/src/modules/sale/sale.adjust-command')
+  async function rebuildFixture(f) {
+    const sale = await fragmentedReservation(f)
+    const other = await f.sale(1)
+    await f.reserve(other, 1)
+    await conn.query(`INSERT INTO sale_order_expected_bindings
+      (sale_order_id,sale_order_item_id,purchase_order_id,purchase_item_id,product_id,warehouse_id,qty,released_at)
+      VALUES (?,?,?,?,?,?,1,NOW())`, [sale.saleId, sale.itemId, f.poId, f.poiId, f.productId, wh])
+    await conn.query('DELETE FROM sale_order_items WHERE id=?', [sale.itemId])
+    const id = await insert(`INSERT INTO sale_order_items
+      (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,quantity,unit_price,amount,reserved_qty)
+      VALUES (?,?,'测试仓库',?,?,'库存回归','个',5.05,20,101,5.05)`, [sale.saleId, wh, f.productId, f.code])
+    const rows = async () => (await conn.query(`SELECT id,sale_order_id,sale_order_item_id,purchase_item_id,qty,released_at
+        FROM sale_order_expected_bindings WHERE product_id=? ORDER BY id`, [f.productId]))[0]
+    return { sale, id, rows }
+  }
+  const bindingWrite = sql => /^UPDATE sale_order_expected_bindings\b/i.test(sql.trim())
+  test('销售改单重建行只锁一次商品仓，502 条采购绑定分两批，已释放及其他订单不动', async f => {
+    const { sale, id, rows } = await rebuildFixture(f)
+    const before = await rows()
+    const locks = [], writes = []
+    const traced = { query(sql, args) {
+      if (/^SELECT quantity FROM inventory_stock .*FOR UPDATE/i.test(sql.trim())) locks.push([...args])
+      if (bindingWrite(sql)) writes.push(sql)
+      return conn.query(sql, args)
+    } }
+    await syncExpectedBindingsAfterRebuild(traced, sale.saleId)
+    const after = await rows()
+    assert.equal(after.length, 504)
+    assert.deepEqual(after, before.map(row => row.sale_order_id === sale.saleId && !row.released_at
+      ? { ...row, sale_order_item_id: id } : row))
+    assert.equal(locks.length, 1)
+    assert.deepEqual(locks[0], [f.productId, wh])
+    assert.equal(writes.length, 2)
+    writes.length = 0
+    await syncExpectedBindingsAfterRebuild(traced, sale.saleId)
+    assert.equal(writes.length, 0, '目标未变化时不重写')
+  })
+  test('销售改单采购绑定第二批漏写回滚后可整单重试', async f => {
+    const { sale, id, rows } = await rebuildFixture(f)
+    const before = await rows()
+    let writes = 0
+    const failing = { query(sql, args) {
+      if (bindingWrite(sql) && ++writes === 2) return [{ affectedRows: 0 }]
+      return conn.query(sql, args)
+    } }
+    await conn.query('SAVEPOINT binding_rebuild')
+    try { await assert.rejects(syncExpectedBindingsAfterRebuild(failing, sale.saleId), mismatch) }
+    finally { await conn.query('ROLLBACK TO SAVEPOINT binding_rebuild') }
+    assert.equal(writes, 2)
+    assert.deepEqual(await rows(), before)
+    await syncExpectedBindingsAfterRebuild(conn, sale.saleId)
+    assert.equal((await rows()).filter(row => Number(row.sale_order_item_id) === id).length, 502)
+  })
+  for (const type of ['绑定多出一分', '目标行不唯一']) {
+    test('销售改单绑定不能沿用矛盾来源：' + type, async f => {
+      const s = await f.sale(5)
+      await f.reserve(s, 5)
+      if (type === '绑定多出一分') {
+        await conn.query('UPDATE sale_order_expected_bindings SET qty=qty+0.01 WHERE sale_order_id=?', [s.saleId])
+      } else {
+        await conn.query(`INSERT INTO sale_order_items
+          (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,quantity,unit_price,amount)
+          VALUES (?,?,'测试仓库',?,?,'库存回归','个',1,20,20)`, [s.saleId, wh, f.productId, f.code])
+      }
+      await assert.rejects(syncExpectedBindingsAfterRebuild(conn, s.saleId), mismatch)
+    })
+  }
+  for (const full of [true, false]) {
+    const label = full ? '整单释放' : '部分释放'
+    const release = (transaction, f, sale, qty) => full
+      ? re.releaseByRef(transaction, 'sale_order', sale.saleId)
+      : re.partialReleaseByProduct(transaction, { refType: 'sale_order', refId: sale.saleId,
+        productId: f.productId, warehouseId: wh, qty })
+    for (const drift of [-0.01, 0.01, -4]) {
+      test(label + '不挤占他单份额或抹平缓存差额 ' + drift, async f => {
+        const first = await f.sale(3), other = await f.sale(2)
+        await f.reserve(first, 3)
+        await f.reserve(other, 2)
+        await conn.query('UPDATE inventory_stock SET reserved=reserved+? WHERE product_id=? AND warehouse_id=?', [drift, f.productId, wh])
+        await assert.rejects(release(conn, f, first, 2.25), mismatch)
+        assert.equal((await f.stock()).reserved, 5 + drift)
+        const [active] = await conn.query('SELECT ref_id,qty FROM stock_reservations WHERE product_id=? AND status=1 ORDER BY id', [f.productId])
+        assert.deepEqual(active.map(r => [+r.ref_id, +r.qty]), [[first.saleId, 3], [other.saleId, 2]])
+        assert.equal(await f.bindingQty(first), 3)
+        assert.equal(await f.bindingQty(other), 2)
+      })
+    }
+    for (const [stage, pattern] of [
+      ['预占缓存', /^UPDATE inventory_stock SET reserved\s*=/i],
+      ['完整预占', /^UPDATE stock_reservations SET status\s*=\s*3/i],
+      ['关闭绑定', /^UPDATE sale_order_expected_bindings SET released_at\s*=/i],
+      ...(full ? [] : [['预占余量', /^UPDATE stock_reservations SET qty\s*=/i]]),
+    ]) {
+      test(label + stage + '漏写时回滚，重试只释放一次', async f => {
+        const sale = await f.sale(2), other = await f.sale(1)
+        await f.reserve(sale, 1)
+        await f.reserve(sale, 1)
+        await f.reserve(other, 1)
+        await conn.query('SAVEPOINT before_release')
+        let count = 0
+        const failed = { query(sql, args) {
+          if (pattern.test(sql.trim())) { count++; return [{ affectedRows: 0 }] }
+          return conn.query(sql, args)
+        } }
+        await assert.rejects(release(failed, f, sale, 1.25), mismatch)
+        assert.equal(count, 1)
+        await conn.query('ROLLBACK TO SAVEPOINT before_release')
+        assert.equal((await f.stock()).reserved, 3)
+        assert.equal(await f.bindingQty(sale), 2)
+        await release(conn, f, sale, 1.25)
+        if (full) await release(conn, f, sale, 1.25)
+        assert.equal((await f.stock()).reserved, full ? 1 : 1.75)
+        assert.equal(await f.bindingQty(sale), full ? 0 : 0.75)
+        assert.equal(await f.bindingQty(other), 1)
+      })
+    }
+    test(label + '按商品仓扣缓存，跨 500 行按序关闭，保留他单的预占和在途份额', async f => {
+      const sale = await fragmentedReservation(f)
+      const other = await f.sale(0.20)
+      await f.reserve(other, 0.20)
+      const count = { cache: 0, ledger: 0, binding: 0, longest: 0 }
+      const traced = { query(sql, args) {
+        if (/^UPDATE inventory_stock SET reserved/i.test(sql.trim())) count.cache++
+        if (/^UPDATE stock_reservations/i.test(sql.trim())) count.ledger++
+        if (/^UPDATE sale_order_expected_bindings/i.test(sql.trim())) count.binding++
+        for (const arg of args || []) if (Array.isArray(arg)) count.longest = Math.max(count.longest, arg.length)
+        return conn.query(sql, args)
+      } }
+      await release(traced, f, sale, 5.03)
+      const [ledger] = await conn.query('SELECT id,qty,status FROM stock_reservations WHERE product_id=? AND ref_id=? ORDER BY id', [f.productId, sale.saleId])
+      const [bindings] = await conn.query('SELECT id,qty,released_at FROM sale_order_expected_bindings WHERE product_id=? AND sale_order_id=? ORDER BY id', [f.productId, sale.saleId])
+      assert.equal(ledger.length, 502)
+      assert.equal(bindings.length, 502)
+      assert.ok(ledger.slice(0,501).every(r => r.status === 3 && +r.qty === 0.01))
+      assert.ok(bindings.slice(0,501).every(r => r.released_at && +r.qty === 0.01))
+      assert.deepEqual([ledger.at(-1).status, +ledger.at(-1).qty], full ? [3, 0.04] : [1, 0.02])
+      assert.deepEqual([!!bindings.at(-1).released_at, +bindings.at(-1).qty], full ? [true, 0.04] : [false, 0.02])
+      assert.equal(await f.bindingQty(other), 0.20)
+      assert.equal((await f.stock()).reserved, full ? 0.20 : 0.22)
+      assert.deepEqual(count, { cache: 1, ledger: full ? 2 : 3, binding: full ? 2 : 3, longest: 500 })
+    })
+  }
+  test('整单取消采购退货只释放对应实物预占，保留同编号销售与绑定', async f => {
+    const sale = await f.sale(4)
+    await f.reserve(sale, 4)
+    await f.container(1.10)
+    await re.reserve(conn, { productId: f.productId, warehouseId: wh, qty: 1.10, refType: 'purchase_return',
+      refId: sale.saleId, refNo: '退货', includeExpected: false })
+    await re.releaseByRef(conn, 'purchase_return', sale.saleId)
+    assert.equal(await f.bindingQty(sale), 4)
+    const projection = await f.stock()
+    assert.deepEqual([projection.quantity, projection.reserved], [1.10, 4])
+  })
+  test('批量履约与采购绑定均按最早记录扣减，跨500条保留最后一条余额和已履行明细', async f => {
+    const a = await fragmentedReservation(f)
+    const box = await f.container(5.03)
+    await conn.query('UPDATE inventory_containers SET locked_by_task_id=? WHERE id=?', [a.saleId, box])
+    const count = { ledger: 0, binding: 0, longest: 0 }
+    const traced = { query(sql, args) {
+      if (/^(UPDATE|INSERT INTO) stock_reservations/i.test(sql.trim())) count.ledger++
+      if (/^UPDATE sale_order_expected_bindings/i.test(sql.trim())) count.binding++
+      for (const arg of args || []) if (Array.isArray(arg)) count.longest = Math.max(count.longest, arg.length)
+      return conn.query(sql, args)
+    } }
+    await ie.moveStock(traced, { moveType: ie.MOVE_TYPE.TASK_OUT, productId: f.productId, warehouseId: wh, qty: 5.03,
+      refType: 'warehouse_task', refId: a.saleId, refNo: '分批履行', reservationRefType: 'sale_order', reservationRefId: a.saleId,
+      lockedByTaskId: a.saleId })
+    const [ledger] = await conn.query('SELECT id,qty,status,ref_no FROM stock_reservations WHERE product_id=? ORDER BY id', [f.productId])
+    const [bindings] = await conn.query('SELECT id,qty,released_at FROM sale_order_expected_bindings WHERE product_id=? ORDER BY id', [f.productId])
+    assert.equal(ledger.length, 503)
+    assert.equal(bindings.length, 502)
+    assert.ok(ledger.slice(0,501).every(r => r.status === 2 && +r.qty === 0.01))
+    assert.ok(bindings.slice(0,501).every(r => r.released_at && +r.qty === 0.01))
+    assert.deepEqual(ledger.slice(-2).map(r => [r.status, +r.qty, r.ref_no]), [[1, 0.02, '分批预占'], [2, 0.02, '分批预占']])
+    assert.equal(bindings.at(-1).released_at, null)
+    assert.equal(+bindings.at(-1).qty, 0.02)
+    assert.equal((await f.stock()).reserved, 0.02)
+    console.log('履约与采购绑定写入统计', count)
+    assert.deepEqual(count, { ledger: 4, binding: 3, longest: 500 })
+  })
+  for (const [stage, pattern] of [
+    ['预占整行', /^UPDATE stock_reservations SET status\s*=\s*2/i],
+    ['预占余量', /^UPDATE stock_reservations SET qty\s*=/i],
+    ['已履行拆分行', /^INSERT INTO stock_reservations/i],
+    ['绑定整行', /^UPDATE sale_order_expected_bindings SET released_at\s*=/i],
+    ['绑定余量', /^UPDATE sale_order_expected_bindings SET qty\s*=/i],
+  ]) {
+    test(stage + '写入未命中不得当作核销成功', async f => {
+      const sale = await f.sale(0.75)
+      await f.reserve(sale, 0.25)
+      await f.reserve(sale, 0.5)
+      let missed = false
+      const failed = { query(sql, args) {
+        if (pattern.test(sql.trim())) { missed = true; return [{ affectedRows: 0 }] }
+        return conn.query(sql, args)
+      } }
+      await conn.query('SAVEPOINT failed_split')
+      try {
+        await assert.rejects(re.markFulfilled(failed, 'sale_order', sale.saleId, f.productId, wh, 0.35), mismatch)
+        assert.equal(missed, true)
+      } finally { await conn.query('ROLLBACK TO SAVEPOINT failed_split') }
+      assert.equal(await f.bindingQty(sale), 0.75)
+      assert.equal(await re.markFulfilled(conn, 'sale_order', sale.saleId, f.productId, wh, 0.35), 0.35)
+      assert.equal(await f.bindingQty(sale), 0.40)
+    })
+  }
   test('整组履约兼容入口返回实际核销量，重复核销为零', async f => {
     await f.container(6)
     const sale = await f.sale(5)
@@ -621,6 +1172,32 @@ async function main() {
       await cleanCommittedFixture(f)
     }
   })
+  test('出库核对使用当前有效预占和在途绑定，旧快照不能错认缓存异常', async f => {
+    const box = await f.container(2)
+    const sale = await f.sale(4)
+    const reader = await mysql.createConnection(databaseOptions)
+    try {
+      await conn.commit()
+      await reader.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+      await reader.beginTransaction()
+      const [[old]] = await reader.query('SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+      assert.equal(+old.reserved, 0)
+      await conn.beginTransaction()
+      await f.reserve(sale, 4)
+      await conn.commit()
+      const proof = await ie.assertOutboundPhysicalAvailable(reader, { productId: f.productId, warehouseId: wh, qty: 2,
+        reservationRefType: 'sale_order', reservationRefId: sale.saleId })
+      assert.deepEqual([proof.ownReserved, proof.projection.reserved, proof.physicalAvailable], [4, 4, 2])
+      const [[stillOld]] = await reader.query('SELECT reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.productId, wh])
+      assert.equal(+stillOld.reserved, 0)
+    } finally {
+      await reader.rollback()
+      await reader.end()
+      await conn.rollback()
+      await conn.query('DELETE FROM inventory_containers WHERE id=? AND product_id=?', [box, f.productId])
+      await cleanCommittedFixture(f)
+    }
+  })
   test('F05 并发预占在旧事务快照下也不能超配', async f => {
     const a = await f.sale(6), b = await f.sale(6)
     await conn.commit()
@@ -748,7 +1325,7 @@ async function main() {
       await cleanCommittedFixture(f)
     }
   })
-  for (const mode of ['all', 'partial']) {
+  for (const mode of ['all', 'partial', 'partialMissingCache']) {
     test(`F05 ${mode}释放与上架/履约按同一库存锁序执行`, async f => {
       const bCode = unique('PB')
       const bId = await insert("INSERT INTO product_items (code,name,unit) VALUES (?,'锁序测试B','个')", [bCode])
@@ -784,14 +1361,37 @@ async function main() {
         // 上架在已持库存锁后兑现该采购明细；必须不被释放方先持有的绑定/预占行反锁。
         const concurrentOperation = mode === 'all'
           ? expected.reduceExpectedBindings(puttingAway, { purchaseItemId: bPoi }, 1)
-          : re.markFulfilled(puttingAway, 'sale_order', sale.saleId, bId, wh, 1)
+          : re.markFulfilled(puttingAway, 'sale_order', sale.saleId, bId, wh, 1).then(async fulfilled => {
+            // 正常履约还会在同一事务按实际核销量扣一次缓存。单独保留只核销明细的旧路径，验证漂移拒绝。
+            assert.equal(fulfilled, 1)
+            if (mode === 'partial') {
+              const [r] = await puttingAway.query(
+                'UPDATE inventory_stock SET reserved=reserved-? WHERE product_id=? AND warehouse_id=? AND reserved=5',
+                [fulfilled, bId, wh],
+              )
+              assert.equal(r.affectedRows, 1)
+            }
+          })
         const putawayError = await concurrentOperation.then(() => null, error => error)
         if (putawayError) await puttingAway.rollback()
         else await puttingAway.commit()
         const releaseError = await releasing
         assert.equal(putawayError, null)
-        assert.equal(releaseError, null)
-        await conn.commit()
+        if (mode === 'partialMissingCache') {
+          assert.ok(releaseError, '履约未扣缓存时必须阻止释放')
+          assert.ok(mismatch(releaseError))
+          await conn.rollback()
+        } else {
+          assert.equal(releaseError, null)
+          await conn.commit()
+        }
+        const [[balance]] = await conn.query(
+          `SELECT reserved,
+             (SELECT COALESCE(SUM(qty),0) FROM stock_reservations WHERE product_id=? AND warehouse_id=? AND status=1) active_qty,
+             (SELECT COALESCE(SUM(qty),0) FROM sale_order_expected_bindings WHERE product_id=? AND warehouse_id=? AND released_at IS NULL) bound
+             FROM inventory_stock WHERE product_id=? AND warehouse_id=?`, [bId, wh, bId, wh, bId, wh],
+        )
+        assert.deepEqual([+balance.reserved, +balance.active_qty, +balance.bound], mode === 'partialMissingCache' ? [5, 4, 4] : [0, 0, 0])
       } finally {
         await puttingAway.rollback()
         await puttingAway.end()

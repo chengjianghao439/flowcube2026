@@ -155,3 +155,46 @@ test('5000条数量取全集，表格只挂载可视行且可滚到最后一条'
   expect(host.textContent).toContain('商品5000')
   expect(host.querySelectorAll('tbody tr:not([aria-hidden])').length).toBeLessThan(50)
 })
+
+test.each([{ isPlaceholderData: true }, { isPaused: true }, { error: new Error('读取失败') }])('筛选切换、断网和失败时不保留旧 SKU 和可操作明细 %s', async flags => {
+  fixture.data = result([row(723, '个', 100)])
+  await draw()
+  expect(host.querySelector('tbody')?.textContent).toContain('商品723')
+  fixture.flags = flags
+  await draw()
+  expect(card('商品 SKU 数').querySelector('dd')?.textContent).toBe('—')
+  expect(host.querySelector('tbody')?.textContent).not.toContain('商品723')
+  expect(host.querySelector('tbody')?.textContent).not.toContain('暂无库存数据')
+  fixture.flags = {}
+  fixture.data = result([row(724, '个', 2)])
+  await draw()
+  expect(host.querySelector('tbody')?.textContent).toContain('商品724')
+})
+
+test('同单位汇总明确净额口径，单仓缺口不提示为可发货', async () => {
+  fixture.data = result([row(1, '个', 20, 30), row(2, '个', 100)])
+  await draw()
+  expect(card('可用库存').textContent).toContain('90 个')
+  expect(card('可用库存').textContent).toContain('同单位汇总后扣减预占')
+})
+
+test('无缓存读取失败时库存不能被当作 0 或无数据', async () => {
+  fixture.data = undefined
+  fixture.flags = { error: new Error('读取失败') }
+  await draw()
+  expect(card('商品 SKU 数').querySelector('dd')?.textContent).toBe('—')
+  expect(host.textContent).not.toContain('暂无库存数据')
+})
+
+test('同条件刷新保留明细并提示使用上次结果，成功后恢复当前计数', async () => {
+  fixture.data = result([row(725, '个', 0.1)])
+  fixture.flags = { isFetching: true }
+  await draw()
+  expect(host.querySelector('tbody')?.textContent).toContain('商品725')
+  expect(host.textContent).toContain('明细为上次查询结果')
+  expect(card('商品 SKU 数').querySelector('dd')?.textContent).toBe('—')
+  fixture.flags = {}
+  await draw()
+  expect(card('商品 SKU 数').querySelector('dd')?.textContent).toBe('1')
+  expect(host.textContent).not.toContain('明细为上次查询结果')
+})

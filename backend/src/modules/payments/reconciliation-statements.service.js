@@ -1,5 +1,6 @@
 const { storedCashCents } = require('../../utils/cashMoney')
 const { pool } = require('../../config/db')
+const { parsePartyScope, positiveId } = require('./payment-query')
 const AppError = require('../../utils/AppError')
 const { moneyUnits, moneyText } = require('../../utils/decimalMoney')
 const { generateDailyCode } = require('../../utils/codeGenerator')
@@ -17,6 +18,41 @@ const { withExportSnapshot, assertExportLimit, EXPORT_MAX_ROWS } = require('../.
 
 const ST = { DRAFT: 1, CONFIRMED: 2, SETTLED: 3 }
 const ST_NAME = { 1: '草稿', 2: '已确认', 3: '已核销' }
+
+function membershipChanged() {
+  return new AppError('账款所属对账单已变化，请刷新后核对原单再操作', 409, 'PAYMENT_STATEMENT_CHANGED')
+}
+
+// 调用方已按对账单 → 账款取得行锁。普通 SELECT 可能仍看到等待锁之前的旧明细。
+// 只当前读本笔的成员关系。所属单据有变时回滚，不能持有账款锁再去追锁新单头。
+async function assertRecordMembership(conn, recordId, lockedStatements) {
+  const [current] = await conn.query(
+    'SELECT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id, id FOR SHARE',
+    [recordId],
+  )
+  const ids = [...new Set(current.map(row => Number(row.statement_id)))]
+  if (ids.length !== lockedStatements.length || ids.some((id, i) => id !== Number(lockedStatements[i].statement_id))) {
+    throw membershipChanged()
+  }
+}
+
+async function lockStatementRecord(conn, recordId) {
+  const [stmtRows] = await conn.query(
+    'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
+    [recordId],
+  )
+  if (stmtRows.length) {
+    const [headers] = await conn.query(
+      'SELECT id FROM reconciliation_statements WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR UPDATE',
+      [stmtRows.map(s => s.statement_id)],
+    )
+    if (headers.length !== stmtRows.length) throw membershipChanged()
+  }
+  const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id = ? FOR UPDATE', [recordId])
+  if (record) await assertRecordMembership(conn, recordId, stmtRows)
+  else if (stmtRows.length) throw membershipChanged()
+  return { record, stmtRows }
+}
 
 function fmt(row) {
   return {
@@ -177,11 +213,11 @@ async function listCandidates({ type, partyName, partyId = null, startDate, endD
 }
 
 // 与核销共用账款归属规则。名称是快照，改名后可能被另一家单位复用。
-async function resolveStatementPartyId(conn, { type, partyId, recordIds }) {
-  const { recordParties } = require('./party-identity')
-  const owners = new Set(await recordParties(conn, recordIds, type))
+async function resolveStatementPartyId(conn, { type, partyId, recordIds, requireAll = false }) {
+  const { recordParties, statementPartyMismatch } = require('./party-identity')
+  const owners = new Set(await recordParties(conn, recordIds, type, { requireAll }))
   if (owners.size !== 1 || (partyId != null && !owners.has(Number(partyId)))) {
-    throw new AppError('对账明细的往来单位不一致或归属不明确，请分别对账', 409, 'STATEMENT_PARTY_MISMATCH')
+    throw statementPartyMismatch()
   }
   // 全为未归属的旧账仍可按原名称单独对账，不能借同名或指定编号挂到已知单位。
   return owners.values().next().value
@@ -254,11 +290,20 @@ async function confirm(id, operator) {
     const [[st]] = await conn.query('SELECT * FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
     if (!st) throw new AppError('对账单不存在', 404)
     if (Number(st.status) !== ST.DRAFT) throw new AppError('只有草稿状态的对账单可以确认', 409)
+    // 已锁单头，确认前按现有成员复核归属，兼容抬头未记录编号的历史单。
+    const [members] = await conn.query(
+      'SELECT record_id FROM reconciliation_statement_items WHERE statement_id=? ORDER BY record_id FOR SHARE', [id],
+    )
+    if (members.length) {
+      await resolveStatementPartyId(conn, {
+        type: st.type, partyId: st.party_id, recordIds: members.map(row => row.record_id), requireAll: true,
+      })
+    }
     await conn.query(
       'UPDATE reconciliation_statements SET status=?,confirmed_by=?,confirmed_by_name=?,confirmed_at=NOW() WHERE id=?',
       [ST.CONFIRMED, operator.operatorId, operator.operatorName, id],
     )
-    await refreshSettlement(conn, id)
+    await refreshSettlement(conn, id, { currentRead: true })
     const [[after]] = await conn.query('SELECT status FROM reconciliation_statements WHERE id=?', [id])
     await conn.commit()
     return { id: Number(id), status: Number(after?.status ?? ST.CONFIRMED) }
@@ -411,16 +456,15 @@ async function findAll({
   const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['s.deleted_at IS NULL']
   const params = []
-  if (type) { conds.push('s.type=?'); params.push(Number(type)) }
+  const scope = parsePartyScope(type, partyId)
+  if (scope.type) { conds.push('s.type=?'); params.push(scope.type) }
   if (recordId != null) {
-    const id = Number(recordId)
-    if (!Number.isSafeInteger(id) || id < 1) throw new AppError('账款编号无效', 400)
+    const id = positiveId(recordId, '账款编号')
     conds.push('EXISTS(SELECT 1 FROM reconciliation_statement_items i WHERE i.statement_id=s.id AND i.record_id=?)')
     params.push(id)
   }
   if (customerId != null) {
-    const id = Number(customerId)
-    if (!Number.isSafeInteger(id) || id <= 0) throw new AppError('客户编号无效', 400)
+    const id = positiveId(customerId, '客户编号')
     // 优先使用落库的 party_id（涵盖手工应收/调整单），历史 party_id 为空时回退到来源销售单客户 ID。
     conds.push(`s.type=2 AND (s.party_id=? OR (s.party_id IS NULL AND EXISTS (
       SELECT 1 FROM reconciliation_statement_items ci
@@ -435,9 +479,8 @@ async function findAll({
     )))`)
     params.push(id, id, id)
   }
-  if (partyId != null) {
-    const id = Number(partyId), side = Number(type)
-    if (![1,2].includes(side) || !Number.isSafeInteger(id) || id < 1) throw new AppError('往来单位参数无效',400)
+  if (scope.partyId != null) {
+    const { partyId: id, type: side } = scope
     const table = side === 2 ? 'sale_orders' : 'purchase_orders'
     const column = side === 2 ? 'customer_id' : 'supplier_id'
     conds.push(`(s.party_id=? OR (s.party_id IS NULL AND EXISTS(SELECT 1 FROM reconciliation_statement_items ci
@@ -450,12 +493,8 @@ async function findAll({
   }
   const filterLiveStatus = [ST.CONFIRMED, ST.SETTLED].includes(Number(status))
   if (filterLiveStatus) {
-    // 与 realShaped 一致。按原 DECIMAL 汇总比较，超付按已结清处理，零额须有有效明细。
-    // 只有草稿状态始终取自单头，筛选必须在分页前执行，导出和总数复用同一条件。
-    conds.push(`CASE WHEN s.status = 1 THEN 1
-      WHEN agg.matched_item_count > 0 AND agg.real_total >= 0 AND agg.real_paid >= agg.real_total THEN 3
-      ELSE 2 END = ?`)
-    params.push(Number(status))
+    // 草稿保持草稿，其余按有效明细实时核对，不能按可能滞后的单头状态分页。
+    conds.push('s.status<>1')
   } else if (status) { conds.push('s.status=?'); params.push(Number(status)) }
   const kw = String(keyword || '').trim()
   if (kw) { conds.push('(s.statement_no LIKE ? OR s.party_name LIKE ?)'); params.push(`%${kw}%`, `%${kw}%`) }
@@ -464,39 +503,51 @@ async function findAll({
   const party = String(partyName || '').trim()
   if (party) { conds.push('s.party_name LIKE ?'); params.push(`%${party}%`) }
   if (startDate) { conds.push('s.created_at>=?'); params.push(`${startDate} 00:00:00`) }
-  if (endDate)   { conds.push('s.created_at<DATE_ADD(?, INTERVAL 1 DAY)'); params.push(endDate) }
+  if (endDate === '9999-12-31') {
+    conds.push('s.created_at<=?')
+    params.push('9999-12-31 23:59:59.999999')
+  } else if (endDate) {
+    conds.push('s.created_at<DATE_ADD(?, INTERVAL 1 DAY)')
+    params.push(endDate)
+  }
   if (minAmount !== '' && minAmount != null) { conds.push('s.total_amount>=?'); params.push(Number(minAmount)) }
   if (maxAmount !== '' && maxAmount != null) { conds.push('s.total_amount<=?'); params.push(Number(maxAmount)) }
   const where = `WHERE ${conds.join(' AND ')}`
 
-  const aggregate = `LEFT JOIN (
-         SELECT i.statement_id,
-                COUNT(*) AS matched_item_count,
-                SUM(r.total_amount) AS real_total,
-                SUM(r.paid_amount)  AS real_paid,
-                SUM(CASE WHEN r.type = 1 AND r.balance > 0 AND COALESCE(r.confirm_status, 0) <> 1 THEN 1 ELSE 0 END) AS pending_payable_count
-           FROM reconciliation_statement_items i
-           JOIN payment_records r ON r.id = i.record_id
-          GROUP BY i.statement_id
-       ) agg ON agg.statement_id = s.id`
-  const [rows] = await conn.query(
-    `SELECT s.*, (SELECT COUNT(*) FROM reconciliation_statement_items i WHERE i.statement_id = s.id) AS item_count,
-            COALESCE(agg.matched_item_count, 0) AS matched_item_count,
-            COALESCE(agg.real_total, 0) AS real_total, COALESCE(agg.real_paid, 0) AS real_paid,
-            COALESCE(agg.pending_payable_count, 0) AS pending_payable_count
-       FROM reconciliation_statements s
-       ${aggregate}
-       ${where}
-      ORDER BY s.created_at DESC, s.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
+  // 普通查询先取本页主键，只汇总这一页的明细。按实时状态查询时，先缩小单头范围，
+  // 再对有效账款汇总一次，计数和分页共享结果。金额上下限沿用单头存储额。
+  const limit = 'ORDER BY s.created_at DESC, s.id DESC LIMIT ? OFFSET ?'
+  const having = `HAVING CASE WHEN matched_item_count > 0 AND real_total >= 0 AND real_paid >= real_total
+                              THEN 3 ELSE 2 END = ?`
+  const count = filterLiveStatus
+    ? 'SELECT COUNT(*) AS row_count FROM matched'
+    : 'SELECT COUNT(*) AS row_count FROM scoped'
+  const pageSql = filterLiveStatus ? `SELECT s.* FROM matched s ${limit}` : 'SELECT * FROM matched'
+  const [result] = await conn.query(
+    `WITH scoped AS (
+       SELECT s.id, s.created_at FROM reconciliation_statements s ${where}
+     ), candidates AS (
+       SELECT s.* FROM scoped s ${filterLiveStatus ? '' : limit}
+     ), matched AS (
+       SELECT c.id, c.created_at, COUNT(i.record_id) AS item_count, COUNT(r.id) AS matched_item_count,
+              COALESCE(SUM(r.total_amount),0) AS real_total, COALESCE(SUM(r.paid_amount),0) AS real_paid,
+              SUM(CASE WHEN r.type=1 AND r.balance>0 AND COALESCE(r.confirm_status,0)<>1 THEN 1 ELSE 0 END) AS pending_payable_count
+         FROM candidates c
+         LEFT JOIN reconciliation_statement_items i ON i.statement_id=c.id
+         LEFT JOIN payment_records r ON r.id=i.record_id
+        GROUP BY c.id, c.created_at
+       ${filterLiveStatus ? having : ''}
+     )
+     SELECT s.*, totals.row_count, items.item_count, items.matched_item_count,
+            items.real_total, items.real_paid, items.pending_payable_count
+       FROM (${count}) totals
+       LEFT JOIN (${pageSql}) items ON 1=1
+       LEFT JOIN reconciliation_statements s ON s.id=items.id
+      ORDER BY items.created_at DESC, items.id DESC`,
+    filterLiveStatus ? [...params, Number(status), ps, offset] : [...params, ps, offset],
   )
-  const [[{ total }]] = await conn.query(
-    `SELECT COUNT(*) AS total FROM reconciliation_statements s ${filterLiveStatus ? aggregate : ''} ${where}`, params,
-  )
-  // 列表金额改用下属账款实时汇总，与详情(findById 明细 JOIN payment_records)口径统一：退货冲减/分批
-  // 补应收会改下属账款 total_amount/paid_amount，但这些路径不触发 refreshSettlement，存储在
-  // reconciliation_statements 上的投影会过期，导致列表总额与详情对不上、导出的对账额与系统实时值不符。
-  // （minAmount/maxAmount 仍按入单时的存储额筛选，属辅助筛选，不追求与实时显示完全一致。）
+  const total = Number(result[0].row_count)
+  const rows = result[0].id == null ? [] : result
   const list = rows.map(r => fmt(realShaped(r, { total: r.real_total, paid: r.real_paid, itemCount: r.matched_item_count })))
   return { list, pagination: { page: p, pageSize: ps, total } }
 }
@@ -569,20 +620,7 @@ async function readDetail(conn, id, { trace = false, forExport = false } = {}) {
 }
 
 async function findById(id, { trace = false, forExport = false } = {}) {
-  if (forExport) return withExportSnapshot(pool, conn => readDetail(conn, id, { trace, forExport }))
-  if (!trace) return readDetail(pool, id)
-  const conn = await pool.getConnection()
-  try {
-    await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-    const data = await readDetail(conn, id, { trace })
-    await conn.commit()
-    return data
-  } catch (error) {
-    await conn.rollback()
-    throw error
-  } finally {
-    conn.release()
-  }
+  return withExportSnapshot(pool, conn => readDetail(conn, id, { trace, forExport }))
 }
 
-module.exports = { listCandidates, create, confirm, unlock, removeItem, addItems, removeStatement, findAll, findById, refreshSettlement, ST }
+module.exports = { membershipChanged, assertRecordMembership, lockStatementRecord, listCandidates, create, confirm, unlock, removeItem, addItems, removeStatement, findAll, findById, refreshSettlement, ST }

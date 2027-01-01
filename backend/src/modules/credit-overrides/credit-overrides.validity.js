@@ -1,3 +1,4 @@
+const { creditBalance, approvalAmountMismatch } = require('../../utils/creditAmounts')
 const AppError = require('../../utils/AppError')
 const policy = require('./credit-overrides.policy')
 const { getNetOrderAmount } = require('../sale/sale.contracts')
@@ -7,11 +8,14 @@ const { frozenAmountColumns, frozenAmountJoin, viewFrozenAmounts } = require('..
 // Supersession is an append-only fact: even a cancelled/rejected/deleted newer
 // request must not resurrect an older approval. Original documents/engine/audit
 // rows and proof bytes are never rewritten by validity evaluation or reapply.
-const APPROVAL_SELECT = `SELECT c.*,p.sale_order_id AS proof_order_id,p.basis_hash,p.expires_at,
-  (p.expires_at IS NOT NULL AND p.expires_at<=NOW()) AS proof_expired,
+const approvalSelect = fixedTime => `SELECT c.*,p.sale_order_id AS proof_order_id,p.basis_hash,p.expires_at,
+  (p.expires_at IS NOT NULL AND p.expires_at<=${fixedTime ? '?' : 'NOW()'}) AS proof_expired,
   EXISTS(SELECT 1 FROM approval_instances i WHERE i.biz_type='sale_credit_override' AND i.biz_id=c.id AND i.status=2) AS approval_completed,
   (SELECT MAX(n.id) FROM sale_credit_overrides n WHERE n.sale_order_id=c.sale_order_id AND n.id>c.id) AS superseded_by
   FROM sale_credit_overrides c LEFT JOIN sale_credit_approval_proofs p ON p.override_id=c.id`
+
+// 加锁读取始终按当前数据库时间判断，导出快照时点只用于只读展示。
+const APPROVAL_SELECT = approvalSelect(false)
 
 const reasons = {
   SUPERSEDED: '已有更新的申请，原批准不再用于放行',
@@ -35,10 +39,10 @@ function evaluate(row, current) {
   else if (!allowed(o) || Number(o.id)!==Number(row.sale_order_id)) reasonCode = 'ORDER_UNAVAILABLE'
   else if (Number(row.customer_id)!==Number(current.customerId)) reasonCode = 'CUSTOMER_CHANGED'
   else if (row.basis_hash!==current.basisHash) reasonCode = 'CONTENT_CHANGED'
-  else if (current.creditLimit==null || Math.abs(Number(row.credit_limit)-Number(current.creditLimit))>0.005) reasonCode = 'CREDIT_LIMIT_CHANGED'
-  else if (Math.abs(Number(row.this_amount)-Number(current.thisAmount))>0.005) reasonCode = 'AMOUNT_CHANGED'
-  else if (Number(current.overAmount)>Number(row.over_amount)+0.005) reasonCode = 'EXPOSURE_EXCEEDED'
-  else if (!Number(row.approval_completed)) reasonCode = 'APPROVAL_UNCONFIRMED'
+  else {
+    reasonCode = approvalAmountMismatch(row, current)
+    if (!reasonCode && !Number(row.approval_completed)) reasonCode = 'APPROVAL_UNCONFIRMED'
+  }
   const canReapply = !!reasonCode && reasonCode!=='SUPERSEDED' && allowed(o) && current.creditLimit!=null && Number(current.overAmount)>0
   return { valid:!reasonCode,reasonCode,canReapply,message:reasonCode ? `原批准已失效：${reasons[reasonCode]}。` : null }
 }
@@ -46,6 +50,23 @@ function evaluate(row, current) {
 function invalidError(row, result) {
   const next = result.reasonCode==='SUPERSEDED' ? '请查看最新申请进度；已结束时可重新申请。' : '请按当前销售单重新申请审批，无需先取消历史批准。'
   return new AppError(result.message+next,409,'CREDIT_APPROVAL_INVALID',{approvalId:Number(row.id),overrideNo:row.override_no,reasonCode:result.reasonCode,canReapply:result.canReapply})
+}
+
+// 只校验本事务已锁定且已核对原始依据的那张批准。NOW() 在语句发出时取值，
+// 因此等证明、明细或库存锁之后，要用另一条当前读核对，不能沿用锁前取到的标志。
+async function deadlineError(db, saleOrderId, approvalId) {
+  const [[row]] = await db.query(
+    `SELECT c.id, c.override_no, (p.expires_at IS NOT NULL AND p.expires_at <= NOW()) AS proof_expired
+       FROM sale_credit_overrides c
+       JOIN sale_credit_approval_proofs p ON p.override_id=c.id AND p.sale_order_id=c.sale_order_id
+      WHERE c.id=? AND c.sale_order_id=? AND c.status=3 AND c.deleted_at IS NULL FOR SHARE`,
+    [Number(approvalId), Number(saleOrderId)],
+  )
+  if (row && Number(row.proof_expired) === 0) return null
+  const reasonCode = row ? 'EXPIRED' : 'MISSING_PROOF'
+  return invalidError(row || { id: approvalId }, {
+    reasonCode, canReapply: !!row, message: `原批准已失效：${reasons[reasonCode]}。`,
+  })
 }
 
 async function activeForOrder(db, id) {
@@ -65,16 +86,33 @@ async function latestApproved(db, id) {
   return row || null
 }
 
-async function decorate(db, rows) {
+async function decorate(db, rows, validityAt = null) {
   const ids = rows.filter(r=>[2,3].includes(r.status)).map(r=>r.id)
   if (!ids.length) return rows
-  const [meta] = await db.query(`${APPROVAL_SELECT} WHERE c.id IN (?)`,[ids])
+  const params = validityAt == null ? [ids] : [validityAt, ids]
+  const [meta] = await db.query(`${approvalSelect(validityAt != null)} WHERE c.id IN (?)`, params)
   const orderIds = [...new Set(meta.map(r=>Number(r.sale_order_id)))]
   const [orders] = await db.query(`SELECT so.*,c.credit_limit AS current_credit_limit,
     ${frozenAmountColumns('so', { adjustedOnly: true })} FROM sale_orders so ${frozenAmountJoin()}
     LEFT JOIN sale_customers c ON c.id=so.customer_id AND c.deleted_at IS NULL WHERE so.id IN (?)`,[orderIds])
-  const [items] = await db.query('SELECT order_id,id,product_id,warehouse_id,unit,quantity,unit_price FROM sale_order_items WHERE order_id IN (?) ORDER BY order_id,id',[orderIds])
-  const used = await getCustomerCreditUsedForOrders(db,orders)
+  // 待审只需展示订单信息。已过期且未被替代的申请还需判断能否重申，
+  // 只有已批准的申请需要取商品明细核对原始依据。
+  const approvedIds = new Set(rows.filter(r => r.status === 3).map(r => r.id))
+  const proofOrderIds = new Set(), exposureOrderIds = new Set()
+  for (const row of meta) {
+    const id = Number(row.sale_order_id)
+    if (approvedIds.has(Number(row.id))) {
+      proofOrderIds.add(id)
+      exposureOrderIds.add(id)
+    } else if (Number(row.proof_expired) === 1 && !row.superseded_by) {
+      exposureOrderIds.add(id)
+    }
+  }
+  const [items] = proofOrderIds.size ? await db.query(
+    'SELECT order_id,id,product_id,warehouse_id,unit,quantity,unit_price FROM sale_order_items WHERE order_id IN (?) ORDER BY order_id,id',
+    [[...proofOrderIds]],
+  ) : [[]]
+  const used = await getCustomerCreditUsedForOrders(db, orders.filter(o => exposureOrderIds.has(Number(o.id))))
   const byOrder = new Map(orders.map(o=>[Number(o.id),o])), byItems = new Map()
   for (const i of items) { const key=Number(i.order_id);if(!byItems.has(key))byItems.set(key,[]);byItems.get(key).push(i) }
   const byId = new Map(meta.map(r=>[Number(r.id),r]))
@@ -84,7 +122,8 @@ async function decorate(db, rows) {
     if(!r)return row
     const amount=order?(viewFrozenAmounts(order).frozenNetAmount ?? getNetOrderAmount(order.total_amount,order.discount_amount)):0
     const limit=order?.current_credit_limit
-    const overAmount=Math.max(0,Math.round(((used.get(Number(order?.id)) || 0)+amount-Number(limit || 0))*100)/100)
+    const overAmount = exposureOrderIds.has(Number(order?.id))
+      ? creditBalance(used.get(Number(order.id)) ?? 0, amount, limit ?? 0).overAmount : 0
     const shared={supersededBy:r.superseded_by?Number(r.superseded_by):null,expiresAt:r.expires_at,
       currentOrderAmount:order?amount:null,currentCustomerName:order?.customer_name || null,currentOrderStatus:order?Number(order.status):null}
     if(row.status===2){
@@ -104,4 +143,4 @@ async function decorate(db, rows) {
       ...shared}
   })
 }
-module.exports = { evaluate,invalidError,activeForOrder,inactivePending,latestApproved,decorate }
+module.exports = { evaluate,invalidError,deadlineError,activeForOrder,inactivePending,latestApproved,decorate }

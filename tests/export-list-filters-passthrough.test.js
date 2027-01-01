@@ -182,7 +182,11 @@ test('单张对账单按导出上限整单拒绝，抬头与明细共用快照�
   pool.query = read
   pool.getConnection = async () => ({
     async query(sql, params) {
-      if (sql.startsWith('SET TRANSACTION')) return
+      if (sql.startsWith('SET TRANSACTION')) {
+        assert.equal(sql, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        snapshots.push('isolation')
+        return
+      }
       if (sql.startsWith('START TRANSACTION')) {
         assert.match(sql, /CONSISTENT SNAPSHOT, READ ONLY/)
         snapshots.push('begin')
@@ -204,7 +208,9 @@ test('单张对账单按导出上限整单拒绝，抬头与明细共用快照�
     await assert.rejects(exportService.getStatementDetailExportPayload(5), { statusCode: 400, code: 'EXPORT_ROW_LIMIT_EXCEEDED' })
     assert.equal((await statements.findById(5)).items.length, EXPORT_MAX_ROWS + 1)
     assert.deepEqual(limits, [EXPORT_MAX_ROWS + 1, EXPORT_MAX_ROWS + 1, undefined])
-    assert.deepEqual(snapshots, ['begin', 'read', 'read', 'commit', 'release', 'begin', 'read', 'read', 'rollback', 'release'])
+    const committed = ['isolation', 'begin', 'read', 'read', 'commit', 'release']
+    const rejected = ['isolation', 'begin', 'read', 'read', 'rollback', 'release']
+    assert.deepEqual(snapshots, [...committed, ...rejected, ...committed])
   } finally {
     Object.assign(pool, original)
   }
@@ -266,7 +272,7 @@ for (const testCase of CASES) {
     const connection = { query: async () => {}, commit: async () => {}, release() {} }
     pool.getConnection = async () => connection
     service.findAll = async (query, conn) => {
-      if (['getPaymentsExportPayload', 'getStatementsExportPayload'].includes(testCase.exportMethod)) assert.equal(conn, connection)
+      if (['getPaymentsExportPayload', 'getPaymentReceiptsExportPayload', 'getStatementsExportPayload'].includes(testCase.exportMethod)) assert.equal(conn, connection)
       received.push(query)
       return { list: [], pagination: { total: 0 } }
     }
@@ -442,4 +448,31 @@ test('空串与 null 的筛选不应被当成非法值导致导出报错', async
       `空串 ${key} 必须规范为 null/undefined 后透传，实收 ${JSON.stringify(passed[key])}`,
     )
   }
+})
+
+test('当前库存表仅把能精确往返的常规小数写成数字，保留范围和超限拒绝', async () => {
+  const { pool } = require(offlineDbPath)
+  const { EXPORT_MAX_ROWS } = require('../backend/src/utils/exportRows')
+  const queries = []
+  const samples = ['-0.000001', '123456789.123456', '1234567890.123456', '-987654320246345.678766']
+  pool.query = async (sql, params) => {
+    queries.push({ sql, params })
+    return [queries.length === 1
+      ? samples.map(value => ({ quantity: '1.00', cost_price: '3.0400', unit_cost_source: 'avg_cost', value }))
+      : new Array(EXPORT_MAX_ROWS + 1)]
+  }
+  try {
+    const book = await exportService.getStockExportPayload([7])
+    assert.deepEqual(book.rows.map(r => r.value), [-0.000001, 123456789.123456, samples[2], samples[3]])
+    assert.deepEqual(book.rows.map(r => r.cost_price), [3.04, 3.04, 3.04, 3.04])
+    assert.equal(book.rows[0].quantity, 1)
+    await assert.rejects(exportService.getStockExportPayload([]), { code: 'EXPORT_ROW_LIMIT_EXCEEDED' })
+  } finally {
+    pool.query = unexpectedDbCall
+  }
+  assert.equal(queries.length, 2)
+  assert.match(queries[0].sql, /ip\.warehouse_id IN \(\?\)/)
+  assert.deepEqual(queries[0].params, [[7], EXPORT_MAX_ROWS + 1])
+  assert.doesNotMatch(queries[0].sql, /sale_price/)
+  assert.match(queries[1].sql, /1=0/)
 })

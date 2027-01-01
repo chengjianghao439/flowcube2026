@@ -25,16 +25,19 @@ const proofTriggers = proofTables.map(tbl => ({ tbl, name: 'trg_' + tbl + '_batc
   body: 'SET NEW.batch_proof_revision = OLD.batch_proof_revision + IF(NEW.status <> OLD.status, 1, 0)' }))
 
 async function reconcile({ index = operationIndex, column = projectionColumn, through292 = true, through301 = false,
-  columns = proofColumns, triggers = proofTriggers, eventIndexes, retentionIndexes } = {}) {
+  columns = proofColumns, triggers = proofTriggers, eventIndexes, retentionIndexes, reservationIndexes, approvalRound } = {}) {
   const diagnostics = []
   const files = ['064_create_operation_requests.sql', '292_cash_cents_execution_proofs.sql', '301_batch_receipt_proof_revision.sql']
   if (eventIndexes) files.unshift('364_warehouse_event_created_index.sql')
   if (retentionIndexes) files.unshift('365_retention_time_indexes.sql')
+  if (reservationIndexes) files.unshift('367_reservation_active_indexes.sql')
+  if (approvalRound) files.unshift('368_stock_init_approval_round.sql')
   const conn = {
     async query(sql) {
-      if (sql.includes('FROM db_migrations')) return [files.slice(0, eventIndexes || retentionIndexes ? files.length : through301 ? 3 : through292 ? 2 : 1).map(filename => ({ filename }))]
+      if (sql.includes('FROM db_migrations')) return [files.slice(0, eventIndexes || retentionIndexes || reservationIndexes || approvalRound ? files.length : through301 ? 3 : through292 ? 2 : 1).map(filename => ({ filename }))]
       if (sql.includes('information_schema.tables')) return [[{ table_name: 'operation_requests' }, { table_name: 'payment_records' }]]
-      if (sql.includes('information_schema.STATISTICS')) return [[...existingIndexes, ...(eventIndexes || []), ...(retentionIndexes || []), ...index ? [index] : []]]
+      if (sql.includes('information_schema.STATISTICS')) return [[...existingIndexes, ...(eventIndexes || []), ...(retentionIndexes || []), ...(reservationIndexes || []), ...index ? [index] : []]]
+      if (sql.includes('information_schema.COLUMNS') && sql.includes('approval_round')) return [approvalRound]
       if (sql.includes('information_schema.COLUMNS')) return [sql.includes('batch_proof_revision') ? columns : column ? [column] : []]
       if (sql.includes('information_schema.TRIGGERS')) return [triggers]
       assert.fail(sql)
@@ -120,5 +123,33 @@ test('365 后严格对账拒绝缺失、错序、不可见和唯一清理索引'
       assert.equal(result.code, 1)
       assert.ok(result.diagnostics.includes(row.idx))
     }
+  }
+})
+
+test('367 后两条预占相关锁读索引必须可见、非唯一且完整升序', async () => {
+  const targets = [
+    ['stock_reservations', 'idx_sr_wh_active_ref', 'product_id,warehouse_id,status,ref_type,ref_id'],
+    ['sale_order_expected_bindings', 'idx_seb_wh_live_sale', 'product_id,warehouse_id,released_at,sale_order_id'],
+  ].map(([tbl, idx, cols]) => ({ tbl, idx, cols, nonUnique: 1, plainAscending: 1 }))
+  assert.equal((await reconcile({ reservationIndexes: targets })).code, 0)
+  for (const row of targets) {
+    for (const patch of [null, { cols: row.cols.split(',').reverse().join(',') }, { plainAscending: 0 }, { nonUnique: 0 }]) {
+      const reservationIndexes = targets.filter(item => item !== row)
+      if (patch) reservationIndexes.push({ ...row, ...patch })
+      const result = await reconcile({ reservationIndexes })
+      assert.equal(result.code, 1)
+      assert.ok(result.diagnostics.includes(row.idx))
+    }
+  }
+})
+
+test('368 后期初审批轮次必须是非空无符号整数，历史值缺省为零', async () => {
+  const column = { columnType: 'int unsigned', isNullable: 'NO', defaultValue: '0', extra: '' }
+  assert.equal((await reconcile({ approvalRound: [column] })).code, 0)
+  for (const patch of [null, { columnType: 'int' }, { isNullable: 'YES' }, { defaultValue: null },
+    { defaultValue: '1' }, { extra: 'INVISIBLE' }]) {
+    const { code, diagnostics } = await reconcile({ approvalRound: patch ? [{ ...column, ...patch }] : [] })
+    assert.equal(code, 1)
+    assert.match(diagnostics, /stock_init_batches\.approval_round/)
   }
 })

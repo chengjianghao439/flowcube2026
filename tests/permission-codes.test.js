@@ -36,6 +36,17 @@ function loadFrontendCodes() {
   return new Set(matches.map(s => s.slice(1, -1)))
 }
 
+function verifyAssignableCodes() {
+  const { PERMISSIONS } = require(path.join(ROOT, 'backend/src/constants/permissions.js'))
+  const { isAssignable } = require(path.join(ROOT, 'backend/src/modules/roles/role-permissions.js'))
+  const source = fs.readFileSync(path.join(ROOT, 'frontend/src/lib/permission-codes.ts'), 'utf8')
+  const values = new Map([...source.matchAll(/^\s*(\w+):\s*'([^']+)'/gm)].map(([, key, code]) => [key, code]))
+  const frontend = [...source.matchAll(/\bcode:\s*PERMISSIONS\.(\w+)/g)].map(([, key]) => values.get(key))
+  const backend = Object.values(PERMISSIONS).filter(isAssignable)
+  require('node:assert/strict').deepEqual(frontend.sort(), backend.sort(), '角色页面的可选项与服务端可分配权限必须逐项一致')
+  return backend.length
+}
+
 function main() {
   const be = loadBackendCodes()
   const fe = loadFrontendCodes()
@@ -53,7 +64,7 @@ function main() {
     failed += 1
     lines.push(`  [FAIL] 只在后端定义（角色配置页勾不到，功能被锁死）：${onlyBackend.join(', ')}`)
   } else {
-    lines.push('  [PASS] 后端所有权限码在前端都可配置')
+    lines.push('  [PASS] 后端所有权限码在前端均有定义')
   }
   if (onlyFrontend.length) {
     failed += 1
@@ -61,6 +72,8 @@ function main() {
   } else {
     lines.push('  [PASS] 前端没有后端不认识的权限码')
   }
+
+  lines.push(`  [PASS] 角色页与服务端可分配权限逐项一致（${verifyAssignableCodes()} 项）`)
 
   // 后端权限码必须全部小写点分，混入大写/空格会让 requirePermission 静默匹配不上
   const malformed = [...be].filter(c => !/^[a-z][a-z_]*(\.[a-z_-]+)+$/.test(c))

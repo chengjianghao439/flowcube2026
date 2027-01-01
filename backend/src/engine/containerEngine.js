@@ -16,8 +16,8 @@
 const AppError = require('../utils/AppError')
 const logger   = require('../utils/logger')
 const { generateContainerCode, generateContainerCodes } = require('../utils/codeGenerator')
-const { getExpectedForPair, lockExpectedPurchaseOrders } = require('../utils/expectedStock')
-const { assertQtyPrecision, assertQtyScale } = require('../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
+const { getExpectedStock, lockExpectedPurchaseOrders } = require('../utils/expectedStock')
+const { assertQtyPrecision, assertQtyScale, loadQtyPolicies, assertQtyPrecisionWith } = require('../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 
 /** 与 inventory_containers.status 一致 */
 const CONTAINER_STATUS = {
@@ -186,7 +186,7 @@ async function createContainer(conn, {
 // 只在本次事务的调用栈中传递，禁止挂到连接池、请求或跨事务缓存上。
 const stockLockOwner = Symbol('stockLockOwner')
 function assertStockLock(held, conn, productId, warehouseId) {
-  if (held[stockLockOwner] !== conn || String(held.productId) !== String(productId)
+  if (held?.[stockLockOwner] !== conn || String(held.productId) !== String(productId)
     || String(held.warehouseId) !== String(warehouseId)) {
     throw new AppError('库存维度已变化，请刷新后重试', 409, 'STOCK_DIMENSION_CHANGED')
   }
@@ -269,6 +269,107 @@ async function promotePendingContainerToActive(conn, containerId, productId, war
   return syncStockFromContainers(conn, productId, warehouseId, locked)
 }
 
+// 调用者已锁定盘点/期初依据、库存维度与对应箱，并核实盘亏不会占用已预留实物。
+// 整组原箱和新标共用一次缓存刷新。每批仍按锁定时的箱号、余量及来源核对。
+async function applyCountedContainers(conn, { productId, warehouseId, held, updates, labels, refType, refId }) {
+  assertStockLock(held, conn, productId, warehouseId)
+  const changed = () => new AppError('核实条码、余量或归属已变化，请重新核对后落账', 409, 'COUNTED_CONTAINER_CHANGED')
+  if (!['stock_init', 'stockcheck_surplus'].includes(refType) || !Number.isSafeInteger(refId) || refId <= 0) throw changed()
+  const sourceType = require('./countLabelEvidence').labelSource(refType)
+  const seen = new Set()
+  const quantities = []
+  const check = (id, barcode, qty) => {
+    if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id) || !barcode || qty == null || !(Number(qty) >= 0)) throw changed()
+    seen.add(id)
+    quantities.push({ productId, qty, label: '逐箱核实数量' })
+  }
+  for (const u of updates) {
+    check(u.id, u.barcode, u.nextQty)
+    if (u.expectedQty == null || !(Number(u.expectedQty) >= 0) || Number(u.expectedQty) === Number(u.nextQty)) throw changed()
+    quantities.push({ productId, qty: u.expectedQty, label: '原箱余量' })
+  }
+  for (const s of labels) {
+    check(Number(s.container_id), s.barcode, s.qty)
+    if (!(Number(s.qty) > 0) || !(Number(s.location_id) > 0) || !s.label_confirmed_at) throw changed()
+  }
+  await assertQtyPrecision(conn, quantities)
+
+  return applyLockedBalances(conn, { productId, warehouseId, held, updates, changed, labels, sourceType, refType, refId })
+}
+
+// 盘点、期初和指定箱实扣共用。只更新锁定且条码、原余量、归属均未变化的在库箱。
+async function applyLockedBalances(conn, {
+  productId, warehouseId, held, updates, changed, labels = [], sourceType, refType, refId,
+}) {
+  assertStockLock(held, conn, productId, warehouseId)
+  const ordered = [...updates].sort((a, b) => a.id - b.id)
+  for (let offset = 0; offset < ordered.length; offset += 500) {
+    const rows = ordered.slice(offset, offset + 500)
+    const cases = rows.map(() => 'WHEN ? THEN ?').join(' ')
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET remaining_qty=CASE id ${cases} END, status=CASE id ${cases} END
+        WHERE id IN (?) AND product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL
+          AND locked_by_task_id IS NULL AND transfer_order_id IS NULL
+          AND (id, remaining_qty, CAST(barcode AS BINARY)) IN (?)`,
+      [
+        ...rows.flatMap(r => [r.id, r.nextQty]),
+        ...rows.flatMap(r => [r.id, Number(r.nextQty) === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE]),
+        rows.map(r => r.id), productId, warehouseId, rows.map(r => [r.id, r.expectedQty, r.barcode]),
+      ],
+    )
+    if (result.affectedRows !== rows.length) throw changed()
+  }
+
+  const pending = [...labels].sort((a, b) => a.container_id - b.container_id)
+  for (let offset = 0; offset < pending.length; offset += 500) {
+    const rows = pending.slice(offset, offset + 500)
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET status=1, is_overdue=0, putaway_flagged_overdue=0, putaway_deadline_at=NULL
+        WHERE id IN (?) AND product_id=? AND warehouse_id=? AND status=4 AND deleted_at IS NULL
+          AND source_type=? AND source_ref_type=? AND source_ref_id=?
+          AND locked_by_task_id IS NULL AND transfer_order_id IS NULL AND initial_qty=remaining_qty
+          AND (id, remaining_qty, location_id, CAST(barcode AS BINARY)) IN (?)`,
+      [rows.map(r => r.container_id), productId, warehouseId, sourceType, refType, refId,
+        rows.map(r => [r.container_id, r.qty, r.location_id, r.barcode])],
+    )
+    if (result.affectedRows !== rows.length) throw changed()
+  }
+  return syncStockFromContainers(conn, productId, warehouseId, held)
+}
+
+// 两种扣减只共用数量计算。锁箱任务按本任务维度写入，普通先进先出只允许未被任务锁定的箱。
+function deductionUnits(containers, absQty, mismatch) {
+  const required = Math.round(absQty * 100)
+  const available = containers.reduce((sum, c) => sum + Math.round(Number(c.remaining_qty) * 100), 0)
+  if (!Number.isSafeInteger(required) || !Number.isSafeInteger(available) || required < 1) throw mismatch()
+  return { available, required }
+}
+
+function planDeduction(containers, required, mismatch) {
+  let remaining = required
+  const deducted = [], emptyIds = []
+  for (const container of containers) {
+    if (!remaining) break
+    const units = Math.round(Number(container.remaining_qty) * 100)
+    const take = Math.min(units, remaining)
+    if (container.transfer_order_id != null || take <= 0) throw mismatch()
+    const newQty = (units - take) / 100
+    assertNonNegativeQty(newQty, `containerId=${container.id} barcode=${container.barcode}`)
+    if (!newQty) emptyIds.push(container.id)
+    deducted.push({
+      containerId: container.id,
+      barcode: container.barcode,
+      containerType: Number(container.container_type || 1),
+      taken: take / 100,
+      remainingAfter: newQty,
+      unit: container.unit,
+    })
+    remaining -= take
+  }
+  if (remaining) throw mismatch()
+  return { deducted, emptyIds }
+}
+
 /**
  * FIFO 容器出库扣减
  *
@@ -305,7 +406,7 @@ async function deductFromContainers(conn, {
   // 仓库现场无法自解（审计 P1-1）。上层的 available = quantity - reserved 挡不住这种情况：
   // 采购退货任务同样会锁容器，却完全不产生 reserved。
   const [containers] = await conn.query(
-    `SELECT id, barcode, remaining_qty, unit, container_type
+    `SELECT id, barcode, remaining_qty, unit, container_type, transfer_order_id
      FROM inventory_containers
      WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL
        AND remaining_qty > 0 AND locked_by_task_id IS NULL
@@ -314,8 +415,10 @@ async function deductFromContainers(conn, {
     [productId, warehouseId]
   )
 
-  const totalAvailable = roundQty(containers.reduce((s, c) => s + Number(c.remaining_qty), 0))
-  if (totalAvailable < absQty) {
+  const mismatch = () => new AppError('可用库存条码、余量或占用状态已变化，请核对后重试', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+  const { available, required } = deductionUnits(containers, absQty, mismatch)
+  if (available < required) {
+    const totalAvailable = available / 100
     // 被任务占用的量要单独说明，否则用户在库存页明明看到有货、这里却报库存不足，无从判断
     const [[lockedRow]] = await conn.query(
       `SELECT COALESCE(SUM(remaining_qty), 0) AS lockedQty
@@ -335,35 +438,30 @@ async function deductFromContainers(conn, {
   }
 
   await assertQtyPrecision(conn, containers.map(c => ({ productId, qty: c.remaining_qty, label: '来源条码实存数量' })))
-  let remaining = absQty
-  const deducted = []
-
-  for (const container of containers) {
-    if (remaining <= 0) break
-    const containerQty = roundQty(container.remaining_qty)
-    const take         = roundQty(Math.min(containerQty, remaining))
-    const newQty       = roundQty(containerQty - take)
-    const newStatus    = newQty === 0 ? 2 : 1  // 2=EMPTY, 1=ACTIVE
-
-    // 守卫：扣减结果不允许为负（正常情况下不会触发，属于逻辑防御）
-    assertNonNegativeQty(newQty, `containerId=${container.id} barcode=${container.barcode}`)
-
-    await conn.query(
-      'UPDATE inventory_containers SET remaining_qty=?, status=? WHERE id=?',
-      [newQty, newStatus, container.id]
+  const { deducted, emptyIds } = planDeduction(containers, required, mismatch)
+  for (let offset = 0; offset < emptyIds.length; offset += 500) {
+    const ids = emptyIds.slice(offset, offset + 500)
+    const expected = containers.slice(offset, offset + ids.length).map(c => [c.id, Number(c.remaining_qty), c.barcode])
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET remaining_qty=?, status=? WHERE id IN (?)
+        AND product_id=? AND warehouse_id=? AND locked_by_task_id IS NULL AND transfer_order_id IS NULL
+        AND status=1 AND deleted_at IS NULL AND remaining_qty>0
+        AND (id, remaining_qty, CAST(barcode AS BINARY)) IN (?)`,
+      [0, CONTAINER_STATUS.EMPTY, ids, productId, warehouseId, expected],
     )
-
-    deducted.push({
-      containerId:    container.id,
-      barcode:        container.barcode,
-      containerType:  Number(container.container_type || 1),
-      taken:          take,
-      remainingAfter: newQty,
-      unit:           container.unit,
-    })
-    remaining = roundQty(remaining - take)
+    if (result.affectedRows !== ids.length) throw mismatch()
   }
-
+  const last = deducted.at(-1)
+  if (last.remainingAfter > 0) {
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET remaining_qty=?, status=?
+        WHERE id=? AND product_id=? AND warehouse_id=? AND locked_by_task_id IS NULL AND transfer_order_id IS NULL
+          AND status=1 AND deleted_at IS NULL AND remaining_qty=? AND CAST(barcode AS BINARY)=?`,
+      [last.remainingAfter, CONTAINER_STATUS.ACTIVE, last.containerId, productId, warehouseId,
+        Number(containers[deducted.length - 1].remaining_qty), last.barcode],
+    )
+    if (result.affectedRows !== 1) throw mismatch()
+  }
   return deducted
 }
 
@@ -379,6 +477,7 @@ async function deductFromTaskLockedContainers(conn, {
   warehouseId,
   qty,
   taskId,
+  pickedContainers = null,
 }) {
   const { roundQty } = require('../utils/unitConversion')
   assertQtyScale(qty, '扣减数量')
@@ -391,7 +490,7 @@ async function deductFromTaskLockedContainers(conn, {
   }
 
   const [containers] = await conn.query(
-    `SELECT id, barcode, remaining_qty, unit, container_type
+    `SELECT id, barcode, remaining_qty, unit, container_type, transfer_order_id
      FROM inventory_containers
      WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL
        AND remaining_qty > 0 AND locked_by_task_id = ?
@@ -400,61 +499,54 @@ async function deductFromTaskLockedContainers(conn, {
     [productId, warehouseId, tid],
   )
 
-  const totalAvailable = roundQty(containers.reduce((s, c) => s + Number(c.remaining_qty), 0))
-  if (totalAvailable < absQty) {
+  // 已持维度和本任务容器锁。在写入前以百分之一基本单位排好扣减顺序，避开逐箱浮点累加。
+  await assertQtyPrecision(conn, containers.map(c => ({ productId, qty: c.remaining_qty, label: '来源条码实存数量' })))
+  const mismatch = () => new AppError('任务锁定库存条码与实扣数量不一致，请核对库存', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+  const { available, required } = deductionUnits(containers, absQty, mismatch)
+  // 正式出库须在库存维度和条码锁下逐个核实。通用扣减入口仍支持末箱留量。
+  if (pickedContainers !== null) {
+    if (available !== required || containers.length !== pickedContainers.size || containers.some(row => {
+      const box = pickedContainers.get(Number(row.id))
+      return !box || row.barcode !== box.barcode || Math.round(Number(row.remaining_qty) * 100) !== box.units
+    })) {
+      throw new AppError('已拣条码与当前锁定的实物或逐箱数量不符，请核对后再出库', 409, 'SHIP_PICK_EVIDENCE_MISMATCH')
+    }
+  }
+  if (available < required) {
     throw new AppError(
-      `商品「${productName}」本任务锁定库存条码可用量不足，当前 ${totalAvailable}，需要 ${absQty}`,
+      `商品「${productName}」本任务锁定库存条码可用量不足，当前 ${available / 100}，需要 ${absQty}`,
       400,
     )
   }
-
-  await assertQtyPrecision(conn, containers.map(c => ({ productId, qty: c.remaining_qty, label: '来源条码实存数量' })))
-  let remaining = absQty
-  const deducted = []
-
-  for (const container of containers) {
-    if (remaining <= 0) break
-    const containerQty = roundQty(container.remaining_qty)
-    const take = roundQty(Math.min(containerQty, remaining))
-    const newQty = roundQty(containerQty - take)
-    const newStatus = newQty === 0 ? 2 : 1
-
-    assertNonNegativeQty(newQty, `containerId=${container.id} barcode=${container.barcode}`)
-
-    await conn.query(
-      'UPDATE inventory_containers SET remaining_qty=?, status=? WHERE id=?',
-      [newQty, newStatus, container.id],
+  const { deducted, emptyIds } = planDeduction(containers, required, mismatch)
+  // 按锁定顺序整箱扣空，只有末箱可能有余量。更新仍限制本仓、本商品、本任务活跃条码。
+  for (let offset = 0; offset < emptyIds.length; offset += 500) {
+    const ids = emptyIds.slice(offset, offset + 500)
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET remaining_qty=?, status=? WHERE id IN (?)
+        AND product_id=? AND warehouse_id=? AND locked_by_task_id=? AND transfer_order_id IS NULL
+        AND status=1 AND deleted_at IS NULL AND remaining_qty>0`,
+      [0, CONTAINER_STATUS.EMPTY, ids, productId, warehouseId, tid],
     )
-
-    deducted.push({
-      containerId:    container.id,
-      barcode:        container.barcode,
-      containerType:  Number(container.container_type || 1),
-      taken:          take,
-      remainingAfter: newQty,
-      unit:           container.unit,
-    })
-    remaining = roundQty(remaining - take)
+    if (result.affectedRows !== ids.length) throw mismatch()
   }
-
+  const last = deducted.at(-1)
+  if (last.remainingAfter > 0) {
+    const [result] = await conn.query(
+      `UPDATE inventory_containers SET remaining_qty=?, status=?
+        WHERE id=? AND product_id=? AND warehouse_id=? AND locked_by_task_id=? AND transfer_order_id IS NULL
+          AND status=1 AND deleted_at IS NULL AND remaining_qty=?`,
+      [last.remainingAfter, CONTAINER_STATUS.ACTIVE, last.containerId, productId, warehouseId, tid,
+        Number(containers[deducted.length - 1].remaining_qty)],
+    )
+    if (result.affectedRows !== 1) throw mismatch()
+  }
   return deducted
 }
 
-/**
- * 汇总指定 product_id + warehouse_id 的所有 ACTIVE 容器 remaining_qty，
- * 写入 inventory_stock.quantity（缓存更新）。
- *
- * 这是唯一允许修改 inventory_stock.quantity 的途径（采购与销售路径）。
- * 查询严格限定到单个 product_id + warehouse_id，禁止全表 SUM。
- *
- * @param {object} conn
- * @param {number} productId
- * @param {number} warehouseId
- * @returns {number} 汇总后的库存数量
- */
-async function syncStockFromContainers(conn, productId, warehouseId, held) {
-  if (held) assertStockLock(held, conn, productId, warehouseId)
-  await assertQtyPrecision(conn, [{productId,qty:0,label:'数量策略'}])
+async function activeContainerBalance(conn, productId, warehouseId) {
+  // 聚合前在本事务共享锁下取得当前策略。单箱和总量共用同一次读，锁一直持有到提交。
+  const policy = (await loadQtyPolicies(conn, [productId])).get(Number(productId))
   // 仅汇总指定商品+仓库维度，禁止全表扫描。
   //
   // 汇总本身必须持锁（FOR UPDATE），并发的 sync 才会在容器行上串行化。
@@ -467,15 +559,75 @@ async function syncStockFromContainers(conn, productId, warehouseId, held) {
   //
   // 改为让 SUM 持锁后，上述两个问题一并消除；配合迁移 131 的 idx_container_hot，
   // 锁范围收敛在「该商品+仓库的在库容器」这一精确区间内，不会波及 EMPTY 历史行。
-  const [[{ total }]] = await conn.query(
-    `SELECT COALESCE(SUM(remaining_qty), 0) AS total
+  const sample = policy?.allowDecimal === false
+    ? 'MAX(CASE WHEN remaining_qty <> TRUNCATE(remaining_qty, 0) THEN remaining_qty END)'
+    : 'NULL'
+  const [[{ total, smallest, fractional }]] = await conn.query(
+    `SELECT COALESCE(SUM(remaining_qty), 0) AS total, MIN(remaining_qty) AS smallest,
+            ${sample} AS fractional
      FROM inventory_containers
      WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL
      FOR UPDATE`,
     [productId, warehouseId]
   )
   const qty = Number(total)
-  await assertQtyPrecision(conn, [{ productId, qty, label: '同步库存数量' }])
+  if (smallest != null && !(Number(smallest) >= 0)) {
+    throw new AppError('在库条码余量异常，请核对本仓实物明细', 409, 'INVALID_CONTAINER_BALANCE')
+  }
+  // 字段为两位 DECIMAL。任一非整数余量都能阻止仅整数商品的小数箱凑整。
+  if (fractional != null) assertQtyPrecisionWith(policy, fractional, '在库条码余量')
+  return { qty, policy }
+}
+
+// 取得变动前的实际在库量，不能把历史缓存偏差计入业务流水。
+async function readLockedContainerQuantity(conn, productId, warehouseId, held) {
+  assertStockLock(held, conn, productId, warehouseId)
+  const { qty, policy } = await activeContainerBalance(conn, productId, warehouseId)
+  assertQtyPrecisionWith(policy, qty, '变动前在库数量')
+  return qty
+}
+
+/**
+ * 汇总指定 product_id + warehouse_id 的所有 ACTIVE 容器 remaining_qty，
+ * 写入 inventory_stock.quantity（缓存更新）。
+ *
+ * 这是唯一允许修改 inventory_stock.quantity 的途径（采购与销售路径）。
+ * 查询严格限定到本仓指定商品，禁止全表 SUM。
+ *
+ * @param {object} conn
+ * @param {number|number[]} productId 单商品或同一事务内已上锁的商品组
+ * @param {number} warehouseId
+ * @returns {Promise<number|Map<number,number>>} 汇总后的库存数量
+ */
+async function syncStockFromContainers(conn, productId, warehouseId, held) {
+  if (Array.isArray(productId)) {
+    // 仅整单实扣传入同一事务持有的完整商品列表。仍以锁内实际余量写回，禁止按扣减量推算缓存。
+    const productIds = productId
+    const { activeBalances, dimensionChanged } = require('./specificContainerPlan')
+    if (held?.[stockLockOwner] !== conn || held.productIds !== productIds || held.warehouseId !== warehouseId) {
+      throw dimensionChanged()
+    }
+    const quantities = await activeBalances(conn, warehouseId, productIds, held.policies)
+    const cases = productIds.map(() => 'WHEN ? THEN ?').join(' ')
+    const [result] = await conn.query(
+      `UPDATE inventory_stock SET quantity=CASE product_id ${cases} END WHERE product_id IN (?) AND warehouse_id=?`,
+      [...productIds.flatMap(id => [id, quantities.get(id)]), productIds, warehouseId],
+    )
+    if (result.affectedRows !== productIds.length) {
+      const changed = productIds.filter(id => held.cached.get(id) !== quantities.get(id)).length
+      if (result.affectedRows !== changed) throw dimensionChanged()
+      const [rows] = await conn.query(
+        'SELECT product_id,quantity FROM inventory_stock WHERE product_id IN (?) AND warehouse_id=? ORDER BY product_id FOR UPDATE',
+        [productIds, warehouseId],
+      )
+      if (rows.length !== productIds.length || rows.some((r, i) =>
+        Number(r.product_id) !== productIds[i] || Number(r.quantity) !== quantities.get(productIds[i]))) throw dimensionChanged()
+    }
+    return quantities
+  }
+  if (held) assertStockLock(held, conn, productId, warehouseId)
+  const { qty, policy } = await activeContainerBalance(conn, productId, warehouseId)
+  assertQtyPrecisionWith(policy, qty, '同步库存数量')
 
   if (held) {
     const [result] = await conn.query(
@@ -510,6 +662,7 @@ async function getStockProjection(conn, {
   warehouseId,
   lock = false,
   includeExpected = false,
+  forReservation = false,
 }) {
   if (lock) await assertQtyPrecision(conn, [{productId,qty:0,label:'数量策略'}])
   if (lock && includeExpected) await lockExpectedPurchaseOrders(conn, [{ productId, warehouseId }])
@@ -542,15 +695,17 @@ async function getStockProjection(conn, {
 
   // 仅销售占库判定用：把「已提交采购单的预计到货量」算进可用（ATP）。默认 false ⇒
   // 出库/调拨/超收闸门/盘点等一律维持「现货 − reserved」口径，不受影响。
-  let expected = 0
-  if (includeExpected) {
-    expected = await getExpectedForPair(conn, productId, warehouseId, { lock })
-  }
+  // 预占写入仅使用这次锁内读取的供给明细，避免检查可用量后再查一次采购、上架和绑定。
+  const supply = includeExpected
+    ? await getExpectedStock(conn, [{ productId, warehouseId }], { lock, validateBindings: lock && forReservation })
+    : null
+  const expected = supply?.byPair.get(`${Number(productId)}:${Number(warehouseId)}`) || 0
 
   return {
     quantity,
     reserved,
     expected,
+    ...(forReservation && lock && supply ? { supply } : {}),
     available: Math.max(0, quantityUnits + Math.round(expected * 100) - Math.round(reserved * 100)) / 100,
   }
 }
@@ -569,7 +724,8 @@ async function getStockProjections(conn, pairs) {
     for (const [productId, warehouseId] of batch) {
       const key = `${productId}:${warehouseId}`
       const quantity = quantities.get(key) || 0, reserved = reservations.get(key) || 0
-      result.set(key, { quantity, reserved, available: Math.max(0, quantity - reserved) })
+      const available = Math.max(0, Math.round(quantity * 100) - Math.round(reserved * 100)) / 100
+      result.set(key, { quantity, reserved, available })
     }
   }
   return result
@@ -674,17 +830,10 @@ async function transferContainers(conn, {
 
 /** 库存维度锁内检查盘亏后仍能支撑现货预占；预计绑定不占用当前实物。 */
 async function assertStockcheckLossSupported(conn, { productId, warehouseId, lossQty, productName = '该商品' }) {
-  const { roundQty } = require('../utils/unitConversion')
-  const { quantity, reserved } = await getStockProjection(conn, { productId, warehouseId, lock: true })
-  // 已持库存维度锁；上架兑现、占库和释放绑定也遵循库存→绑定顺序。
-  const [bindings] = await conn.query(
-    `SELECT qty FROM sale_order_expected_bindings
-     WHERE product_id=? AND warehouse_id=? AND released_at IS NULL ORDER BY id FOR UPDATE`,
-    [productId, warehouseId],
-  )
-  const expectedReserved = roundQty(bindings.reduce((sum, row) => sum + Number(row.qty), 0))
-  const physicalReserved = Math.max(0, roundQty(reserved - expectedReserved))
-  if (roundQty(quantity - lossQty) < physicalReserved) {
+  const { lockedPhysicalCoverage } = require('./reservationCoverage')
+  const projection = await getStockProjection(conn, { productId, warehouseId, lock: true })
+  const { physicalAvailable } = await lockedPhysicalCoverage(conn, { productId, warehouseId, projection })
+  if (Math.round(Number(lossQty) * 100) > Math.round(physicalAvailable * 100)) {
     throw new AppError(`商品「${productName}」盘亏后库存不足以保留已占用的现货，请先调整或释放相关销售单占库，再提交盘点`, 409, 'STOCKCHECK_RESERVED_SHORTAGE')
   }
 }
@@ -713,6 +862,7 @@ async function assertStockcheckLossSupported(conn, { productId, warehouseId, los
  * @returns {{ before: number, after: number }}
  */
 async function adjustContainersForStockcheck(conn, {
+  held,
   productId,
   productName  = '该商品',
   warehouseId,
@@ -723,13 +873,10 @@ async function adjustContainersForStockcheck(conn, {
   sourceRefNo   = null,
   remark        = null,
 }) {
-  // 读取当前 inventory_stock 缓存值（用于日志 before_qty）
-  const [[stockRow]] = await conn.query(
-    'SELECT COALESCE(quantity, 0) AS qty FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',
-    [productId, warehouseId]
-  )
-  const before = stockRow ? Number(stockRow.qty) : 0
-
+  // 旧手工实盘也以本事务锁定的在库箱为准，不能把缓存偏差算进盘盈或盘亏。
+  const locked = held ?? await lockStockDimension(conn, productId, warehouseId)
+  const before = await readLockedContainerQuantity(conn, productId, warehouseId, locked)
+  let after
   let createdContainerId = null
   let createdBarcode = null
   let createdQty = 0
@@ -749,7 +896,7 @@ async function adjustContainersForStockcheck(conn, {
       remark: remark || `盘点盘盈 ${sourceRefNo ?? ''}`,
       containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
     })
-    await promotePendingContainerToActive(conn, r.containerId, productId, warehouseId)
+    after = await promotePendingContainerToActive(conn, r.containerId, productId, warehouseId, locked)
     createdContainerId = r.containerId
     createdBarcode = r.barcode
     createdQty = Number(diffQty)
@@ -764,10 +911,8 @@ async function adjustContainersForStockcheck(conn, {
     deducted = ded
     primaryDeductContainerId = ded[0]?.containerId ?? null
   }
-  // diffQty === 0 时无需任何操作
-
-  // 同步 inventory_stock 缓存（保证容器总和 = 缓存值）
-  const after = await syncStockFromContainers(conn, productId, warehouseId)
+  // 盘盈激活时已同步。盘亏或零差异仍用同一维度锁刷新缓存。
+  if (diffQty <= 0) after = await syncStockFromContainers(conn, productId, warehouseId, locked)
 
   return { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted }
 }
@@ -859,19 +1004,9 @@ async function adjustContainerStock(conn, {
   return { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted }
 }
 
-/**
- * 精准按 PDA 实扫来源容器扣减库存（其他出库 / 报废出库专用）：
- * 杜绝「仓员拿 A 箱、系统 FIFO 扣 B 箱」。
- * 锁序：始终先锁 inventory_stock 维度，再按 container.id 升序锁目标容器。
- */
-async function deductFromSpecificContainers(conn, {
-  productId,
-  productName = '该商品',
-  warehouseId,
-  allocations,
-  respectReserved = true,
-}) {
-  const { roundQty } = require('../utils/unitConversion')
+const specificMismatch = () => new AppError('扫码实扣数量与库存条码余量或整仓余量不一致，请核对后重试', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+
+function specificDemand({ productId, productName = '该商品', allocations }) {
   if (!Array.isArray(allocations) || !allocations.length) {
     throw new AppError('请至少扫描 1 个来源库存条码', 400, 'SCANS_REQUIRED')
   }
@@ -882,24 +1017,27 @@ async function deductFromSpecificContainers(conn, {
     if (!Number.isSafeInteger(cid) || cid <= 0) throw new AppError('来源库存条码 ID 无效', 400)
     assertQtyScale(q, '扣减数量')
     if (!(q > 0)) throw new AppError('每箱扣减数量必须大于 0', 400, 'INVALID_DEDUCTION_QTY')
-    byContainer.set(cid, roundQty((byContainer.get(cid) || 0) + q))
+    const units = (byContainer.get(cid) || 0) + Math.round(q * 100)
+    if (!Number.isSafeInteger(units) || units <= 0) throw specificMismatch()
+    byContainer.set(cid, units)
   }
   const containerIds = [...byContainer.keys()].sort((a, b) => a - b)
-  const totalQty = roundQty([...byContainer.values()].reduce((sum, q) => sum + q, 0))
-  await assertQtyPrecision(conn, [
-    { productId, qty: totalQty, label: '出库扣减数量' },
-    ...[...byContainer.values()].map(q => ({ productId, qty: q, label: '单箱扣减数量' })),
-  ])
+  const total = [...byContainer.values()].reduce((sum, units) => sum + units, 0)
+  if (!Number.isSafeInteger(total)) throw specificMismatch()
+  return { productId, productName, byContainer, containerIds, total }
+}
 
-  await lockStockDimension(conn, productId, warehouseId)
-  const { quantity: before, available } = await getStockProjection(conn, { productId, warehouseId, lock: true })
-  if (respectReserved && available + 1e-9 < totalQty) {
+function assertSpecificAvailable({ total, productName }, before, reserved) {
+  const availableUnits = Math.max(0, Math.round(before * 100) - Math.round(reserved * 100))
+  if (availableUnits < total) {
     throw new AppError(
-      `商品「${productName}」可用库存不足（已扣除销售预留占用），无法出库：可用 ${available}，需要 ${totalQty}`,
+      `商品「${productName}」可用库存不足（已扣除销售预留占用），无法出库：可用 ${availableUnits / 100}，需要 ${total / 100}`,
       400,
     )
   }
+}
 
+async function lockSpecificTargets(conn, containerIds) {
   const [containers] = await conn.query(
     `SELECT id, barcode, product_id, warehouse_id, status, remaining_qty, unit, container_type,
             locked_by_task_id, transfer_order_id
@@ -909,14 +1047,18 @@ async function deductFromSpecificContainers(conn, {
       FOR UPDATE`,
     [containerIds],
   )
-  const containerMap = new Map(containers.map(c => [Number(c.id), c]))
+  return new Map(containers.map(c => [Number(c.id), c]))
+}
+
+function planSpecificBoxes(warehouseId, { productId, productName, byContainer, containerIds }, containerMap) {
   const deducted = []
+  const updates = []
 
   for (const cid of containerIds) {
     const c = containerMap.get(cid)
     if (!c) throw new AppError(`来源库存条码 #${cid} 不存在或已作废`, 404, 'CONTAINER_NOT_FOUND')
     if (Number(c.warehouse_id) !== Number(warehouseId)) {
-      throw new AppError(`条码 ${c.barcode} 不属于当前任务仓库，不能扣减`, 409, 'CONTAINER_WAREHOUSE_MISMATCH')
+      throw new AppError('来源条码不属于当前任务仓库，不能扣减', 409, 'CONTAINER_WAREHOUSE_MISMATCH')
     }
     if (Number(c.product_id) !== Number(productId)) {
       throw new AppError(`条码 ${c.barcode} 不是商品「${productName}」，请核对实物`, 400, 'CONTAINER_PRODUCT_MISMATCH')
@@ -930,18 +1072,16 @@ async function deductFromSpecificContainers(conn, {
     if (c.transfer_order_id != null) {
       throw new AppError(`条码 ${c.barcode} 正在调拨在途，不能扣减`, 409, 'CONTAINER_IN_TRANSIT')
     }
-    const take = byContainer.get(cid)
-    const curQty = roundQty(Number(c.remaining_qty))
-    if (curQty + 1e-9 < take) {
+    const units = byContainer.get(cid)
+    const take = units / 100
+    const curQty = Number(c.remaining_qty)
+    const left = Math.round(curQty * 100) - units
+    if (left < 0) {
       throw new AppError(`条码 ${c.barcode} 当前余量 ${curQty} 不足扣减 ${take}`, 409, 'CONTAINER_QTY_INSUFFICIENT')
     }
-    const newQty = roundQty(curQty - take)
-    const newStatus = newQty === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE
+    const newQty = left / 100
     assertNonNegativeQty(newQty, `containerId=${c.id} barcode=${c.barcode}`)
-    await conn.query(
-      'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
-      [newQty, newStatus, c.id],
-    )
+    updates.push({ id: cid, barcode: c.barcode, expectedQty: curQty, nextQty: newQty })
     deducted.push({
       containerId: Number(c.id),
       barcode: c.barcode,
@@ -951,14 +1091,112 @@ async function deductFromSpecificContainers(conn, {
       unit: c.unit,
     })
   }
+  return { deducted, updates }
+}
 
-  const after = await syncStockFromContainers(conn, productId, warehouseId)
+/**
+ * 精准按 PDA 实扫来源容器扣减库存（其他出库 / 报废出库专用）：
+ * 杜绝「仓员拿 A 箱、系统 FIFO 扣 B 箱」。
+ * 锁序：始终先锁 inventory_stock 维度，再按 container.id 升序锁目标容器。
+ */
+async function deductFromSpecificContainers(conn, {
+  productId,
+  productName = '该商品',
+  warehouseId,
+  allocations,
+  respectReserved = true,
+  held = null,
+}) {
+  const demand = specificDemand({ productId, productName, allocations })
+  const { total, byContainer, containerIds } = demand
+  const totalQty = total / 100
+  await assertQtyPrecision(conn, [
+    { productId, qty: totalQty, label: '出库扣减数量' },
+    ...[...byContainer.values()].map(units => ({ productId, qty: units / 100, label: '单箱扣减数量' })),
+  ])
+
+  if (held) assertStockLock(held, conn, productId, warehouseId)
+  else held = await lockStockDimension(conn, productId, warehouseId)
+  const before = await readLockedContainerQuantity(conn, productId, warehouseId, held)
+  const [[stock]] = await conn.query(
+    'SELECT COALESCE(reserved, 0) AS reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=? FOR UPDATE',
+    [productId, warehouseId],
+  )
+  if (!stock) throw specificMismatch()
+  const reserved = Number(stock.reserved)
+  if (respectReserved) {
+    // 其他出库和报废不核销任何预占。核对锁内有效明细，仍按现货减全部预占，不加回预计到货。
+    const { lockedReservationCoverage } = require('./reservationCoverage')
+    await lockedReservationCoverage(conn, { productId, warehouseId, reserved })
+    assertSpecificAvailable(demand, before, reserved)
+  }
+  const containerMap = await lockSpecificTargets(conn, containerIds)
+  const { deducted, updates } = planSpecificBoxes(warehouseId, demand, containerMap)
+  const after = await applyLockedBalances(conn, { productId, warehouseId, held, updates, changed: specificMismatch })
+  if (Math.round(before * 100) - Math.round(after * 100) !== total) throw specificMismatch()
   return {
     before,
     after,
     primaryDeductContainerId: deducted[0]?.containerId ?? null,
     deducted,
   }
+}
+
+// 同仓多商品整单实扣。整单核对完毕之前不写任何箱余量。单商品保留原有锁与实扣入口。
+async function deductSpecificGroups(conn, warehouseId, lines) {
+  const results = new Map()
+  if (lines.length === 1) {
+    const { productId, productName, allocations } = lines[0]
+    const result = await deductFromSpecificContainers(conn, { warehouseId, productId, productName, allocations })
+    return results.set(productId, result)
+  }
+  const demands = lines.map(specificDemand).sort((a, b) => a.productId - b.productId)
+  const productIds = demands.map(d => d.productId)
+  const targets = demands.flatMap(d => d.containerIds).sort((a, b) => a - b)
+  // 业务上限由扫码入口校验，底层更新与其他改箱操作共用每批 500 行的保护。
+  if (!demands.length || targets.length > 500) throw specificMismatch()
+
+  const { lockProducts, activeBalances } = require('./specificContainerPlan')
+  const { checkOutboundReservations } = require('./reservationCoverage')
+  const { policies, reserved, cached } = await lockProducts(conn, warehouseId, demands)
+  const held = { [stockLockOwner]: conn, productIds, warehouseId, policies, cached }
+  const before = await activeBalances(conn, warehouseId, productIds, policies)
+  await checkOutboundReservations(conn, warehouseId, reserved)
+  for (const demand of demands) {
+    assertSpecificAvailable(demand, before.get(demand.productId), reserved.get(demand.productId))
+  }
+  const containerMap = await lockSpecificTargets(conn, targets)
+  const updates = []
+  for (const demand of demands) {
+    const { productId } = demand
+    const plan = planSpecificBoxes(warehouseId, demand, containerMap)
+    for (const update of plan.updates) updates.push({ ...update, productId })
+    results.set(productId, {
+      before: before.get(productId), deducted: plan.deducted, primaryDeductContainerId: plan.deducted[0].containerId,
+    })
+  }
+
+  updates.sort((a, b) => a.id - b.id)
+  const cases = updates.map(() => 'WHEN ? THEN ?').join(' ')
+  const [written] = await conn.query(
+    `UPDATE inventory_containers SET remaining_qty=CASE id ${cases} END, status=CASE id ${cases} END
+      WHERE id IN (?) AND warehouse_id=? AND status=1 AND deleted_at IS NULL
+        AND locked_by_task_id IS NULL AND transfer_order_id IS NULL
+        AND (id, product_id, remaining_qty, CAST(barcode AS BINARY)) IN (?)`,
+    [
+      ...updates.flatMap(r => [r.id, r.nextQty]),
+      ...updates.flatMap(r => [r.id, r.nextQty === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE]),
+      targets, warehouseId, updates.map(r => [r.id, r.productId, r.expectedQty, r.barcode]),
+    ],
+  )
+  if (written.affectedRows !== updates.length) throw specificMismatch()
+  const after = await syncStockFromContainers(conn, productIds, warehouseId, held)
+  for (const { productId, total } of demands) {
+    const result = results.get(productId)
+    result.after = after.get(productId)
+    if (Math.round(result.before * 100) - Math.round(result.after * 100) !== total) throw specificMismatch()
+  }
+  return results
 }
 
 /**
@@ -2082,6 +2320,22 @@ async function unlockAndRelocateContainer(conn, { containerId, targetLocationId 
   if (result.affectedRows !== 1) throw new AppError('库存条码不存在', 404)
 }
 
+// 库存码允许英文字母大小写差异。排序规则还会把部分不同字符判为相同，
+// 因此唯一键定位后和等待库存锁后，都要重新比对实际条码。
+function sameSplitBarcode(stored, scanned) {
+  const fold = value => value.replace(/[a-z]/g, c => c.toUpperCase())
+  return typeof stored === 'string' && fold(stored) === fold(scanned)
+}
+
+async function inheritedSplitLocation(conn, row) {
+  if (row.location_id == null) return null
+  const [[loc]] = await conn.query(
+    'SELECT id, code FROM warehouse_locations WHERE id=? AND warehouse_id=? AND deleted_at IS NULL FOR SHARE',
+    [row.location_id, row.warehouse_id],
+  )
+  return loc ?? null
+}
+
 /**
  * 拆合/还原新条码扫码确认生效（PENDING_PUTAWAY(4) → ACTIVE(1)）。
  * 锁序严格遵循：lockStockDimension(商品,仓库) → 单容器 FOR UPDATE → 同步库存缓存。
@@ -2089,6 +2343,8 @@ async function unlockAndRelocateContainer(conn, { containerId, targetLocationId 
  */
 async function confirmSplitContainer(conn, {
   barcode,
+  expectedContainer,
+  expectedLocation,
   locationId = null,
   scopeWarehouseIds = null,
   pdaWarehouseId = null,
@@ -2100,11 +2356,11 @@ async function confirmSplitContainer(conn, {
   const [[dim]] = await conn.query(
     `SELECT id, barcode, product_id, warehouse_id, status, container_type, source_type
      FROM inventory_containers
-     WHERE UPPER(barcode) = UPPER(?) AND deleted_at IS NULL
+     WHERE barcode = ? AND deleted_at IS NULL
      LIMIT 1`,
     [code],
   )
-  if (!dim || isInvalidatedOldContainer(dim)) {
+  if (!dim || !sameSplitBarcode(dim.barcode, code) || isInvalidatedOldContainer(dim)) {
     throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
   }
   assertInScope(scopeWarehouseIds, dim.warehouse_id, '库存条码')
@@ -2112,7 +2368,7 @@ async function confirmSplitContainer(conn, {
     throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
   }
 
-  await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
+  const held = await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
 
   const [[row]] = await conn.query(
     `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty,
@@ -2122,7 +2378,7 @@ async function confirmSplitContainer(conn, {
      FOR UPDATE`,
     [dim.id],
   )
-  if (!row || isInvalidatedOldContainer(row)) {
+  if (!row || !sameSplitBarcode(row.barcode, code) || isInvalidatedOldContainer(row)) {
     throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
   }
   if (Number(row.product_id) !== Number(dim.product_id) || Number(row.warehouse_id) !== Number(dim.warehouse_id)) {
@@ -2133,27 +2389,37 @@ async function confirmSplitContainer(conn, {
     throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
   }
 
-  let resolvedLocationId = row.location_id != null ? Number(row.location_id) : null
+  // 先核账号和设备仓，再核清单中的实物。已生效条码可能已经拣货，重扫只核身份。
+  const pending = Number(row.status) === CONTAINER_STATUS.PENDING_PUTAWAY
+  if (expectedContainer && (expectedContainer.containerId !== Number(row.id)
+    || (expectedContainer.productId != null && expectedContainer.productId !== Number(row.product_id))
+    || (pending && expectedContainer.qty != null && expectedContainer.qty !== Number(row.remaining_qty)))) {
+    throw new AppError('条码、商品或数量已变化，请刷新清单并重新核对实物', 409, 'SPLIT_CONTAINER_CHANGED')
+  }
+
+  let target = null
+  if (expectedLocation && locationId == null) throw new AppError('请指定核对过的目标库位', 400)
   if (locationId != null) {
     const [[loc]] = await conn.query(
-      'SELECT id, warehouse_id FROM warehouse_locations WHERE id = ? AND status = 1 AND deleted_at IS NULL FOR SHARE',
+      'SELECT id, warehouse_id, code, barcode FROM warehouse_locations WHERE id = ? AND status = 1 AND deleted_at IS NULL FOR SHARE',
       [locationId],
     )
     if (!loc) throw new AppError('目标库位不存在或已停用', 404)
     if (Number(loc.warehouse_id) !== Number(row.warehouse_id)) {
       throw new AppError('目标库位与该条码不在同一仓库', 400)
     }
-    resolvedLocationId = Number(loc.id)
+    if (expectedLocation && (expectedLocation.code !== loc.code
+      || !(sameSplitBarcode(loc.code, expectedLocation.scan) || sameSplitBarcode(loc.barcode, expectedLocation.scan)))) {
+      throw new AppError('目标库位或条码已变化，请重新扫描库位', 409, 'SPLIT_TARGET_CHANGED')
+    }
+    target = loc
   }
 
   if (Number(row.status) === CONTAINER_STATUS.ACTIVE) {
     if (row.source_type !== SOURCE_TYPE.CONTAINER_SPLIT) {
       throw new AppError('该条码已在库，不属于待确认的拆合新条码', 400, 'NOT_SPLIT_PENDING_CONTAINER')
     }
-    const existingLocationId = row.location_id != null ? Number(row.location_id) : null
-    const [[locRow]] = existingLocationId
-      ? await conn.query('SELECT code FROM warehouse_locations WHERE id = ?', [existingLocationId])
-      : [[null]]
+    const existing = await inheritedSplitLocation(conn, row)
     return {
       alreadyConfirmed: true,
       containerId: Number(row.id),
@@ -2162,12 +2428,12 @@ async function confirmSplitContainer(conn, {
       unit: row.unit,
       productId: Number(row.product_id),
       warehouseId: Number(row.warehouse_id),
-      locationId: existingLocationId,
-      locationCode: locRow?.code ?? null,
+      locationId: existing ? Number(existing.id) : null,
+      locationCode: existing?.code ?? null,
     }
   }
 
-  if (Number(row.status) !== CONTAINER_STATUS.PENDING_PUTAWAY) {
+  if (!pending) {
     throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
   }
   if (row.transfer_order_id != null) {
@@ -2177,14 +2443,21 @@ async function confirmSplitContainer(conn, {
     throw new AppError('该条码属于收货或退货待上架条码，请前往对应上架页面扫码确认', 400, 'NOT_SPLIT_PENDING_CONTAINER')
   }
 
-  await conn.query(
-    'UPDATE inventory_containers SET status = ?, location_id = ?, is_overdue = 0, putaway_flagged_overdue = 0, putaway_deadline_at = NULL WHERE id = ?',
-    [CONTAINER_STATUS.ACTIVE, resolvedLocationId, row.id],
+  if (!(Number(row.remaining_qty) > 0)) {
+    throw new AppError('新条码余量无效，请核对实物和拆合记录', 409, 'SPLIT_QUANTITY_INVALID')
+  }
+  await assertQtyPrecision(conn, [{ productId: row.product_id, qty: row.remaining_qty, label: '待确认新码数量' }])
+  if (!target && row.location_id != null) {
+    target = await inheritedSplitLocation(conn, row)
+    if (!target) throw new AppError('原库位已失效，请核对实物并指定本仓有效库位', 409, 'SPLIT_LOCATION_CHANGED')
+  }
+  const resolvedLocationId = target ? Number(target.id) : null
+  const [activation] = await conn.query(
+    'UPDATE inventory_containers SET status = ?, location_id = ?, is_overdue = 0, putaway_flagged_overdue = 0, putaway_deadline_at = NULL WHERE id = ? AND status = ? AND deleted_at IS NULL',
+    [CONTAINER_STATUS.ACTIVE, resolvedLocationId, row.id, CONTAINER_STATUS.PENDING_PUTAWAY],
   )
-  const stockAfter = await syncStockFromContainers(conn, row.product_id, row.warehouse_id)
-  const [[locRow]] = resolvedLocationId
-    ? await conn.query('SELECT code FROM warehouse_locations WHERE id = ?', [resolvedLocationId])
-    : [[null]]
+  if (activation.affectedRows !== 1) throw new AppError('新条码状态已变化，请刷新后重新扫码', 409)
+  const stockAfter = await syncStockFromContainers(conn, row.product_id, row.warehouse_id, held)
 
   return {
     alreadyConfirmed: false,
@@ -2195,7 +2468,7 @@ async function confirmSplitContainer(conn, {
     productId: Number(row.product_id),
     warehouseId: Number(row.warehouse_id),
     locationId: resolvedLocationId,
-    locationCode: locRow?.code ?? null,
+    locationCode: target?.code ?? null,
     stockAfter,
   }
 }
@@ -2209,10 +2482,13 @@ module.exports = {
   lockStockDimension,
   lockStockDimensions,
   promotePendingContainerToActive,
+  applyCountedContainers,
   deductFromContainers,
   deductFromSpecificContainers,
+  deductSpecificGroups,
   deductFromTaskLockedContainers,
   syncStockFromContainers,
+  readLockedContainerQuantity,
   getStockProjection,
   getStockProjections,
   getAvailableStockForDecision,

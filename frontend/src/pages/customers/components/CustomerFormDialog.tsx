@@ -11,6 +11,7 @@ import { LimitedInput } from '@/components/shared/LimitedInput'
 import { SettlementTypeField } from '@/components/shared/SettlementTypeField'
 import { useCreateCustomer, useUpdateCustomer } from '@/hooks/useCustomers'
 import { toast } from '@/lib/toast'
+import { decimalPlaces } from '@/lib/decimalInput'
 import { SETTLEMENT_TYPE, type SettlementType } from '@/generated/status'
 import type { Customer } from '@/types/customers'
 import { normalizePartyProfile, PARTY_PROFILE_LIMITS } from '@/lib/partyProfile'
@@ -65,6 +66,14 @@ export default function CustomerFormDialog({ open, onClose, customer }: Props) {
     let profile
     try { profile = normalizePartyProfile(f, '客户') }
     catch (error) { toast.error((error as Error).message); return }
+    if (f.creditEnabled && f.creditLimit !== '') {
+      const places = decimalPlaces(f.creditLimit)
+      const amount = Number(f.creditLimit)
+      if (places == null || amount < 0 || amount > 9999999999.9999 || places > 4) {
+        toast.error('授信额度应在 0 至 9,999,999,999.9999 元之间，最多四位小数')
+        return
+      }
+    }
     const submission = draft.beginSubmit()
     if (!submission) return
     const { creditEnabled, creditLimit: cl, isActive, ...rest } = f
@@ -129,8 +138,8 @@ export default function CustomerFormDialog({ open, onClose, customer }: Props) {
               启用授信信控
             </label>
             {f.creditEnabled ? (
-              <FormField id="customer-creditLimit" label="授信额度">{field => <Input type="number" min="0" step="0.01" {...field} value={f.creditLimit} onChange={set('creditLimit')} disabled={loading}
-                  placeholder="输入授信额度，0 表示不允许赊欠" />}</FormField>
+              <FormField id="customer-creditLimit" label="授信额度">{field => <Input type="number" min="0" max="9999999999.9999" step="0.0001" {...field} value={f.creditLimit} onChange={set('creditLimit')} disabled={loading}
+                  placeholder="最多四位小数，0 表示不允许赊欠" />}</FormField>
             ) : (
               <p className="text-xs text-muted-foreground">未启用时，不对该客户执行授信额度校验。</p>
             )}

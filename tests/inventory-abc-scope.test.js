@@ -19,6 +19,7 @@ const controllerCases = [
   ['inventory', 'containerLogs', 'getContainerLogs', 1],
   ['inventory', 'stockPolicies', 'getStockPolicies', 0],
   ['inventory', 'saveStockPolicies', 'saveStockPolicies', 1],
+  ['stockcheck', 'abcBasis', 'getAbcBasis', 0],
   ['stockcheck', 'recomputeAbc', 'recomputeAbc', 0],
   ['stockcheck', 'cycleCandidates', 'getCycleCandidates', 0],
   ['stockcheck', 'cycleRules', 'getCycleRules', 0],
@@ -62,12 +63,18 @@ function services({ inventorySource = null, sourceDocument = null } = {}) {
     if (sql.includes('SUM(c.remaining_qty)') && sql.includes('cacheQty')) return [[]]
     if (sql.includes('FROM inventory_stock s')) return [sql.includes('s.warehouse_id IN') || sql.includes('AND 1=0') ? [] : [{ productId: 37, warehouseId: 9, cacheQty: 1 }]]
     if (sql.includes('FROM inventory_containers c')) return [sql.includes('AND 1=0') ? [] : sql.includes('c.warehouse_id IN') ? [own] : [own, other]]
+    if (sql.includes('FROM inventory_warehouses') && sql.includes('FOR UPDATE')) return [[{ id: 8, max_days: 300000 }]]
     if (sql.includes('FROM inventory_cycle_rules')) return [[]]
     return [[]]
   }
   const conn = { query, async beginTransaction() {}, async rollback() {}, async commit() {}, release() {} }
   const pool = { query, getConnection: async () => conn }, scopes = warehouseScope(pool)
+  const lookup = load('backend/src/modules/inventory/inventory.product-lookup.js', {
+    '../../utils/warehouseScope': scopes,
+    '../racks/rack-bindings.service': { async loadProductBindingsMap() { throw new Error('未授权不能读取货架') } },
+  })
   const inventory = load('backend/src/modules/inventory/inventory.service.js', {
+    './inventory.product-lookup': lookup,
     '../../config/db': { pool }, '../../utils/warehouseScope': scopes,
     './manual-stock-request': {}, '../../engine/inventoryEngine': { MOVE_TYPE_LABEL: {} }, '../../engine/containerEngine': {},
     '../../utils/operationRequest': {}, '../../utils/expectedStock': {},
@@ -77,8 +84,11 @@ function services({ inventorySource = null, sourceDocument = null } = {}) {
 }
 for (const [method, invoke] of [
   ['containers', s => s.inventory.getContainers({ productId: 37, warehouseId: 9, scopeWarehouseIds: [8] })],
+  ['barcode-product', s => s.inventory.queryByProduct({ productId: 37, warehouseId: 9, scopeWarehouseIds: [8] })],
+  ['keyword-product', s => s.inventory.queryByProductKeyword({ keyword: '样件', warehouseId: 9, scopeWarehouseIds: [8] })],
   ['consistency', s => s.inventory.checkStockConsistency({ warehouseId: 9, scopeWarehouseIds: [8] })],
   ['policy-save', s => s.inventory.saveStockPolicies([{ productId: 37, warehouseId: 9, safetyStock: 1 }], [8])],
+  ['ABC-basis', s => s.cycle.getAbcBasis({ warehouseId: 9, scopeWarehouseIds: [8] })],
   ['ABC-recompute', s => s.cycle.recomputeAbc({ warehouseId: 9, scopeWarehouseIds: [8] })],
   ['cycle-manual-candidates', s => s.cycle.getCycleCandidates({ warehouseId: 9, scopeType: 'manual', productIds: [37], scopeWarehouseIds: [8] })],
   ['cycle-rules', s => s.cycle.getCycleRules({ warehouseId: 9, scopeWarehouseIds: [8] })],
@@ -151,12 +161,14 @@ function coverageFixture(rules) {
   const { DatabaseSync } = require('node:sqlite')
   const db = new DatabaseSync(':memory:')
   db.exec(`CREATE TABLE inventory_warehouses (id INTEGER PRIMARY KEY,name TEXT,deleted_at TEXT,is_active INTEGER);
-    CREATE TABLE inventory_containers (warehouse_id INTEGER,product_id INTEGER,status INTEGER,deleted_at TEXT);
+    CREATE TABLE inventory_containers (warehouse_id INTEGER,product_id INTEGER,status INTEGER,deleted_at TEXT,remaining_qty REAL);
+    CREATE TABLE product_items (id INTEGER PRIMARY KEY,deleted_at TEXT);
+    INSERT INTO product_items VALUES (37,NULL),(38,NULL),(39,NULL);
     CREATE TABLE product_abc_classes (warehouse_id INTEGER,product_id INTEGER,abc_class TEXT);
     CREATE TABLE inventory_count_coverage (warehouse_id INTEGER,product_id INTEGER,last_counted_at TEXT);
     CREATE TABLE inventory_cycle_rules (warehouse_id INTEGER,abc_class TEXT,interval_days INTEGER,enabled INTEGER,UNIQUE(warehouse_id,abc_class));
     INSERT INTO inventory_warehouses VALUES (8,'A',NULL,1),(9,'B',NULL,1);
-    INSERT INTO inventory_containers VALUES (8,37,1,NULL),(8,38,1,NULL),(9,39,1,NULL);
+    INSERT INTO inventory_containers VALUES (8,37,1,NULL,1),(8,38,1,NULL,1),(9,39,1,NULL,1);
     INSERT INTO product_abc_classes VALUES (8,37,'A'),(8,38,'A'),(9,39,'A');
     INSERT INTO inventory_count_coverage VALUES (8,37,'2026-09-01'),(8,38,'2026-10-14');`)
   for (const r of rules) db.prepare('INSERT INTO inventory_cycle_rules VALUES (?,?,?,?)').run(...r)

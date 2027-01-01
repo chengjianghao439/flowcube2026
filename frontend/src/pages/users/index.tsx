@@ -114,7 +114,7 @@ export default function UsersPage() {
         const targetProtected = row.roleId === 1 && operatorRoleId !== 1
         const items: TableActionItem[] = []
         if (canResetPwd && !targetProtected) items.push({ label: '重置密码', afterMenuClose: true, onClick: () => handleResetPassword(row) })
-        if (canUpdate && !targetProtected) items.push({ label: '仓库访问范围', afterMenuClose: true, onClick: () => setScopeTarget({ id: row.id, name: row.realName || row.username }) })
+        if (canUpdate && can(PERMISSIONS.WAREHOUSE_VIEW) && row.roleId !== 1 && row.id !== currentUser?.id) items.push({ label: '仓库访问范围', afterMenuClose: true, onClick: () => setScopeTarget({ id: row.id, name: row.realName || row.username }) })
         if (canDelete && !targetProtected && row.id !== currentUser?.id) items.push({ label: '删除', afterMenuClose: true, destructive: true, separatorBefore: items.length > 0, onClick: () => handleDelete(row) })
         const canEditRow = canUpdate && !targetProtected
         if (!canEditRow && items.length === 0) return null

@@ -54,6 +54,7 @@ const loadReservation = (lockStockDimension, partialReleaseByProduct) => load(
     '../../utils/AppError': AppError,
     '../../engine/containerEngine': { lockStockDimension },
     '../../engine/reservationEngine': { partialReleaseByProduct },
+    '../sale/sale.pending-return-ledger': require('../backend/src/modules/sale/sale.pending-return-ledger'),
     '../../constants/warehouseTaskStatus': require('../backend/src/constants/warehouseTaskStatus'),
     '../../utils/unitConversion': unitConversion,
   },

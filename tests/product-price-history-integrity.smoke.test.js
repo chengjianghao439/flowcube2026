@@ -147,6 +147,29 @@ async function main() {
       `实际 allow_decimal_qty=${afterDefault.allow_decimal_qty}`,
     )
 
+    // 使用正式编辑入口。确认存在小数实物义务时，改价、改版本和关小数一起拒绝。
+    const [outbound] = await pool.query('INSERT INTO stock_outbound_orders(order_no,warehouse_id,status) VALUES (?,?,2)',
+      [randomRef('OQ'), ctx.warehouse.id])
+    try {
+      await pool.query('INSERT INTO stock_outbound_order_items(order_id,product_id,required_qty) VALUES (?,?,0.3)', [outbound.insertId, pDefault.id])
+      const version = await revOf(pDefault.id)
+      const disable = () => http.put(`/api/products/${pDefault.id}`, {
+        token, json: { ...editPayload(pDefault, 103, version), allowDecimalQty: false },
+      })
+      const refused = await disable()
+      log.assert('未执行的小数出库阻止商品关闭小数', refused.status === 409 &&
+        refused.data?.code === 'PRODUCT_QTY_POLICY_CONFLICT' && refused.data?.message?.includes('其他出库'), String(refused.status))
+      const [[retained]] = await pool.query('SELECT revision,allow_decimal_qty,cost_price FROM product_items WHERE id=?', [pDefault.id])
+      log.assert('关闭冲突同时保留版本、数量开关和价格', Number(retained.revision) === version &&
+        Number(retained.allow_decimal_qty) === 1 && Number(retained.cost_price) === 100)
+      await pool.query('UPDATE stock_outbound_orders SET status=4 WHERE id=?', [outbound.insertId])
+      const allowed = await disable()
+      log.assert('取消出库后可按原版本编辑并关闭小数', allowed.status === 200 && (await revOf(pDefault.id)) === version + 1, String(allowed.status))
+    } finally {
+      await pool.query('DELETE FROM stock_outbound_order_items WHERE order_id=? AND product_id=?', [outbound.insertId, pDefault.id])
+      await pool.query('DELETE FROM stock_outbound_orders WHERE id=?', [outbound.insertId])
+    }
+
     const pOff = await newProduct('关闭小数')
     await pool.query('UPDATE product_items SET allow_decimal_qty=0 WHERE id=?', [pOff.id])
     const putOff = await http.put(`/api/products/${pOff.id}`, {

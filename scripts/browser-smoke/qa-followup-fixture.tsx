@@ -47,10 +47,10 @@ const errors: string[] = []
 window.addEventListener('error', event => errors.push(event.message))
 window.addEventListener('unhandledrejection', event => errors.push(String(event.reason)))
 let releaseLookup: (() => void) | null = null
-function reject(config: InternalAxiosRequestConfig): never {
+function reject(config: InternalAxiosRequestConfig, code: string, message: string): never {
   throw new AxiosError('Request failed', 'ERR_BAD_REQUEST', config, undefined, {
     config, status: 404, statusText: 'Not Found', headers: {},
-    data: { success: false, message: '库存条码不存在或已失效', code: 'INVENTORY_BARCODE_NOT_FOUND' },
+    data: { success: false, message, code },
   })
 }
 api.defaults.adapter = async config => {
@@ -63,15 +63,16 @@ api.defaults.adapter = async config => {
   else if (config.url === '/warehouse-tasks/7/pick-suggestions') data = { items: [{ id: 9, productId: 3, productCode: 'P003', productName: '合成测试商品', unit: '个', requiredQty: 2, pickedQty: 0, remaining: 2, suggestions: [] }] }
   else if (config.url === '/sorting-bins') data = []
   else if (config.url === '/warehouse-tasks/sorting-bin-pending') data = { list: [], pagination: { page: 1, pageSize: 100, total: 0 } }
-  else if (config.url === '/inventory/query-by-location' || config.url === '/inventory/query-by-rack') return reject(config)
+  else if (config.url === '/inventory/query-by-location') return reject(config, 'LOCATION_NOT_FOUND', '库位编码不存在')
+  else if (config.url === '/inventory/query-by-rack') return reject(config, 'RACK_OR_LOCATION_NOT_FOUND', '本仓未找到货架或库位')
   else if (config.url === '/inventory/query-by-product') data = []
   else if (config.url === '/inventory/query-by-barcode') data = config.params?.barcode === 'I000011'
-    ? [{ containerId: 11, barcode: 'I000011', productId: 3, productName: '合成测试商品', warehouseName: '合成仓', remainingQty: 2, containerStatus: 'stored', containerKind: 'inventory', unit: '个' }]
+    ? [{ containerId: 11, barcode: 'I000011', productId: 3, productName: '合成测试商品', warehouseId: 8, warehouseName: '合成仓', remainingQty: 2, containerStatus: 'stored', containerKind: 'inventory', unit: '个' }]
     : []
   else if (config.url === '/sorting-bins/scan' || config.url?.startsWith('/inventory/containers/barcode/')) {
     await new Promise<void>(resolve => { releaseLookup = resolve })
     if (config.url === '/sorting-bins/scan') data = null
-    else return reject(config)
+    else return reject(config, 'INVENTORY_BARCODE_NOT_FOUND', '库存条码不存在或已失效')
   }
   else if (config.url === '/scan-logs/error') data = null
   else if (config.url === '/settings/logo') data = { url: '', updatedAt: null }

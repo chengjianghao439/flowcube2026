@@ -9,7 +9,9 @@ export interface Location {
   rack: string | null
   level: string | null
   position: string | null
-  capacity: number
+  name?: string
+  capacity?: number
+  editVersion?: string
   status: number
   remark: string | null
   containerCount?: number
@@ -23,6 +25,7 @@ export const LOCATION_STATUS_OPTIONS = [
 
 export interface CreateLocationParams {
   warehouseId: number
+  name?: string
   code: string
   zone?: string
   aisle?: string
@@ -34,14 +37,6 @@ export interface CreateLocationParams {
   remark?: string
 }
 
-export interface UpdateLocationParams {
-  code: string
-  zone?: string
-  aisle?: string
-  rack?: string
-  level?: string
-  position?: string
-  capacity?: number
-  status?: number
-  remark?: string
+export interface UpdateLocationParams extends CreateLocationParams {
+  expectedVersion?: string
 }

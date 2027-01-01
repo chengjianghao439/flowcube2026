@@ -105,6 +105,16 @@ function effectiveWarehouseScope(scopeWarehouseIds, pdaWarehouseId) {
   return [pdaWh]
 }
 
+/** 报表、库存和仓库资料共用。authMiddleware 明确给出 null 才表示账号不限仓。 */
+function requestWarehouseScope(req) {
+  const scope = req.user?.warehouseIds
+  if (scope !== null && !Array.isArray(scope)) return []
+  if (!req.pda) return scope
+  const warehouseId = req.pda.warehouseId
+  if (!Number.isSafeInteger(warehouseId) || warehouseId <= 0) return []
+  return effectiveWarehouseScope(scope, warehouseId)
+}
+
 module.exports = {
   loadUserWarehouseScope,
   clearScopeCache,
@@ -114,4 +124,5 @@ module.exports = {
   transferScopeFilter,
   assertTransferInScope,
   effectiveWarehouseScope,
+  requestWarehouseScope,
 }

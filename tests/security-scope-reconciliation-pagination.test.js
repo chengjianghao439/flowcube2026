@@ -10,6 +10,17 @@ function load(rel, mocks) {
 }
 function fixture(file) {
   const calls = [], pool = { query: async (sql, params) => { calls.push({ sql, params }); return /COUNT\(\*\)|COALESCE\(SUM/.test(sql) ? [[{ total: 0 }]] : [[]] } }
+  if (file.endsWith('/inventory.aging.js')) {
+    require('./helpers/readSnapshotFixture').attachReadSnapshot(pool)
+    const read = pool.query
+    pool.query = async (sql, params) => {
+      const result = await read(sql, params)
+      if (sql.includes('GROUP BY age_bucket')) return [[{ age_bucket: '0-30', unit: '米', sku_count: 751,
+        total_qty: 751, total_value: 751, zero_cost_count: 0, as_of: '2026-02-28' }]]
+      if (sql.includes('AS pair_count')) return [[{ pair_count: 751 }]]
+      return result
+    }
+  }
   const scope = load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } })
   return { calls, svc: load(file, {
     '../../config/db': { pool }, '../../utils/warehouseScope': scope, '../../utils/codeGenerator': {},
@@ -162,13 +173,37 @@ function listFixture(source) {
     async query(sql, params = []) {
       calls.push({ sql, params })
       assert.match(sql, /^\s*(SELECT|WITH|SHOW)\b/i)
+      if (source.startsWith('inventory/inventory.') && sql.includes('GROUP BY age_bucket')) {
+        assert.match(sql, /GROUP BY age_bucket, c\.product_id/)
+        assert.match(sql, /GROUP BY age_bucket, unit_key/)
+        return [[{ age_bucket: '0-30', unit: '米', sku_count: 749, total_qty: 750,
+          total_value: 750, zero_cost_count: 0, as_of: '2026-02-28' }]]
+      }
+      if (source.startsWith('inventory/inventory.') && sql.includes('AS pair_count')) {
+        assert.match(sql, /COUNT\(\*\) OVER\(\) AS pair_count/)
+        return [[{ pair_count: 750 }]]
+      }
+      if (source.startsWith('inventory/inventory.') && sql.includes('COUNT(*) OVER() AS total')) {
+        return [[{ total: 750, product_id: 1, warehouse_id: 6, quantity: '0.30', reserved: '0.10' }]]
+      }
+      if (source.startsWith('disposal/disposal.') && sql.includes('COUNT(*) AS total FROM eligible')) {
+        assert.match(sql, /FROM eligible ORDER BY total_value DESC/)
+        return [[{ total: 750, product_id: null }]]
+      }
+      if (source === 'portal/portal.controller' && sql.includes('FROM reconciliation_statements s')) {
+        assert.match(sql, /s\.type=2 AND \(s\.party_id=\? OR \(s\.party_id IS NULL AND EXISTS/)
+        assert.match(sql, /AND NOT EXISTS[\s\S]*co\.customer_id IS NULL OR co\.customer_id<>\?/)
+        assert.deepEqual(params.slice(0, -2), [2, 413, 413, 413])
+        assert.match(sql, /COUNT\(\*\) AS row_count FROM scoped/)
+        return [[{ id: null, row_count: 750 }]]
+      }
       if (/LIMIT\s+\?\s+OFFSET\s+\?/i.test(sql)) return [[]]
       if (source === 'portal/portal.controller' && sql.startsWith('SELECT id, name FROM sale_customers')) {
         assert.deepEqual(params, [413])
         return [[{ id: 413, name: '合成客户' }]]
       }
       if (sql.includes('AS quantity_unit')) return [[{ quantity_unit: '件', matched_rows: 750, total_on_hand: 800, total_reserved: 50 }]]
-      if (sql.includes('AS total_on_hand')) return [[{ total_skus: 4, total_on_hand: 800, total_reserved: 50 }]]
+      if (sql.includes('AS total_on_hand')) return [[{ total: 750, total_skus: 4, total_on_hand: 800, total_reserved: 50 }]]
       if (/\bAS\s+total\b/i.test(sql)) return [[{ total: 750 }]]
       return [[]]
     },
@@ -178,6 +213,7 @@ function listFixture(source) {
     [path.join(base, 'config/db.js'), { pool }],
     [path.join(base, 'config/env.js'), { env: { NODE_ENV: 'test' } }],
   ]))
+  require('./helpers/readSnapshotFixture').attachReadSnapshot(pool)
   return { calls, service: read(path.join(base, 'modules', source + '.js')) }
 }
 
@@ -406,9 +442,9 @@ test('普通分页不透传查询中的仓库授权，保留账号与 PDA 交集
   }
 })
 
-function creditWarningFixture() {
+function creditWarningFixture(customers) {
   // 两个客户的实际占用略有差异，按现有四位占用率口径均为 1.1000。
-  const rows = [
+  const rows = customers ?? [
     [400, 14000], [300, 13000], [200, 12000], [30, 11500], [2, 11000.01], [10, 11000.02],
     [5, 10000], [6, 9000], [7, 8990],
   ].map(([id, used]) => ({ id, used, credit_limit: 10000, name: '合成客户' + id }))
@@ -418,6 +454,10 @@ function creditWarningFixture() {
     async query(sql) {
       assert.match(sql, /^\s*SELECT\b/i)
       assert.match(sql, /FROM sale_customers c/)
+      if (customers) {
+        assert.match(sql, /c.credit_limit IS NOT NULL/)
+        assert.doesNotMatch(sql, /c.credit_limit > 0/)
+      }
       // 数据保持不变，相邻读取以不同顺序返回。
       const result = reverse ? [...rows].reverse() : [...rows]
       reverse = !reverse
@@ -452,5 +492,109 @@ test('授信预警前五客户并列仍稳定，超限和高占用档位保持�
     assert.equal(summary.overCount, 6)
     assert.equal(summary.highRiskCount, 2)
     assert.deepEqual(summary.top.map(row => row.customerId), [400, 300, 200, 30, 2])
+  }
+})
+
+test('零授信有用信仍超限，未启用不计入，按实际金额判断九成界线并保留明确差额', async () => {
+  const read = creditWarningFixture([
+    { id: 1, credit_limit: '0.0000', used: '0.0001' },
+    { id: 2, credit_limit: '100.0000', used: '89.9999' },
+    { id: 3, credit_limit: '100.0000', used: '90.0000' },
+    { id: 4, credit_limit: '100.0000', used: '100.0001' },
+    { id: 5, credit_limit: '1.0000', used: '0.00001' },
+  ])
+  const summary = await read()
+  assert.equal(summary.totalCustomers, 4)
+  assert.equal(summary.highRiskCount, 1)
+  assert.equal(summary.overCount, 2)
+  const over = await read({ page: 1, pageSize: 10 })
+  assert.equal(over.pagination.total, 2)
+  assert.deepEqual(over.list.map(row => [row.customerId, row.overAmount, row.usageRate, row.usageRatePct]), [
+    [1, 0.0001, null, null], [4, 0.0001, 1, 100],
+  ])
+})
+
+test('库存、往来对账、经营指标和交易明细均传递账号与作业仓的交集', async () => {
+  const calls = []
+  const handlers = {
+    purchase: 'purchaseStats', sale: 'saleStats', inventory: 'inventoryStats', pdaPerformance: 'pdaPerformance',
+    wavePerformance: 'wavePerformance', warehouseOps: 'warehouseOps', roleWorkbench: 'roleWorkbench',
+    reconciliation: 'reconciliationReport', avgCostReconciliation: 'avgCostReconciliation',
+    profitAnalysis: 'profitAnalysis', kpi: 'kpiMetrics', purchasePriceTrend: 'purchasePriceTrend',
+    saleTrade: 'querySaleTrade', purchaseTrade: 'queryPurchaseTrade',
+    customerProfile: 'getCustomerProfile', supplierProfile: 'getSupplierProfile',
+  }
+  const service = Object.fromEntries(Object.entries(handlers).map(([handler, method]) => [method, (...args) => {
+    const direct = ['pdaPerformance', 'warehouseOps', 'roleWorkbench'].includes(handler)
+    const options = handler.endsWith('Profile') ? args[1] : args[0]
+    calls.push({ handler, scope: direct ? options : options.scopeWarehouseIds })
+    return {}
+  }]))
+  const ctrl = load('backend/src/modules/reports/reports.controller.js', {
+    '../../middleware/auth': { hasPermission(req, permission) {
+      assert.equal(permission, 'inventory.view')
+      return req.user.roleId === 1
+    } },
+    '../../utils/response': { successResponse() {} }, './reports.service': service,
+  })
+  for (const [account, device, expected] of [
+    [[8, 9], undefined, [8, 9]], [null, undefined, null], [[8, 9], 8, [8]], [null, 8, [8]],
+    [[9], 8, []], [[], 8, []], [[8, 9], null, []], [undefined, 8, []], [[8, 9], 0, []],
+    [undefined, undefined, []], [[8, 9], 8.5, []], [null, '8', []],
+  ]) {
+    for (const handler of Object.keys(handlers)) {
+      const req = { user: { roleId: 1, warehouseIds: account }, params: { id: 1 }, query: { scopeWarehouseIds: [55] } }
+      if (device !== undefined) req.pda = { warehouseId: device }
+      await ctrl[handler](req, {}, e => { throw e })
+      assert.deepEqual(calls.pop(), { handler, scope: expected })
+    }
+  }
+})
+
+test('预占对账仅取当前库存查看权限，不接受查询参数或校正权限替代', async () => {
+  const calls = []
+  const ctrl = load('backend/src/modules/reports/reports.controller.js', {
+    '../../utils/response': { successResponse() {} },
+    '../../middleware/auth': { hasPermission(req, permission) {
+      assert.equal(permission, 'inventory.view')
+      return req.user.permissions.includes(permission)
+    } },
+    './reports.service': { avgCostReconciliation(options) { calls.push(options) } },
+  })
+  for (const [permissions, expected] of [[[], false], [['inventory.adjust'], false], [['inventory.view'], true]]) {
+    const user = { permissions, warehouseIds: [8, 9] }
+    const query = { includeReserved: String(!expected), scopeWarehouseIds: [9] }
+    await ctrl.avgCostReconciliation({ user, query, pda: { warehouseId: 8 } }, {}, e => { throw e })
+    assert.equal(calls.length, 1)
+    const options = calls.pop()
+    assert.deepEqual(options.scopeWarehouseIds, [8])
+    assert.equal(options.includeReserved, expected)
+  }
+})
+
+test('出库和处置筛选无效在业务 SQL 前拒绝，不扩大为授权内全部数据', async () => {
+  for (const [source, handler, extra] of [
+    ['stock-outbound/stock-outbound.controller', 'list', ['status=5']],
+    ['disposal/disposal.controller', 'list', ['status=7', 'startDate=2026-02-29', 'startDate=2026-10-03&endDate=2026-10-02']],
+    ['disposal/disposal.controller', 'suggestions', ['staleDays=0', 'staleDays=1.5']],
+  ]) {
+    const { request, calls } = listRequest(source, handler, { warehouseId: 6 })
+    for (const query of ['warehouseId=bad', 'warehouseId=0', 'warehouseId=6&warehouseId=7', 'warehouseId[]=7',
+      'keyword=AA&keyword=CC', 'keyword[0]=CC', ...extra]) {
+      await assert.rejects(request(query), { statusCode: 400 }, query)
+      assert.equal(calls.length, 0, query)
+    }
+    await request('warehouseId=6&keyword=ABC&page=2&pageSize=3')
+    const reads = calls.filter(row => /AS total\b|LIMIT \? OFFSET \?/.test(row.sql))
+    if (handler === 'suggestions') {
+      assert.equal(reads.length, 1)
+      assert.match(reads[0].sql, /COUNT\(\*\) AS total FROM eligible/)
+      assert.match(reads[0].sql, /FROM eligible ORDER BY total_value DESC/)
+    } else assert.equal(reads.length, 2)
+    for (const { params } of reads) {
+      assert.ok(params.includes(6))
+      assert.ok(params.includes('%ABC%'))
+      assert.deepEqual(params.filter(Array.isArray), [[6]])
+    }
   }
 })

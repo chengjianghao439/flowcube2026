@@ -1,6 +1,7 @@
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { ResizableTable } from '@/components/shared/ResizableTable'
 import { TableScrollArea } from '@/components/shared/TableScrollArea'
+import { inventoryLogQuantity } from '@/lib/inventoryLogQuantity'
 import { qty as formatQty } from '@/lib/format'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { ContentTabs } from '@/components/shared/ContentTabs'
@@ -59,11 +60,11 @@ const inventoryColumns: (TableColumn<object> & { headerTitle?: string })[] = [
   { key: 'warehouseName', title: '仓库', width: 136 },
   { key: 'onHand', title: '在库数量', width: 94, align: 'right' },
   { key: 'reserved', title: '已预占', width: 88, align: 'right' },
-  { key: 'available', title: '可用库存', headerTitle: '可用库存 = 在库 − 已预占', width: 94, align: 'right' },
-  { key: 'inTransitQty', title: '在途', headerTitle: '含已确认采购在途与调拨在途', width: 84, align: 'right' },
+  { key: 'available', title: '可用库存', headerTitle: '按商品、仓库扣减预占，最低显示为 0', width: 94, align: 'right' },
+  { key: 'inTransitQty', title: '在途', headerTitle: '含待审批及已下单采购的未上架量、调拨在途量。以销售占库时的可承诺量为准', width: 84, align: 'right' },
   { key: 'unit', title: '单位', width: 60 },
   { key: 'categoryPath', title: '分类路径', width: 116 },
-  { key: 'updatedAt', title: '最近更新', width: 148 },
+  { key: 'updatedAt', title: '最近更新', headerTitle: '本商品在该仓的库存记录更新时间', width: 148 },
   { key: 'actions', title: '操作', width: 112 },
 ]
 
@@ -245,11 +246,16 @@ export default function InventoryPage() {
     }
   }
 
-  const stats = overview?.stats
-  const list = overview?.list ?? []
   const quantitySummary = useMemo(() => summarizeInventoryQuantities(overview), [overview])
   const quantityReadState = overviewError ? 'failed' : overviewPaused ? 'paused'
-    : overviewLoading || overviewFetching || overviewPlaceholder ? 'loading' : 'ready'
+    : overviewLoading || overviewFetching || overviewPlaceholder || !overview ? 'loading' : 'ready'
+  // 同条件后台刷新保留滚动位置。切换筛选、读取失败或离线时，不再显示旧仓库的可操作行。
+  const refreshingOverview = quantityReadState === 'loading' && overview && !overviewPlaceholder && !overviewLoading
+  const showOverviewRows = quantityReadState === 'ready' || refreshingOverview
+  const list = showOverviewRows && overview ? overview.list : []
+  const skuCount = quantityReadState === 'ready' ? overview?.stats?.totalSkus : undefined
+  const explainNet = quantityReadState === 'ready' && quantitySummary.state === 'ready' && overviewTotal > 1
+    && quantitySummary.groups.some(group => group.reserved > 0)
   /** 库存增减按财务直觉取色：入库=增(绿) · 出库=减(红) · 调整=中性标识 */
   const TYPE_TONE: Record<number, StatusTone> = { 1: 'success', 2: 'danger', 3: 'info' }
   const TYPE_NAMES: Record<number, string> = { 1: '入库', 2: '出库', 3: '调整' }
@@ -316,13 +322,17 @@ export default function InventoryPage() {
   }
 
   const logCols: TableColumn<InventoryLog>[] = [
-    { key: 'createdAt', title: '时间', width: 154, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
-    { key: 'typeName', title: '类型', width: 76, render: (_, r) => <SoftStatusLabel label={TYPE_NAMES[r.type]} tone={TYPE_TONE[r.type] ?? 'info'} /> },
+    { key: 'createdAt', title: '时间', width: 186, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v, '—', 'second')}</span> },
+    { key: 'typeName', title: '类型', width: 76, render: (_, r) => <SoftStatusLabel label={TYPE_NAMES[r.type] ?? r.typeName ?? '其他'} tone={TYPE_TONE[r.type] ?? 'info'} /> },
     { ...productIdentityColumns({ compact: true })[0], width: 238 },
     { key: 'warehouseName', title: '仓库', width: 136 },
-    { key: 'quantity', title: '数量', width: 86, align: 'right', render: (_, r) => <span className="tabular-nums">{r.type === 2 ? `-${r.quantity}` : r.quantity}</span> },
-    { key: 'beforeQty', title: '变动前', width: 86, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{v as number}</span> },
-    { key: 'afterQty', title: '变动后', width: 86, align: 'right', render: v => <span className="tabular-nums">{v as number}</span> },
+    { key: 'quantity', title: '作业数量', width: 126, align: 'right', render: (_, r) => (
+      <span className="font-medium tabular-nums">
+        {formatQty(inventoryLogQuantity(r.type, r.quantity))} {r.unit?.trim() || <span className="text-xs text-warning-ink">单位待核</span>}
+      </span>
+    ) },
+    { key: 'beforeQty', title: '变动前', width: 90, align: 'right', render: (_, r) => <span className="tabular-nums text-muted-foreground">{formatQty(r.beforeQty)}</span> },
+    { key: 'afterQty', title: '变动后', width: 90, align: 'right', render: (_, r) => <span className="tabular-nums">{formatQty(r.afterQty)}</span> },
     { key: 'supplierName', title: '供应商', width: 112, render: v => (v as string) || '—' },
     { key: 'operatorName', title: '操作人', width: 112, minWidth: 112 },
     { key: 'remark', title: '备注', width: 132, expandableText: true, render: v => (v as string) || '—' },
@@ -404,7 +414,8 @@ export default function InventoryPage() {
   return (
     <div className="desktop-inventory-page space-y-4">
       <PageHeader title="库存管理"
-        description="查看库存总览与出入库流水。"  actions={<>
+        description={tab === 'logs' ? '出库显示负数，调整保留原符号。库存变化请对照变动前后的数量。' : '查看库存总览与出入库流水。'}
+        actions={<>
         <div role="group" aria-label="查看与查询库存" className="flex flex-wrap items-center gap-2">
           <Button variant="outline" onClick={() => downloadExport(
             tab === 'logs' ? '/export/inventory-logs' : '/export/stock',
@@ -461,19 +472,25 @@ export default function InventoryPage() {
               <div className="space-y-4">
                 {overviewError && <QueryErrorState error={overviewError} title="库存数量读取失败" compact onRetry={() => { if (active && tab === 'overview') void retryOverview() }} />}
                 <SummaryStrip items={[
-                  { label: '商品 SKU 数', value: overviewLoading ? '—' : (stats?.totalSkus ?? 0).toLocaleString() },
+                  { label: '商品 SKU 数', value: skuCount?.toLocaleString() ?? '—' },
                   { label: '在库数量', tone: 'text-primary', value: <InventoryQuantitySummary summary={quantitySummary} field="onHand" label="在库数量" readState={quantityReadState} /> },
                   { label: '已预占', tone: 'text-warning-ink', value: <InventoryQuantitySummary summary={quantitySummary} field="reserved" label="已预占" readState={quantityReadState} /> },
-                  { label: '可用库存', tone: 'text-success-ink', value: <InventoryQuantitySummary summary={quantitySummary} field="available" label="可用库存" readState={quantityReadState} /> },
+                  { label: '可用库存', tone: 'text-success-ink', value: <>
+                    <InventoryQuantitySummary summary={quantitySummary} field="available" label="可用库存" readState={quantityReadState} />
+                    {explainNet && <span className="block text-xs font-normal text-muted-foreground">同单位汇总后扣减预占</span>}
+                  </> },
                 ]} />
 
+                {refreshingOverview && <p role="status" className="text-sm text-muted-foreground">正在刷新库存，明细为上次查询结果。</p>}
                 {/* 库存表格 */}
                 <div className="desktop-table desktop-inventory-table card-base overflow-hidden">
                   <TableScrollArea className="overflow-x-auto" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
                     <ResizableTable columns={inventoryColumns} columnStorageKey="inventory-overview-v2" aria-rowcount={list.length + 1}>
-                      {!overviewLoading && list.length >= VIRTUAL_TABLE_THRESHOLD ? <VirtualTableBody data={list} columns={inventoryColumns.length} getRowKey={inventoryRowKey} renderRow={renderInventoryRow} /> : <tbody>
-                        {overviewLoading ? (
-                          <tr><td colSpan={inventoryColumns.length} className="py-16 text-center text-sm text-muted-foreground"><span role="status">加载中…</span></td></tr>
+                      {showOverviewRows && list.length >= VIRTUAL_TABLE_THRESHOLD ? <VirtualTableBody data={list} columns={inventoryColumns.length} getRowKey={inventoryRowKey} renderRow={renderInventoryRow} /> : <tbody>
+                        {!showOverviewRows ? (
+                          <tr><td colSpan={inventoryColumns.length} className="py-16 text-center text-sm text-muted-foreground">
+                            <span role="status">{quantityReadState === 'failed' ? '本次库存明细未载入' : quantityReadState === 'paused' ? '已暂停读取，联网后将重新获取库存' : '加载中…'}</span>
+                          </td></tr>
                         ) : list.length === 0 ? (
                           <tr><td colSpan={inventoryColumns.length} className="py-16 text-center text-sm text-muted-foreground">暂无库存数据</td></tr>
                         ) : (
@@ -486,7 +503,7 @@ export default function InventoryPage() {
 
                 {quantityReadState === 'ready' && overview && (overview.truncated || list.length !== overviewTotal)
                   ? <div className="px-1 py-3 text-xs text-warning-ink" role="status">已读取 {list.length.toLocaleString()} / 匹配 {overviewTotal.toLocaleString()} 条；请缩小筛选范围后核对完整数量。</div>
-                  : <ListSummary total={overviewTotal} unit="条" />}
+                  : quantityReadState === 'ready' && <ListSummary total={overviewTotal} unit="条" />}
 
                 <ContainerDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} item={drawerItem} />
                 <ReservationDetailsDialog open={reservationItem != null} onClose={() => setReservationItem(null)} item={reservationItem} />

@@ -1,4 +1,5 @@
 const { getStockProjections } = require('../../engine/containerEngine')
+const { physicalStockForOrder } = require('../../utils/physicalStock')
 const { getExpectedStock } = require('../../utils/expectedStock')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const { dateOnly, quantity, deliveryEstimate, isDeliveryLate } = require('./fulfillment.rules')
@@ -43,8 +44,8 @@ async function saleDelivery(conn, order, user) {
     const ownBound = bindings.filter(b => Number(b.product_id) === pair.productId && Number(b.warehouse_id) === pair.warehouseId).reduce((n, b) => n + Number(b.qty), 0)
     const expectedQty = quantity(expected.byPair.get(key) || 0)
     const boundExpected = quantity(expected.boundByPair.get(key) || 0)
-    const allPhysicalReserved = Math.max(0, quantity(stock.reserved - boundExpected))
-    const physicalAvailable = Math.max(0, quantity(stock.quantity - allPhysicalReserved))
+    const physicalStock = { quantity: stock.quantity, reserved: stock.reserved, bound: boundExpected }
+    const physicalAvailable = physicalStockForOrder(physicalStock)
     const expectedAvailable = Math.max(0, quantity(expectedQty - boundExpected))
     const pairSources = expected.items.filter(s => s.product_id === pair.productId && s.warehouse_id === pair.warehouseId)
     const earliestExpectedDate = pairSources.map(s => dateOnly(s.expected_date)).filter(Boolean).sort()[0] || null
@@ -56,7 +57,7 @@ async function saleDelivery(conn, order, user) {
       availableQty: Math.max(0, quantity(stock.quantity + expectedQty - stock.reserved)),
       earliestExpectedDate,
     })
-    budgets.set(key, { physical: Math.min(stock.quantity, quantity(own - ownBound) + quantity(stock.quantity - allPhysicalReserved)),
+    budgets.set(key, { physical: physicalStockForOrder({ ...physicalStock, ownReserved: own, ownBound }),
       sources: pairSources.map(s => ({ ...s, remaining: s.burnable })) })
   }
   const [shipments] = await conn.query(`SELECT wti.product_id,wt.warehouse_id,MAX(wt.shipped_at) AS shipped_at

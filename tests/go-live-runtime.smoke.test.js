@@ -221,6 +221,47 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     await ctx.shipTask(Number(task.id), purchase.containers[0])
     assert.equal(Number((await ctx.one('SELECT status FROM purchase_returns WHERE id=?', [pr.id])).status), 3)
     assert.equal(await ctx.stock(purchase.product.id), 8)
+    // 实际出库后，换掉已执行退货的来源编号但不动应付金额，仍要能找到这笔差异。
+    const { checks } = require('../backend/scripts/audit-business-consistency.cjs')
+    const check = checks.find(row => row.id === 'purchase_payable_proof')
+    assert.ok(check)
+    const read = async () => {
+      const conn = await ctx.pool.getConnection()
+      try {
+        await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        await conn.query('SET TRANSACTION READ ONLY')
+        await conn.beginTransaction()
+        return (await check.scan(conn)).samples.find(row => Number(row.id) === Number(purchase.id))
+      } finally { await conn.rollback(); conn.release() }
+    }
+    const saved = await ctx.one('SELECT cash_projection,total_amount FROM payment_records WHERE id=?', [purchase.apId])
+    assert.equal(+saved.total_amount, 80)
+    assert.equal(Number(saved.cash_projection.executedReturns[0].returnId), Number(pr.id))
+    assert.equal(await read(), undefined)
+    try {
+      await ctx.rows("UPDATE payment_records SET cash_projection=JSON_SET(cash_projection,'$.executedReturns[0].returnId',?) WHERE id=?",
+        [Number(pr.id) + 10000, purchase.apId])
+      const mismatched = await read()
+      console.log('实物采购退货只读核对', { wrongReturn: mismatched?.review_reason })
+      assert.equal(mismatched?.review_reason, 'payment_projection')
+      assert.equal(mismatched.expected_amount, null)
+      assert.equal(mismatched.projection_mismatch, null)
+    } finally {
+      await ctx.rows('UPDATE payment_records SET cash_projection=? WHERE id=?', [JSON.stringify(saved.cash_projection), purchase.apId])
+    }
+    assert.equal(await read(), undefined)
+    const { cash_execution_basis: evidence } = await ctx.one(
+      'SELECT cash_execution_basis FROM purchase_returns WHERE id=?', [pr.id])
+    try {
+      await ctx.rows(`UPDATE purchase_returns SET cash_execution_basis=
+        JSON_SET(cash_execution_basis,'$.priorReservations',JSON_ARRAY(NULL)) WHERE id=?`, [pr.id])
+      const damaged = await read()
+      assert.equal(damaged?.review_reason, 'return_basis')
+      assert.equal(damaged.expected_amount, null)
+    } finally {
+      await ctx.rows('UPDATE purchase_returns SET cash_execution_basis=? WHERE id=?', [JSON.stringify(evidence), pr.id])
+    }
+    assert.equal(await read(), undefined)
     const full = await release(s)
     assert.deepEqual([full.executedQuantity, full.releasedQuantity], [2, 0])
     budget(await sourceView(s.id), { availableQuantity: 2, actualExecutedQuantity: 2, releasedQuantity: 0 })
@@ -569,5 +610,174 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     const other = await create(8)
     await ctx.ok('POST', '/sale/' + other + '/reserve', {})
     assert.equal(Number((await ctx.one('SELECT reserved_qty FROM sale_order_items WHERE order_id=?', [other])).reserved_qty), 8)
+  })
+})
+
+test('采购冻结依据不完整时拒绝新增退货和退款，不改变在库、应付或资金', async t => {
+  const originalFor = p => ctx.one('SELECT cash_basis,total_amount FROM purchase_orders WHERE id=?', [p.id])
+  const restore = (p, old) => ctx.rows('UPDATE purchase_orders SET cash_basis=?,total_amount=? WHERE id=?',
+    [JSON.stringify(old.cash_basis), old.total_amount, p.id])
+  const brokenTotal = p => ctx.rows('UPDATE purchase_orders SET total_amount=total_amount+0.01 WHERE id=?', [p.id])
+  const state = async p => ({
+    stock: await ctx.stock(p.product.id), funds: await funds(p),
+    returns: await ctx.rows('SELECT id,status,total_amount FROM purchase_returns WHERE purchase_order_id=? ORDER BY id', [p.id]),
+    tasks: await ctx.rows(`SELECT t.id,t.status FROM warehouse_tasks t JOIN purchase_returns r ON r.id=t.return_id
+      WHERE t.task_type='purchase_return' AND r.purchase_order_id=? ORDER BY t.id`, [p.id]),
+  })
+  await t.test('采购单有 JSON 空值时不走旧单路径', async () => {
+    const p = await ctx.purchase(), old = await originalFor(p), before = await state(p)
+    try {
+      await ctx.rows("UPDATE purchase_orders SET cash_basis='null' WHERE id=?", [p.id])
+      rejected(await ctx.post('/returns/purchase', ctx.prBody(p, 1)), 409, 'PURCHASE_CASH_BASIS_REQUIRED')
+      assert.deepEqual(await state(p), before)
+    } finally { await restore(p, old) }
+    await ctx.returnPurchase(p, 1)
+  })
+  await t.test('审批时核对当前原单金额，修复前不生成出库任务', async () => {
+    const p = await ctx.purchase(), pr = await ctx.returnPurchase(p, 1)
+    const old = await originalFor(p), before = await state(p)
+    const path = '/returns/purchase/' + pr.id + '/confirm', options = { user: 'approver', key: randomUUID() }
+    try {
+      await brokenTotal(p)
+      rejected(await ctx.post(path, {}, options), 409, 'PURCHASE_CASH_BASIS_REQUIRED')
+      assert.deepEqual(await state(p), before)
+    } finally { await restore(p, old) }
+    await ctx.ok('POST', path, {}, options)
+    assert.equal((await state(p)).tasks.length, 1)
+  })
+  await t.test('新退款须核原采购，复原原键可办，已成功的原结果仍能回查', async () => {
+    const p = await ctx.purchase({ supplier: ctx.cashSupplier })
+    const entry = await pay(p, 100, { receipt: false }), pr = await ctx.returnPurchase(p, 1)
+    const old = await originalFor(p), before = await state(p), key = randomUUID()
+    const body = { operationUuid: randomUUID(), purchaseReturnId: pr.id, incomeAccountId: ctx.income.id,
+      refundDate: ctx.today, amount: '10.00', allocations: [{ entryId: Number(entry.id), amount: '10.00' }] }
+    const result = () => refundOwn(body.operationUuid, 'supplier.refund.create', key)
+    try {
+      await brokenTotal(p)
+      rejected(await ctx.post('/supplier-refunds', body, { key }), 409, 'PURCHASE_CASH_BASIS_REQUIRED')
+      assert.deepEqual(await state(p), before)
+      assert.equal((await result()).status, 'not_found')
+      assert.equal((await ctx.rows('SELECT id FROM supplier_refund_orders WHERE created_operation_uuid=?', [body.operationUuid])).length, 0)
+    } finally { await restore(p, old) }
+    const ack = await ctx.ok('POST', '/supplier-refunds', body, { key })
+    ctx.remember('refunds', ack.id)
+    try {
+      await brokenTotal(p)
+      assert.deepEqual((await result()).data, ack)
+      assert.deepEqual(await ctx.ok('POST', '/supplier-refunds', body, { key }), ack)
+      assert.deepEqual(await state(p), before)
+    } finally { await restore(p, old) }
+    const original = await originalPayments(p)
+    for (const [action, user, target] of [['confirm', 'approver', 2], ['receive', 'creator', 3]]) {
+      const route = '/supplier-refunds/' + ack.id + '/' + action
+      const request = { operationUuid: randomUUID() }, options = { key: randomUUID(), user }
+      const status = async () => Number((await ctx.one('SELECT status FROM supplier_refund_orders WHERE id=?', [ack.id])).status)
+      try {
+        await brokenTotal(p)
+        rejected(await ctx.post(route, request, options), 409, 'PURCHASE_CASH_BASIS_REQUIRED')
+        assert.equal(await status(), target - 1)
+        assert.deepEqual(await state(p), before)
+      } finally { await restore(p, old) }
+      const completed = await ctx.ok('POST', route, request, options)
+      assert.equal(completed.status, target)
+      const accepted = await state(p)
+      try {
+        await brokenTotal(p)
+        assert.deepEqual(await ctx.ok('POST', route, request, options), completed)
+        assert.deepEqual(await state(p), accepted)
+      } finally { await restore(p, old) }
+      if (action === 'receive') {
+        await assertReceived(p, { ...ack, body }, { ack: completed }, before.funds, original)
+      }
+    }
+  })
+})
+
+test('出库按明细的扫码容器计价，每箱凭据对不上不能扣库存', async t => {
+  const prepare = async split => {
+    const purchase = await ctx.purchase({ quantity: 3, packages: [2,1] })
+    const { product, containers } = purchase
+    const [older, newer] = containers
+    const common = { productId: product.id, productCode: product.code, productName: product.name, unit: product.unit }
+    const pr = await ctx.returnPurchase(purchase, 3, split ? {
+      purchaseOrderId: undefined, purchaseOrderNo: undefined,
+      items: [{ ...common, quantity: 1, unitPrice: 7 }, { ...common, quantity: 2, unitPrice: 11 }],
+    } : {})
+    await ctx.ok('POST', '/returns/purchase/' + pr.id + '/confirm', {}, { user: 'approver' })
+    const taskId = Number((await ctx.one("SELECT id FROM warehouse_tasks WHERE task_type='purchase_return' AND return_id=?", [pr.id])).id)
+    const rows = await ctx.rows('SELECT id, required_qty FROM warehouse_task_items WHERE task_id=? ORDER BY id', [taskId])
+    assert.deepEqual(rows.map(r => Number(r.required_qty)), split ? [1,2] : [3])
+    for (const [box, qty] of [[newer,1],[older,2]]) {
+      await ctx.ok('POST', '/scan-logs', { taskId, itemId: Number(rows[split ? qty - 1 : 0].id), containerId: box.containerId,
+        barcode: box.containerCode, productId: product.id, qty, scanMode: '整件' }, { user: 'operator' })
+    }
+    await ctx.ok('PUT', '/warehouse-tasks/' + taskId + '/ready', {}, { user: 'operator' })
+    for (const [i, box] of containers.entries()) {
+      const result = await ctx.ok('POST', '/warehouse-tasks/' + taskId + '/verify-return-barcode', { barcode: box.containerCode }, { user: 'operator' })
+      assert.equal(result.allVerified, i === containers.length - 1)
+    }
+    await ctx.uploadShipPhoto(taskId)
+    const logs = async () => (await ctx.rows(`SELECT container_id,quantity,unit_price,before_qty,after_qty FROM inventory_logs
+      WHERE ref_type='warehouse_task' AND ref_id=? AND type=2 ORDER BY id`, [taskId]))
+      .map(row => [Number(row.container_id),Number(row.quantity),Number(row.unit_price),Number(row.before_qty),Number(row.after_qty)])
+    return { purchase, older, newer, pr, taskId, logs }
+  }
+  await t.test('同商品双行倒序拣货，箱号、原行价格与对应实扣量不串行', async () => {
+    const { purchase, older, newer, pr, taskId, logs } = await prepare(true)
+    await ctx.finishShip(taskId)
+    const moved = await logs()
+    console.log('同品多行逐箱流水', { older: older.containerId, newer: newer.containerId, moved })
+    assert.deepEqual(moved, [[Number(older.containerId),2,11,3,1],[Number(newer.containerId),1,7,1,0]])
+    const head = await ctx.one('SELECT status,total_amount FROM purchase_returns WHERE id=?', [pr.id])
+    assert.deepEqual([Number(head.status),Number(head.total_amount)], [3,29])
+    assert.equal(await ctx.stock(purchase.product.id), 0)
+    // 不改退单、总数量或合计金额，只把逐箱单价从 11、7 改成 10、9。
+    const { audit } = require('../backend/scripts/audit-business-consistency.cjs')
+    const scan = async () => {
+      const db = await ctx.pool.getConnection()
+      try {
+        const { checks } = await audit(db)
+        assert.deepEqual(checks.filter(x => x.error), [])
+        const result = checks.find(x => x.id === 'shipped_container_evidence')
+        return result.samples.filter(row => Number(row.id) === taskId).map(row => [Number(row.container_id),row.reason])
+      } finally { db.release() }
+    }
+    assert.deepEqual(await scan(), [])
+    const updatePrices = (p1,p2) => ctx.pool.query(`UPDATE inventory_logs SET unit_price=IF(container_id=?, ?, ?)
+      WHERE ref_type='warehouse_task' AND ref_id=? AND type=2`, [older.containerId,p1,p2,taskId])
+    try {
+      await updatePrices(10,9)
+      assert.equal((await logs()).reduce((sum, row) => sum + row[1]*row[2],0),29)
+      const findings = await scan()
+      console.log('出库账面总额不变，实际错价箱', findings)
+      assert.deepEqual(findings, [[Number(older.containerId),'box_price'],[Number(newer.containerId),'box_price']])
+    } finally { await updatePrices(11,7) }
+    assert.deepEqual(await scan(), [])
+  })
+  await t.test('锁箱集合、商品及总量均相同，每箱数量被互换时不允许出库，修正后原键可用', async () => {
+    const { purchase, older, newer, pr, taskId, logs } = await prepare(false)
+    const path = '/warehouse-tasks/' + taskId + '/ship', key = randomUUID()
+    const state = async () => ({
+      stock: await ctx.stock(purchase.product.id), logs: await logs(),
+      task: await ctx.one('SELECT status FROM warehouse_tasks WHERE id=?', [taskId]),
+      head: await ctx.one('SELECT status FROM purchase_returns WHERE id=?', [pr.id]),
+      payment: await ctx.one('SELECT * FROM payment_records WHERE id=?', [purchase.apId]),
+      boxes: await ctx.rows('SELECT id,remaining_qty,status,locked_by_task_id FROM inventory_containers WHERE product_id=? ORDER BY id', [purchase.product.id]),
+    })
+    const swap = async () => {
+      const [change] = await ctx.pool.query('UPDATE scan_logs SET qty=3-qty WHERE task_id=? AND scan_purpose=1 AND container_id IN (?,?)',
+        [taskId,older.containerId,newer.containerId])
+      assert.equal(change.affectedRows, 2)
+    }
+    await swap()
+    try {
+      const before = await state()
+      const response = await ctx.put(path, {}, { user: 'operator', key })
+      console.log('每箱拣货量互换出库', response.status)
+      rejected(response,409,'SHIP_PICK_EVIDENCE_MISMATCH')
+      assert.deepEqual(await state(), before)
+    } finally { await swap() }
+    await ctx.finishShip(taskId, key)
+    assert.deepEqual(await logs(), [[Number(older.containerId),2,10,3,1],[Number(newer.containerId),1,10,1,0]])
   })
 })

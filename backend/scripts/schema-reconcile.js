@@ -166,6 +166,17 @@ async function main() {
     .sort()
 
   const columnProblems = []
+  if (executedSet.has('368_stock_init_approval_round.sql')) {
+    const [[column]] = await conn.query(
+      `SELECT COLUMN_TYPE AS columnType, IS_NULLABLE AS isNullable, COLUMN_DEFAULT AS defaultValue, EXTRA AS extra
+         FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'stock_init_batches' AND COLUMN_NAME = 'approval_round'`,
+    )
+    if (column?.columnType !== 'int unsigned' || column.isNullable !== 'NO'
+        || String(column.defaultValue) !== '0' || column.extra !== '') {
+      columnProblems.push('stock_init_batches.approval_round 列定义不符（期望 INT UNSIGNED NOT NULL DEFAULT 0）')
+    }
+  }
   if (executedSet.has('292_cash_cents_execution_proofs.sql')) {
     const [[column]] = await conn.query(
       `SELECT DATA_TYPE AS dataType, COLUMN_TYPE AS columnType, IS_NULLABLE AS isNullable,
@@ -224,6 +235,17 @@ async function main() {
       const index = indexMap.get(key)
       if (!index?.plainAscending || index.unique || index.columns.join(',') !== columns) {
         indexProblems.push(`${key} 需要可见的非唯一升序清理索引 (${columns})`)
+      }
+    }
+  }
+  if (executedSet.has('367_reservation_active_indexes.sql')) {
+    for (const [key, columns] of [
+      ['stock_reservations.idx_sr_wh_active_ref', 'product_id,warehouse_id,status,ref_type,ref_id'],
+      ['sale_order_expected_bindings.idx_seb_wh_live_sale', 'product_id,warehouse_id,released_at,sale_order_id'],
+    ]) {
+      const index = indexMap.get(key)
+      if (!index?.plainAscending || index.unique || index.columns.join(',') !== columns) {
+        indexProblems.push(`${key} 需要可见的非唯一升序预占索引 (${columns})`)
       }
     }
   }

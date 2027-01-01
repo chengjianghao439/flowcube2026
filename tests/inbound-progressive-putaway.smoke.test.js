@@ -268,6 +268,184 @@ test('同采购跨批结算保留已付与首次账期，并扣已执行退货�
   await pool.query('DELETE FROM purchase_return_items WHERE return_id=?', [returnId])
   await pool.query('DELETE FROM purchase_returns WHERE id=?', [returnId])
 })
+for (const legacy of [false, true]) {
+  test('没有折让的采购补收也须核对原余额，差一分不入库，原键重试一次，旧单=' + legacy, async () => {
+    const f = await fixture(10, { taskQty: 4 })
+    await put(f, (await receive(f, 4)).containers[0])
+    const original = await ap(f)
+    assert.deepEqual([+original.total_amount, +original.paid_amount, +original.balance], [40, 0, 40])
+    if (legacy) {
+      await pool.query('UPDATE purchase_orders SET cash_basis=NULL WHERE id=?', [f.poId])
+      await pool.query('UPDATE payment_records SET cash_projection=NULL WHERE id=?', [original.id])
+    }
+    const next = ok(await post('/inbound-tasks', { supplierId: supplier.id, supplierName: supplier.name,
+      items: [{ purchaseItemId: f.purchaseItemId, qty: 6 }] }))
+    taskIds.push(next.taskId)
+    const last = { ...f, taskId: next.taskId }
+    ok(await post('/inbound-tasks/' + last.taskId + '/submit'))
+    const [box] = (await receive(last, 6)).containers
+    const key = randomUUID()
+    const read = async () => ({
+      task: await task(last), changes: await snapshot(last), payable: await ap(f),
+      containers: await rows('SELECT id,status,remaining_qty,location_id FROM inventory_containers WHERE product_id=? ORDER BY id', [f.product.id]),
+      stock: await one('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.product.id, warehouse.id]),
+      cost: await one('SELECT avg_cost FROM product_items WHERE id=?', [f.product.id]),
+      receipts: await rows('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [key]),
+    })
+    // 只有余额少一分，原始金额、投影和已付均未改变。
+    await pool.query('UPDATE payment_records SET balance=39.99 WHERE id=?', [original.id])
+    const before = await read()
+    const denied = await post('/inbound-tasks/' + last.taskId + '/putaway',
+      { containerId: box.containerId, locationId: location.id }, { headers: { ...headers, 'X-Request-Key': key } })
+    const after = await read()
+    console.log('补收核账', { legacy, status: denied.status, balance: +after.payable.balance, stock: +after.stock.quantity })
+    assert.equal(denied.status, 409)
+    assert.equal(denied.data.code, 'PURCHASE_CASH_BASIS_REQUIRED')
+    assert.deepEqual(after, before)
+    await pool.query('UPDATE payment_records SET balance=? WHERE id=?', [original.balance, original.id])
+    await put(last, box, key)
+    const complete = await read()
+    assert.deepEqual([+complete.payable.total_amount, +complete.payable.balance, +complete.stock.quantity], [100, 100, 10])
+    assert.equal(complete.receipts.length, 1)
+    await put(last, box, key)
+    assert.deepEqual(await read(), complete)
+  })
+
+  test('采购补收与折让交错，库存实收和调整后的应付各自闭合，旧单=' + legacy, async () => {
+    const { interleave } = require('./helpers/interleaved-read')
+    const f = await fixture(10, { taskQty: 4 })
+    const first = await receive(f, 4)
+    await put(f, first.containers[0])
+    const original = await ap(f)
+    assert.equal(Number(original.total_amount), 40)
+    if (legacy) {
+      // 模拟没有新分摊凭据的原整分旧单，后续收货仍走实际 HTTP。
+      await pool.query('UPDATE purchase_orders SET cash_basis=NULL WHERE id=?', [f.poId])
+      await pool.query('UPDATE payment_records SET cash_projection=NULL WHERE id=?', [original.id])
+    }
+    const adjust = amount => post(`/payments/${original.id}/adjustments`, {
+      amount, adjustType: 'discount', reason: '补收前折让',
+    }, { headers: { 'X-Request-Key': randomUUID() } }).then(ok)
+    await adjust(0.11)
+    const next = ok(await post('/inbound-tasks', { supplierId: supplier.id, supplierName: supplier.name,
+      items: [{ purchaseItemId: f.purchaseItemId, qty: 6 }] }))
+    taskIds.push(next.taskId)
+    const second = { ...f, taskId: next.taskId }
+    ok(await post(`/inbound-tasks/${second.taskId}/submit`))
+    const last = await receive(second, 6)
+    const key = randomUUID()
+    const finish = () => put(second, last.containers[0], key)
+    await interleave(/SELECT id FROM payment_records WHERE type=1 AND order_id=\?/i, finish, () => adjust(1))
+    const final = await ap(f)
+    assert.equal(final.id, original.id)
+    assert.equal(Number(final.total_amount), 98.89)
+    assert.equal(Number(final.balance), 98.89)
+    assert.equal(Number(final.confirm_status), 0)
+    assert.equal(final.settlement_type, original.settlement_type)
+    assert.deepEqual(final.due_date, original.due_date)
+    if (legacy) assert.equal(final.cash_projection, null)
+    else assert.equal(Number(final.cash_projection.payable), 100)
+    const facts = () => one(
+      `SELECT (SELECT SUM(remaining_qty) FROM inventory_containers WHERE status=1 AND product_id=? AND warehouse_id=?) AS actual,
+              (SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?) AS cached,
+              (SELECT SUM(amount) FROM payment_adjustments WHERE payment_record_id=? AND status=1) AS adjusted,
+              (SELECT SUM(total_amount) FROM payment_records WHERE type=1 AND order_id=?) AS payable`,
+      [f.product.id, warehouse.id, f.product.id, warehouse.id, original.id, f.poId],
+    )
+    const state = await facts()
+    assert.deepEqual([state.actual, state.cached, state.adjusted, state.payable].map(Number), [10, 10, 1.11, 98.89])
+    await finish()
+    assert.deepEqual(await facts(), state)
+    if (legacy) {
+      const create = key => post('/returns/purchase', {
+        supplierId: supplier.id, supplierName: supplier.name, warehouseId: warehouse.id, warehouseName: warehouse.name,
+        purchaseOrderId: f.poId, purchaseOrderNo: final.order_no, items: [{ sourceItemId: f.purchaseItemId,
+          productId: f.product.id, productCode: f.product.code, productName: f.product.name, unit: '个', quantity: 1, unitPrice: 10 }],
+      }, { headers: { 'X-Request-Key': key } })
+      // 原价100，生效折让1.11，只有98.89是正确净额。故意漏扣折让与合法旧账分别验证。
+      const validKey = randomUUID()
+      const valid = await create(validKey)
+      const returns = () => rows('SELECT id,total_amount,status FROM purchase_returns WHERE purchase_order_id=? ORDER BY id', [f.poId])
+      const before = await returns()
+      try {
+        await pool.query('UPDATE payment_records SET total_amount=100,balance=100 WHERE id=?', [original.id])
+        const invalid = await create(randomUUID())
+        console.log('旧采购折让后退货开单', { correct: valid.status, ignoredDiscount: invalid.status })
+        assert.equal(invalid.status, 409)
+        assert.equal(invalid.data.code, 'PURCHASE_CASH_BASIS_REQUIRED')
+        assert.deepEqual(await returns(), before)
+      } finally {
+        await pool.query('UPDATE payment_records SET total_amount=?,balance=? WHERE id=?',
+          [final.total_amount, final.balance, original.id])
+      }
+      const pr = ok(valid)
+      assert.equal(before.length, 1)
+      assert.equal(Number(before[0].total_amount), 10)
+      assert.equal(ok(await create(validKey)).id, pr.id)
+      assert.deepEqual(await returns(), before)
+      assert.deepEqual(await facts(), state)
+      assert.equal((await ap(f)).cash_projection, null)
+      ok(await post('/returns/purchase/' + pr.id + '/cancel', {}))
+    }
+  })
+}
+
+test('既有折让仍差一分时末箱上架完整回滚，核清原账后同键仅入库一次', async () => {
+  const f = await fixture(10, { taskQty: 4 })
+  await put(f, (await receive(f, 4)).containers[0])
+  const { id } = await ap(f)
+  ok(await post(`/payments/${id}/adjustments`, { amount: 0.01, adjustType: 'discount', reason: '末箱上架折让' },
+    { headers: { 'X-Request-Key': randomUUID() } }))
+  const valid = await ap(f)
+  assert.equal(Number(valid.total_amount), 39.99)
+  const next = ok(await post('/inbound-tasks', { supplierId: supplier.id, supplierName: supplier.name,
+    items: [{ purchaseItemId: f.purchaseItemId, qty: 6 }] }))
+  taskIds.push(next.taskId)
+  const last = { ...f, taskId: next.taskId }
+  ok(await post(`/inbound-tasks/${last.taskId}/submit`))
+  const [box] = (await receive(last, 6)).containers
+  const key = randomUUID()
+  // 只在本例中模拟已被旧版覆盖的折让。已审向量与原调整单均保持原值。
+  await pool.query('UPDATE payment_records SET total_amount=40, balance=40 WHERE id=?', [id])
+  const state = async () => ({
+    stage: await task(last), activity: await snapshot(last), payable: await ap(f),
+    containers: await rows('SELECT id,status,remaining_qty FROM inventory_containers WHERE product_id=? ORDER BY id', [f.product.id]),
+    stock: await one('SELECT quantity FROM inventory_stock WHERE warehouse_id=? AND product_id=?', [warehouse.id, f.product.id]),
+    receipts: await rows('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [key]),
+  })
+  const before = await state()
+  const denied = await post(`/inbound-tasks/${last.taskId}/putaway`,
+    { containerId: box.containerId, locationId: location.id }, { headers: { ...headers, 'X-Request-Key': key } })
+  assert.equal(denied.status, 409)
+  assert.equal(denied.data.code, 'PURCHASE_CASH_BASIS_REQUIRED')
+  assert.deepEqual(await state(), before)
+  await pool.query('UPDATE payment_records SET total_amount=?, balance=? WHERE id=?', [valid.total_amount, valid.balance, id])
+  const [adjustment] = await rows('SELECT id,party_id FROM payment_adjustments WHERE payment_record_id=?', [id])
+  assert.equal(Number(adjustment.party_id), Number(supplier.id))
+  for (const fault of ['调整单', '应付']) {
+    if (fault === '调整单') await pool.query('UPDATE payment_adjustments SET party_id=? WHERE id=?', [Number(supplier.id) + 100, adjustment.id])
+    else await pool.query('UPDATE payment_records SET party_id=? WHERE id=?', [Number(supplier.id) + 100, id])
+    try {
+      const initial = await state()
+      const conflict = await post(`/inbound-tasks/${last.taskId}/putaway`,
+        { containerId: box.containerId, locationId: location.id }, { headers: { ...headers, 'X-Request-Key': key } })
+      assert.equal(conflict.status, 409, fault + '与原采购供应商冲突时不能补收')
+      assert.equal(conflict.data.code, 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED')
+      assert.deepEqual(await state(), initial)
+    } finally {
+      await pool.query('UPDATE payment_adjustments SET party_id=? WHERE id=?', [supplier.id, adjustment.id])
+      await pool.query('UPDATE payment_records SET party_id=NULL WHERE id=?', [id])
+    }
+  }
+  await put(last, box, key)
+  const accepted = await state()
+  assert.equal(Number(accepted.stock.quantity), 10)
+  assert.equal(Number(accepted.payable.total_amount), 99.99)
+  assert.equal(accepted.receipts.length, 1)
+  await put(last, box, key)
+  assert.deepEqual(await state(), accepted)
+})
+
 test('同任务收货/上架/结案并发按任务锁串行；同键并发结案一次', async () => {
   const f = await fixture()
   const r = await receive(f, 20)
@@ -382,4 +560,47 @@ test('工作台与履约仅展示收货仓仍待上架的箱和打印异常', as
   } finally {
     await rows('UPDATE inventory_containers SET transfer_order_id=?, warehouse_id=? WHERE id=?', [source.transfer_order_id, source.warehouse_id, box.containerId])
   }
+})
+
+test('首次收货冻结预算内部自洽却与采购行矛盾，必须连同库存和应付一起拒绝，复原后原键只入一次', async () => {
+  const f = await fixture(4)
+  const [box] = (await receive(f, 4)).containers
+  const key = randomUUID()
+  const read = async () => ({
+    task: await task(f), changes: await snapshot(f), payable: await ap(f),
+    containers: await rows('SELECT id,status,remaining_qty,location_id FROM inventory_containers WHERE product_id=? ORDER BY id', [f.product.id]),
+    stock: await one('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [f.product.id, warehouse.id]),
+    cost: await one('SELECT avg_cost FROM product_items WHERE id=?', [f.product.id]),
+    receipts: await rows('SELECT id FROM operation_requests WHERE request_key=? AND status=1', [key]),
+  })
+  const { cash_basis: original } = await one('SELECT cash_basis FROM purchase_orders WHERE id=?', [f.poId])
+  assert.equal(original.gross, '40.00')
+  const before = await read()
+  async function rejectInvalidBasis() {
+    const denied = await post('/inbound-tasks/' + f.taskId + '/putaway',
+      { containerId: box.containerId, locationId: location.id }, { headers: { ...headers, 'X-Request-Key': key } })
+    const after = await read()
+    console.log('首次应付核对采购原行', { status: denied.status, payable: after.payable?.total_amount, stock: after.stock?.quantity })
+    assert.equal(denied.status, 409)
+    assert.equal(denied.data.code, 'PURCHASE_CASH_BASIS_REQUIRED')
+    assert.deepEqual(after, before)
+  }
+  try {
+    await pool.query(`UPDATE purchase_orders SET cash_basis=JSON_SET(cash_basis,
+      '$.gross','40.01','$.items[0].amount','40.01') WHERE id=?`, [f.poId])
+    await rejectInvalidBasis()
+    // 非空 JSON 不是历史单的 SQL NULL。驱动解码后 null、false 或 0 均不能退化为旧单。
+    for (const invalid of ['null', 'false', '0']) {
+      await pool.query('UPDATE purchase_orders SET cash_basis=? WHERE id=?', [invalid, f.poId])
+      await rejectInvalidBasis()
+    }
+  } finally {
+    await pool.query('UPDATE purchase_orders SET cash_basis=? WHERE id=?', [JSON.stringify(original), f.poId])
+  }
+  await put(f, box, key)
+  const complete = await read()
+  assert.deepEqual([+complete.stock.quantity, +complete.payable.total_amount, +complete.payable.balance], [4, 40, 40])
+  assert.equal(complete.receipts.length, 1)
+  await put(f, box, key)
+  assert.deepEqual(await read(), complete)
 })

@@ -317,7 +317,34 @@ test('F10(MySQL) + R6: session-store.mysql.js 的计数与删会话保护覆盖�
 // ─── F13: 盘点列表与任务统计按 warehouseId 与可见仓求交集 ─────────────────────
 test('F13: stockcheck.list 与 warehouse-tasks.stats 按指定 warehouseId 与用户范围求交集（覆盖 A/B/两仓/空范围）', async () => {
   const recordedSqls = []
+  const snapshot = []
+  function assertCheckSnapshot() {
+    assert.deepEqual(snapshot.splice(0), [
+      'acquire', 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',
+      'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY', 'list', 'count', 'commit', 'release',
+    ])
+    assert.equal(recordedSqls.length, 2)
+    const [list, count] = recordedSqls
+    assert.equal(list.sql.split(' WHERE ')[1].split(' ORDER BY ')[0], count.sql.split(' WHERE ')[1])
+    assert.deepEqual([...list.params].slice(0, -2), [...count.params])
+  }
   const fakePool = {
+    async getConnection() {
+      snapshot.push('acquire')
+      return {
+        async query(sql, params) {
+          if (!sql.startsWith('SELECT')) {
+            snapshot.push(sql)
+            return [[]]
+          }
+          snapshot.push(sql.includes('COUNT(*) AS total') ? 'count' : 'list')
+          return fakePool.query(sql, params)
+        },
+        async commit() { snapshot.push('commit') },
+        async rollback() { snapshot.push('rollback') },
+        release() { snapshot.push('release') },
+      }
+    },
     async query(sql, params = []) {
       recordedSqls.push({ sql, params })
       if (sql.includes('COUNT(*) AS total')) return [[{ total: 0 }]]
@@ -331,18 +358,26 @@ test('F13: stockcheck.list 与 warehouse-tasks.stats 按指定 warehouseId 与�
   // 用户有 [1, 2]，指定查仓 1 → 只查 [1]
   recordedSqls.length = 0
   await scSvc.findAll({ warehouseId: 1, scopeWarehouseIds: [1, 2] })
+  assertCheckSnapshot()
   assert.ok(recordedSqls[0].sql.includes('warehouse_id IN (?)'))
   assert.deepEqual([...recordedSqls[0].params.find(p => p && typeof p.length === 'number' && typeof p !== 'string')], [1])
 
   // 用户有 [1, 2]，指定查无权仓 3 → 交集空 1=0
   recordedSqls.length = 0
   await scSvc.findAll({ warehouseId: 3, scopeWarehouseIds: [1, 2] })
+  assertCheckSnapshot()
   assert.ok(recordedSqls[0].sql.includes('1=0'))
 
   // 用户有 [1, 2]，不指定 warehouseId → 保留 [1, 2]
   recordedSqls.length = 0
   await scSvc.findAll({ scopeWarehouseIds: [1, 2] })
+  assertCheckSnapshot()
   assert.deepEqual([...recordedSqls[0].params.find(p => p && typeof p.length === 'number' && typeof p !== 'string')], [1, 2])
+
+  recordedSqls.length = 0
+  await scSvc.findAll({ warehouseId: 1, scopeWarehouseIds: [] })
+  assertCheckSnapshot()
+  assert.ok(recordedSqls[0].sql.includes('1=0'))
 
   // 任务统计同样覆盖：指定仓 1、越权仓 3、空范围 []、两仓无筛选
   recordedSqls.length = 0

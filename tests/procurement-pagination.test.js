@@ -115,3 +115,84 @@ test('指定目标仓仍读取跨仓净额并保留正确调拨候选；预览�
   assert.equal(f.computations, 2, '事务内调用不能复用旧预览')
   await assert.rejects(f.procurement.getProcurementPlan({ maxSourceRows: 1 }), error => error.code === 'PROCUREMENT_PREVIEW_TOO_LARGE')
 })
+
+const agingQuery = {
+  userId: 7, page: 1, pageSize: 300, keyword: '合成商品', warehouseId: null, scopeWarehouseIds: [8, 7], staleDays: 90,
+}
+function agingResult(total) {
+  return { list: Array.from({ length: Math.min(5000, total) }, (_, i) => ({ id: (i + 1) + '-8', productId: i + 1, warehouseId: 8 })),
+    buckets: [{ skuCount: total }], pagination: { total }, asOfDate: '2026-02-28', staleDays: 90 }
+}
+
+test('库龄按 500 行分块，仅物化前 5000 个商品仓，跨块续读保留完整总数、原有内容与绝对过期时间', async () => {
+  const { createAgingSnapshots } = require('../backend/src/modules/inventory/inventory.aging-snapshots')
+  let now = 100, calls = 0
+  const store = createAgingSnapshots({ now: () => now, ttlMs: 90 })
+  const data = agingResult(5012)
+  const load = async limit => { calls++; assert.equal(limit, 5000); return data }
+  const first = await store.getPage(agingQuery, load)
+  assert.equal(first.list.length, 300)
+  assert.equal(first.pagination.total, 5012)
+  const base = { ...agingQuery, snapshotId: first.snapshotId, scopeWarehouseIds: [7, 8] }
+  data.list[300].id = '污染'
+  first.buckets[0].skuCount = 1
+  now = 189
+  const next = await store.getPage({ ...base, page: 2 }, load)
+  assert.equal(next.buckets[0].skuCount, 5012)
+  assert.equal(next.list.length, 300)
+  assert.equal(next.list[0].id, '301-8')
+  assert.equal(next.list[299].id, '600-8')
+  next.list[0].id = '污染'
+  assert.equal((await store.getPage({ ...base, page: 2 }, load)).list[0].id, '301-8')
+  const last = await store.getPage({ ...base, page: 17 }, load)
+  assert.deepEqual([last.list.length, last.list.at(-1).id, last.pagination.total], [200, '5000-8', 5012])
+  const expired = { statusCode: 409, code: 'INVENTORY_AGING_SNAPSHOT_RESTART' }
+  await assert.rejects(store.getPage({ ...base, page: 18 }, load), expired)
+  for (const changed of [{ userId: 9 }, { device: { deviceId: 8, sessionId: 8, warehouseId: 8 } },
+    { scopeWarehouseIds: [] }, { scopeWarehouseIds: null }, { pageSize: 200 }, { staleDays: 120 }, { keyword: '' }]) {
+    await assert.rejects(store.getPage({ ...base, ...changed }, load), expired)
+  }
+  now = 190
+  await assert.rejects(store.getPage(base, load), expired)
+  assert.equal(calls, 1)
+})
+
+test('库龄结果与采购预览分开计量，限制用户并发和缓存，读取失败释放占用', async () => {
+  const { createAgingSnapshots } = require('../backend/src/modules/inventory/inventory.aging-snapshots')
+  const store = createAgingSnapshots({ maxPerActor: 1, maxBuilders: 1 })
+  const load = async () => agingResult(302)
+  let unlock
+  const pending = store.getPage(agingQuery, () => new Promise((_, reject) => { unlock = reject }))
+  await assert.rejects(store.getPage(agingQuery, load), { code: 'INVENTORY_AGING_SNAPSHOT_BUSY' })
+  unlock(new Error('合成读取中断'))
+  await assert.rejects(pending, /合成读取中断/)
+  const first = await store.getPage(agingQuery, load)
+  const other = { ...agingQuery, userId: 8 }
+  const foreign = await store.getPage(other, load)
+  await store.getPage(agingQuery, load)
+  await assert.rejects(store.getPage({ ...agingQuery, snapshotId: first.snapshotId }, load), { code: 'INVENTORY_AGING_SNAPSHOT_RESTART' })
+  assert.equal((await store.getPage({ ...other, snapshotId: foreign.snapshotId, page: 2 }, load)).list.length, 2)
+  for (const limits of [{ maxBytes: 100 }, { maxRows: 301 }]) {
+    await assert.rejects(createAgingSnapshots(limits).getPage(agingQuery, load), { statusCode: 413 })
+  }
+  for (const mutate of [r => r.list.pop(), r => { r.list[1].id = r.list[0].id }, r => { r.list[0].warehouseId = 9 }]) {
+    const result = await load()
+    mutate(result)
+    await assert.rejects(store.getPage(agingQuery, async () => result), { code: 'INVENTORY_AGING_SNAPSHOT_INVALID' })
+  }
+})
+
+test('设备结果仅同一设备会话可读，未明确的账号范围不视为不限仓', async () => {
+  const { createAgingSnapshots } = require('../backend/src/modules/inventory/inventory.aging-snapshots')
+  const store = createAgingSnapshots()
+  const device = { deviceId: 5, sessionId: 58, warehouseId: 8 }
+  const load = async () => agingResult(302)
+  const query = { ...agingQuery, scopeWarehouseIds: [8], device }
+  const { snapshotId } = await store.getPage(query, load)
+  assert.equal((await store.getPage({ ...query, snapshotId, page: 2 }, load)).list.length, 2)
+  for (const changed of [{ device: { ...device, deviceId: 6 } }, { device: { ...device, sessionId: 59 } },
+    { device: { ...device, warehouseId: 7 } }, { device: null }, { scopeWarehouseIds: undefined }]) {
+    await assert.rejects(store.getPage({ ...query, snapshotId, ...changed }, load), { code: 'INVENTORY_AGING_SNAPSHOT_RESTART' })
+  }
+  await assert.rejects(store.getPage({ ...query, userId: null }, load), { statusCode: 401 })
+})

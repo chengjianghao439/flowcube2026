@@ -1142,11 +1142,11 @@ async function main() {
     caughtError = error
     process.stderr.write(`${error?.stack || error?.message || String(error)}\n`)
   } finally {
-    const summary = log.summary()
     await ctx.close()
-    // 强制退出：避免残留句柄导致进程挂住 CI（process.exitCode 不强制退出）
-    process.exit(summary.failed > 0 || caughtError ? 1 : 0)
   }
+  const summary = log.summary()
+  // 强制退出：避免残留句柄导致进程挂住 CI（process.exitCode 不强制退出）
+  process.exit(summary.failed > 0 || caughtError ? 1 : 0)
 }
 
 main().catch((error) => {

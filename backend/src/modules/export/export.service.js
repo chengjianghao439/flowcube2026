@@ -249,31 +249,34 @@ async function getInboundTasksExportPayload(query) {
 }
 
 async function getStockExportPayload(scopeOrQuery = null) {
-  const isQueryObj = scopeOrQuery && !Array.isArray(scopeOrQuery) && typeof scopeOrQuery === 'object'
-  const scopeWarehouseIds = isQueryObj ? (scopeOrQuery.scopeWarehouseIds ?? null) : scopeOrQuery
-  const productId = isQueryObj && Number(scopeOrQuery.productId) > 0 ? Number(scopeOrQuery.productId) : null
-  const warehouseId = isQueryObj && Number(scopeOrQuery.warehouseId) > 0 ? Number(scopeOrQuery.warehouseId) : null
-  const categoryId = isQueryObj && Number(scopeOrQuery.categoryId) > 0 ? Number(scopeOrQuery.categoryId) : null
-  const keyword = isQueryObj ? String(scopeOrQuery.keyword || '').trim() : ''
-  const sc = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
-  let extraSql = ''
-  const params = [...sc.params]
-  if (productId) { extraSql += ' AND s.product_id = ?'; params.push(productId) }
-  if (warehouseId) { extraSql += ' AND s.warehouse_id = ?'; params.push(warehouseId) }
-  if (categoryId) { extraSql += ' AND p.category_id = ?'; params.push(categoryId) }
-  if (keyword) { extraSql += ' AND (p.code LIKE ? OR p.name LIKE ?)'; params.push(`%${keyword}%`, `%${keyword}%`) }
-  const [rows] = await pool.query(
-    `SELECT p.code,p.name,c.name AS category_name,p.unit,w.name AS warehouse_name,
-      s.quantity,COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) AS cost_price,ROUND(s.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0),4) AS value
-     FROM inventory_stock s
-     JOIN product_items p ON s.product_id=p.id
-     JOIN inventory_warehouses w ON s.warehouse_id=w.id
-     LEFT JOIN product_categories c ON p.category_id=c.id
-     WHERE p.deleted_at IS NULL AND w.deleted_at IS NULL${sc.sql}${extraSql}
-     ORDER BY w.name,p.code
-     LIMIT ?`,
-    [...params, EXPORT_MAX_ROWS + 1],
-  )
+  const filters = !scopeOrQuery || Array.isArray(scopeOrQuery) ? { scopeWarehouseIds: scopeOrQuery } : scopeOrQuery
+  const { effectiveCostSql, effectiveCostSourceSql } = require('../../utils/costBasis')
+  const { stockCells } = require('./inventory-cells')
+  const cost = effectiveCostSql('p')
+  const projection = require('../inventory/inventoryProjection').getInventoryDisplayProjectionSql()
+  async function fetchRows(conn) {
+    const categories = filters.categoryId ? (await conn.query('SELECT id, path FROM product_categories'))[0] : []
+    const { where, baseParams } = require('../inventory/inventory.filters').displayWhere(filters, categories)
+    const [rows] = await conn.query(
+      `SELECT p.code,p.name,c.name AS category_name,p.unit,w.name AS warehouse_name,
+        ip.quantity, ${cost} AS cost_price, ${effectiveCostSourceSql('p')} AS unit_cost_source,
+        ip.quantity * (${cost}) AS value
+       FROM ${projection} ip
+       JOIN product_items p ON ip.product_id=p.id
+       JOIN inventory_warehouses w ON ip.warehouse_id=w.id AND w.deleted_at IS NULL
+       LEFT JOIN product_categories c ON p.category_id=c.id
+       WHERE ${where}
+       ORDER BY w.name,p.code
+       LIMIT ?`,
+      [...baseParams, EXPORT_MAX_ROWS + 1],
+    )
+    return rows
+  }
+  const rows = filters.categoryId
+    ? await require('../../utils/readSnapshot').withReadSnapshot(pool, fetchRows)
+    : await fetchRows(pool)
+  assertExportLimit(rows.length)
+  const cells = rows.map(stockCells)
   return buildExportPayload({
     filenamePrefix: '当前库存',
     sheetName: '库存',
@@ -285,50 +288,44 @@ async function getStockExportPayload(scopeOrQuery = null) {
       { header: '仓库', key: 'warehouse_name', width: 16 },
       { header: '库存数量', key: 'quantity', width: 12 },
       { header: '成本单价', key: 'cost_price', width: 12 },
-      { header: '库存价值', key: 'value', width: 14 },
+      { header: '库存价值', key: 'value', width: 28 },
+      { header: '成本来源', key: 'cost_source_text', width: 18 },
+      ...(cells.some(row => row.valuation_note) ? [{ header: '估值说明', key: 'valuation_note', width: 38 }] : []),
     ],
-    rows,
+    rows: cells,
   })
 }
 
 async function getInventoryLogsExportPayload(query) {
-  const { startDate, endDate, type, productId, warehouseId, scopeWarehouseIds } = query
-  let sql = `SELECT DATE_FORMAT(l.created_at,'%Y-%m-%d %H:%i') AS time,
-    CASE l.type WHEN 1 THEN '入库' WHEN 2 THEN '出库' WHEN 3 THEN '盘点调整' ELSE '其他' END AS type_name,
-    p.code AS product_code,p.name AS product_name,w.name AS warehouse_name,
-    l.quantity,l.before_qty,l.after_qty,l.unit_price,l.remark,l.operator_name
-    FROM inventory_logs l
-    JOIN product_items p ON l.product_id=p.id
-    JOIN inventory_warehouses w ON l.warehouse_id=w.id
-    WHERE 1=1`
-  const params = []
-  const sc = scopeFilter(scopeWarehouseIds, 'l.warehouse_id')
-  sql += sc.sql
-  params.push(...sc.params)
-  if (Number(type)) { sql += ' AND l.type = ?'; params.push(Number(type)) }
-  if (Number(productId)) { sql += ' AND l.product_id = ?'; params.push(Number(productId)) }
-  if (Number(warehouseId)) { sql += ' AND l.warehouse_id = ?'; params.push(Number(warehouseId)) }
-  if (startDate) { sql += ' AND l.created_at >= ?'; params.push(`${startDate} 00:00:00`) }
-  if (endDate) { sql += ' AND l.created_at < DATE_ADD(?, INTERVAL 1 DAY)'; params.push(endDate) }
-  sql += ' ORDER BY l.created_at DESC, l.id DESC LIMIT 10001'
-  const [rows] = await pool.query(sql, params)
+  const { movementCells } = require('./inventory-cells')
+  const { logQuery, logIdentity } = require('../inventory/inventory.filters')
+  const { from, where, params } = logQuery(query)
+  const [rows] = await pool.query(
+    `SELECT DATE_FORMAT(l.created_at,'%Y-%m-%d %H:%i:%s') AS time, l.type, l.product_id, l.warehouse_id,
+            p.code AS product_code, p.name AS product_name, p.unit, w.name AS warehouse_name,
+            l.quantity, l.before_qty, l.after_qty, l.unit_price, l.remark, l.operator_name
+     ${from} WHERE ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ${EXPORT_MAX_ROWS + 1}`,
+    params,
+  )
+  assertExportLimit(rows.length)
   return buildExportPayload({
     filenamePrefix: '库存流水',
     sheetName: '流水',
     columns: [
       { header: '时间', key: 'time', width: 20 },
-      { header: '类型', key: 'type_name', width: 10 },
-      { header: '商品编码', key: 'product_code', width: 14 },
-      { header: '商品名称', key: 'product_name', width: 22 },
-      { header: '仓库', key: 'warehouse_name', width: 16 },
+      { header: '类型', key: 'typeName', width: 10 },
+      { header: '商品编码', key: 'productCode', width: 14 },
+      { header: '商品名称', key: 'productName', width: 22 },
+      { header: '仓库', key: 'warehouseName', width: 16 },
       { header: '变动数量', key: 'quantity', width: 12 },
       { header: '变动前', key: 'before_qty', width: 10 },
       { header: '变动后', key: 'after_qty', width: 10 },
       { header: '单价', key: 'unit_price', width: 10 },
       { header: '备注', key: 'remark', width: 24 },
       { header: '操作人', key: 'operator_name', width: 12 },
+      { header: '单位', key: 'unit', width: 10 },
     ],
-    rows,
+    rows: rows.map(row => ({ ...movementCells(row), ...logIdentity(row) })),
   })
 }
 
@@ -469,7 +466,7 @@ async function getSaleReturnsExportPayload(query = {}) {
 /** 账款列表：按页面范围（现结或月结）导出，列与页面一致 */
 async function getPaymentsExportPayload(query) {
   const data = await collectSnapshotExportRows(pool, paymentsService.findAll, {
-    type: query.type || '',
+    type: query.type ?? '',
     status: query.status || '',
     keyword: query.keyword || '',
     settlementTypes: query.settlementTypes || null,
@@ -518,12 +515,12 @@ async function getPaymentsExportPayload(query) {
 async function getPaymentReceiptsExportPayload(query) {
   // 导出必须与页面同口径：透明传导 findAll 支持的每一个筛选（2026-09-27 修复）。此前只传
   // type/status/keyword，页面上按单号/往来方/日期/金额区间筛选后导出会拿到未过滤的全量。
-  const data = await collectExportRows(receiptsService.findAll, {
-    type: query.type || '',
+  const data = await collectSnapshotExportRows(pool, receiptsService.findAll, {
+    type: query.type ?? '',
     status: query.status || '',
     keyword: query.keyword || '',
     receiptNo: query.receiptNo || '',
-    partyId: query.partyId || '',
+    partyId: query.partyId ?? '',
     partyName: query.partyName || '',
     startDate: query.startDate || '',
     endDate: query.endDate || '',
@@ -580,7 +577,7 @@ async function getStatementsExportPayload(query) {
   // 把其他往来方的账款一并交出——同一文件里的 getPaymentsExportPayload 在 2026-09-18 审计
   // 已修过同类问题，本案是同根因的漏网实例。
   const data = await collectSnapshotExportRows(pool, statementsService.findAll, {
-    type: query.type || '',
+    type: query.type ?? '',
     status: query.status || '',
     keyword: query.keyword || '',
     statementNo: query.statementNo || '',
@@ -773,13 +770,17 @@ async function getFinanceTransactionsExportPayload(query = {}) {
 
 /** 授信预警申请 */
 async function getCreditOverridesExportPayload(query = {}) {
-  const { list } = await collectExportRows(creditOverridesService.findAll, {
+  const filters = {
     scopeWarehouseIds: query.scopeWarehouseIds ?? null,
     status: query.status || '',
     keyword: query.keyword || '',
     saleOrderId: query.saleOrderId || '',
     startDate: query.startDate || '',
     endDate: query.endDate || '',
+  }
+  const { list } = await collectSnapshotExportRows(pool, creditOverridesService.findAll, async conn => {
+    const [[{ validityAt }]] = await conn.query('SELECT NOW() AS validityAt')
+    return { ...filters, validityAt }
   })
   const rows = list.map(c => ({
     override_no: c.overrideNo,

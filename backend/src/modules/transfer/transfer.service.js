@@ -195,6 +195,10 @@ async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWar
       payload: { fromWarehouseId, toWarehouseId, remark: remark || null, items },
     })
     if (requestState.replay) {
+      const receipt = await require('../../utils/creationReplay').readCreationBinding(conn, requestState)
+      // 有指纹时它已约束原始请求，合法改单可能改变调入调出仓，仍按原单当前两端复核权限。
+      const legacy = requestState.action === 'transfer.create' ? { fromWarehouseId, toWarehouseId } : {}
+      await require('./transfer.create-receipt').assertTransferCreateResult(conn, receipt, scopeWarehouseIds, { lock: true, ...legacy })
       await conn.rollback()
       return requestState.responseData
     }

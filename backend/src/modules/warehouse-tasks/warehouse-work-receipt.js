@@ -76,14 +76,15 @@ function assertResource(receipt, context, action, type, field, creation = false)
   if (explicit && !(creation && requested === action + '.' + explicit[1] && explicit[1].length === 16)
     && positiveId(explicit[1]) !== id) throw invalid()
   const snapshot = receipt.data?.[field]
-  if (snapshot != null && positiveId(snapshot) !== id) throw invalid()
+  if ((snapshot != null || context.replayWarehouseId !== undefined) && positiveId(snapshot) !== id) throw invalid()
   return id
 }
 
-function assertWarehouse(value, data, scopeIds, { isPda, pdaWarehouseId }) {
+function assertWarehouse(value, data, scopeIds, { isPda, pdaWarehouseId, replayWarehouseId }) {
   const warehouseId = positiveId(value)
   if (data?.warehouseId != null && positiveId(data.warehouseId) !== warehouseId) throw invalid()
   assertInScope(scopeIds, warehouseId, '作业回执')
+  if (replayWarehouseId !== undefined && positiveId(replayWarehouseId) !== warehouseId) throw invalid()
   if ((isPda || pdaWarehouseId != null) && pdaWarehouseId !== warehouseId && pdaWarehouseId !== String(warehouseId)) {
     throw new AppError('当前作业仓库与原操作仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
   }
@@ -92,7 +93,10 @@ function assertWarehouse(value, data, scopeIds, { isPda, pdaWarehouseId }) {
 const isWorkAction = action => actionBase(action, resources) != null
 async function assertWorkReceipt(db, receipt, scopeIds, context = {}) {
   const action = receiptAction(receipt, context, resources)
-  if (!action) return
+  if (!action) {
+    if (receipt.status === 'failed') await checkInitFailure(db, receipt, scopeIds, context)
+    return
+  }
   const [type, field] = resources[action]
   const id = assertResource(receipt, context, action, type, field, action === 'stock_outbound.create')
   if (type === 'sorting_bin') {
@@ -109,10 +113,34 @@ async function assertWorkReceipt(db, receipt, scopeIds, context = {}) {
     assertWarehouse(original?.warehouse_id, receipt.data, scopeIds, context)
     return
   }
-  const [[row]] = await db.query(queries[type], [id])
+  const sql = context.replayWarehouseId !== undefined ? queries[type] + ' FOR SHARE' : queries[type]
+  const [[row]] = await db.query(sql, [id])
   if (type === 'stock_init_item' && receipt.data?.batchId != null
     && positiveId(receipt.data.batchId) !== positiveId(row?.batch_id)) throw invalid()
   assertWarehouse(row?.warehouse_id, receipt.data, scopeIds, context)
+}
+
+async function checkInitFailure(db, receipt, scopeIds, context) {
+  const matched = /^(stock_init\.(?:verify|complete))\.([1-9]\d*)$/.exec(context.matchedAction)
+  if (!matched) {
+    // 无编号的历史失败只保留原状态，不补造可以解除待确认的资源和内容证明。
+    if (/^stock_init\.(?:verify|complete)[.:]/.test(context.matchedAction)) throw invalid()
+    return
+  }
+  const id = positiveId(matched[2])
+  const [type, field] = resources[matched[1]]
+  const resource = { resourceType: type, resourceId: id }
+  assertResource(resource, context, matched[1], type, field)
+  const [[original]] = await db.query(queries[type], [id])
+  assertWarehouse(original?.warehouse_id, null, scopeIds, context)
+  const [[proof]] = await db.query(
+    `SELECT resource_type, resource_id, request_fingerprint FROM operation_requests
+      WHERE request_key=? AND action=? AND user_id=? AND status=2`,
+    [String(context.requestedKey ?? '').trim(), context.matchedAction, positiveId(context.requestedUserId)],
+  )
+  if (!proof || proof.resource_type !== type || positiveId(proof.resource_id) !== id
+    || typeof proof.request_fingerprint !== 'string' || !/^[a-f0-9]{16}$/.test(proof.request_fingerprint)) throw invalid()
+  Object.assign(receipt, resource, { stockInitFailureFingerprint: proof.request_fingerprint })
 }
 
 module.exports = { isWorkAction, assertWorkReceipt, actionBase, receiptAction, assertResource, assertWarehouse, positiveId, invalid }

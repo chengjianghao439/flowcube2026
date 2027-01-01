@@ -11,6 +11,20 @@ const rackBindingsPath = require.resolve('../backend/src/modules/racks/rack-bind
 const suggestionPath = require.resolve('../backend/src/modules/inbound-tasks/inbound-tasks.suggestion')
 const inventorySvcPath = require.resolve('../backend/src/modules/inventory/inventory.service')
 
+function readOnlyPool(stubPool) {
+  return {
+    async getConnection() {
+      return {
+        async query(sql, args) {
+          if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' || sql === 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') return []
+          return stubPool.query(sql, args)
+        },
+        async commit() {}, async rollback() {}, release() {},
+      }
+    },
+  }
+}
+
 function withStubbedPool(stubPool, fn) {
   const prevEntry = require.cache[dbModulePath]
   require.cache[dbModulePath] = {
@@ -72,6 +86,7 @@ test('移库查货与商品绑货架先按编码或条码解析，多个商品�
   const conn = {
     async beginTransaction() {}, async rollback() {}, release() {},
     async query(sql, args) {
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') return []
       if (sql.includes('FROM warehouse_racks')) return [[{ id: 10, warehouse_id: 1, code: 'A01', status: 1 }]]
       assert.match(sql, /FROM product_items/)
       if (sql.includes('barcode = ? OR code = ?')) {
@@ -119,6 +134,7 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
         return [[{ id: 20, warehouse_id: 1, code: 'A01-01-0101', rack: 'A01', status: 1 }]]
       }
       if (s.includes('FROM product_items WHERE id = ? AND deleted_at IS NULL')) {
+        assert.match(s, /FOR UPDATE$/)
         return [[{ id: 5, code: 'SKU-5', name: '铝合金导轨', barcode: '690005', article_number: 'ART-5', spec: '2m', color: '银', unit: '根', is_active: 1 }]]
       }
       if (s.startsWith('SELECT id FROM product_items WHERE id = ? FOR UPDATE')) {
@@ -131,6 +147,15 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
       if (s.includes('FROM product_rack_bindings WHERE warehouse_id = ? AND product_id = ? AND deleted_at IS NULL')) {
         const rows = bindingsTable.filter(b => b.warehouse_id === Number(params[0]) && b.product_id === Number(params[1]) && !b.deleted_at)
         return [rows.map(r => ({ ...r }))]
+      }
+      if (s.startsWith('SELECT b.id FROM product_rack_bindings b')) {
+        assert.match(s, /r\.warehouse_id = b\.warehouse_id/)
+        assert.match(s, /l\.warehouse_id = b\.warehouse_id/)
+        assert.match(s, /r\.status = 1 AND \(b\.location_id IS NULL OR l\.status = 1\)/)
+        assert.match(s, /ORDER BY b\.id ASC LIMIT 1 FOR SHARE OF r, l NOWAIT/)
+        const next = bindingsTable.find(b => !b.deleted_at && b.warehouse_id === params[0] && b.product_id === params[1]
+          && (params[2] == null || b.id === params[2]))
+        return [next ? [{ id: next.id }] : []]
       }
       if (s.startsWith('UPDATE product_rack_bindings SET is_primary = 0')) {
         for (const b of bindingsTable) {
@@ -165,37 +190,9 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
         return [{ insertId: id }]
       }
       if (s.includes('FROM product_rack_bindings b JOIN inventory_warehouses')) {
-        const id = Number(params[0])
-        const b = bindingsTable.find(item => item.id === id && !item.deleted_at)
-        if (!b) return [[]]
-        return [[{
-          ...b,
-          warehouse_name: '一仓',
-          product_code: 'SKU-5',
-          product_name: '铝合金导轨',
-          product_barcode: '690005',
-          article_number: 'ART-5',
-          spec: '2m',
-          color: '银',
-          unit: '根',
-          rack_code: 'A01',
-          rack_name: '主货架',
-          rack_barcode: 'H000010',
-          rack_zone: 'A',
-          location_code: b.location_id ? 'A01-01-0101' : null,
-          location_barcode: b.location_id ? 'R000020' : null,
-        }]]
-      }
-      throw new Error(`Unexpected conn SQL: ${s}`)
-    },
-  }
-
-  const stubPool = {
-    async getConnection() { return conn },
-    async query(sql) {
-      const s = sql.replace(/\s+/g, ' ').trim()
-      if (s.includes('FROM product_rack_bindings b JOIN inventory_warehouses')) {
-        const active = bindingsTable.filter(b => !b.deleted_at)
+        assert.match(s, /b\.warehouse_id = \? AND b\.rack_id = \?/)
+        const active = bindingsTable.filter(b => !b.deleted_at && b.warehouse_id === params[0] && b.rack_id === params[1]
+          && (params[2] == null || b.location_id == null || b.location_id === params[2]))
         return [active.map(b => ({
           ...b,
           warehouse_name: '一仓',
@@ -214,8 +211,12 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
           location_barcode: b.location_id ? 'R000020' : null,
         }))]
       }
-      throw new Error(`Unexpected pool SQL: ${s}`)
+      throw new Error(`Unexpected conn SQL: ${s}`)
     },
+  }
+  const stubPool = {
+    async getConnection() { return conn },
+    async query() { throw new Error('绑定事务不得另借连接回读清单') },
   }
 
   await withStubbedPool(stubPool, async () => {
@@ -225,6 +226,7 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
     const first = await svc.bindProductToRack({ rackId: 10, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
     assert.equal(first.alreadyBound, false)
     assert.equal(first.binding.isPrimary, true)
+    assert.deepEqual(first.targetBindings, [first.binding])
 
     // 2) 同组合重复扫幂等返回，不新增行
     const dup = await svc.bindProductToRack({ rackId: 10, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
@@ -236,6 +238,7 @@ test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回�
     const second = await svc.bindProductToRack({ rackId: 10, locationId: 20, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
     assert.equal(second.alreadyBound, false)
     assert.equal(second.binding.isPrimary, false)
+    assert.deepEqual(second.targetBindings.map(b => b.id), [first.binding.id, second.binding.id])
     assert.equal(bindingsTable.length, 2)
 
     // 4) 解绑原主位，备选自动递补为主位
@@ -280,7 +283,8 @@ test('inbound-tasks.suggestion：商品绑定主货架/库位优先于同商品�
     },
   }
 
-  await withStubbedPool(stubPool, async () => {
+  const snapshot = readOnlyPool(stubPool)
+  await withStubbedPool(snapshot, async () => {
     const { getPutawaySuggestion } = require('../backend/src/modules/inbound-tasks/inbound-tasks.suggestion')
     const res = await getPutawaySuggestion(88, 901, [1])
     assert.equal(res.strategy, 'bound_location')
@@ -316,17 +320,21 @@ test('inventory.service.queryByProductKeyword：零库存商品仍返回绑定�
           },
         ]]
       }
+      if (s.includes('COUNT(*) AS container_count')) {
+        assert.match(s, /GROUP BY c\.product_id/)
+        return [[{ product_id: 6, container_count: 2, total_qty: '14.50', available_qty: '10.00', locked_qty: '4.50' }]]
+      }
       if (s.includes('FROM inventory_containers c JOIN inventory_warehouses w')) {
         return [[
           { id: 1, barcode: 'I000001', container_type: 1, product_id: 6, warehouse_id: 1, location_id: 202, remaining_qty: 10, initial_qty: 10, unit: '箱', locked_by_task_id: null, warehouse_name: '一仓', location_code: 'B01-01-0101', locked_task_no: null },
-          { id: 2, barcode: 'I000002', container_type: 1, product_id: 6, warehouse_id: 1, location_id: 203, remaining_qty: 4.5, initial_qty: 5, unit: '箱', locked_by_task_id: 99, warehouse_name: '一仓', location_code: 'B01-01-0102', locked_task_no: 'WT-0099' },
+          { id: 2, barcode: 'I000002', container_type: 1, product_id: 6, warehouse_id: 1, location_id: 203, remaining_qty: 4.5, initial_qty: 5, unit: '箱', locked_by_task_id: 99, is_locked: 1, warehouse_name: '一仓', location_code: 'B01-01-0102', locked_task_no: 'WT-0099' },
         ]]
       }
       throw new Error(`Unexpected SQL: ${s}`)
     },
   }
 
-  await withStubbedPool(stubPool, async () => {
+  await withStubbedPool(readOnlyPool(stubPool), async () => {
     const invSvc = require('../backend/src/modules/inventory/inventory.service')
     const groups = await invSvc.queryByProductKeyword({ keyword: 'SKU', scopeWarehouseIds: [1] })
     assert.equal(groups.length, 2)
@@ -345,6 +353,8 @@ test('inventory.service.queryByProductKeyword：零库存商品仍返回绑定�
     assert.equal(stocked.availableQty, 10)
     assert.equal(stocked.lockedQty, 4.5)
     assert.equal(stocked.containers.length, 2)
+    assert.equal(stocked.containers[1].locked, true)
+    assert.deepEqual(stocked.containerPage, { page: 1, pageSize: 100, total: 2 })
   })
 })
 

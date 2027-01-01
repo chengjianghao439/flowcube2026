@@ -9,42 +9,31 @@
  *     - 货架条码（H… / RCK…） → 货架已绑商品 + 该货架全部在库容器
  *     - 商品条码（P… / PRD…） / 其他商品条码 → 按商品查绑定货架与本仓实际分布
  *  2) 按商品找货：支持扫商品码或输入品号/名称/货号检索，
- *     列出本仓绑定货架/库位（零库存亦可见）、可拣量、锁定占用与实际容器分布。
+ *     列出本仓绑定货架/库位（零库存亦可见）、未锁定量、锁定占用与实际容器分布。
  */
-import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
+import { InventoryQueryDetails, PlaceTotals } from './InventoryQueryDetails'
+import { isLocked } from './inventoryPages'
 import { qty as formatQty } from '@/lib/format'
-import { useState, useCallback, type FormEvent } from 'react'
+import { useSyncExternalStore, useCallback, type FormEvent } from 'react'
 import { MapPin, Search, Layers, Star, Link2, Package } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
+import PdaScanner from '@/components/pda/PdaScanner'
 import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { getDeviceBindingGeneration, getDeviceBindingSnapshot, getDeviceSession, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
+import { getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/clientBase'
+import { useInventoryLookup, type InventoryPagination } from './useInventoryLookup'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import {
-  queryInventoryByBarcodeApi,
-  queryInventoryByLocationApi,
-  queryInventoryByRackApi,
-  queryInventoryByProductKeywordApi,
-  type InventoryLocationQueryResult,
-  type InventoryRackQueryResult,
-  type InventoryQueryContainer,
-  type InventoryProductBindingSummary,
-  type ProductInventoryQueryGroup,
-} from '@/api/inventory'
-import { parseBarcode } from '@/utils/barcode'
-import { formatPdaInventoryError, PDA_INVENTORY_NOT_FOUND } from '@/utils/displayFormatters'
-
-type QueryMode = 'scan' | 'product'
+import type { InventoryQueryContainer, InventoryProductBindingSummary, ProductInventoryQueryGroup } from '@/api/inventory'
 
 function formatBindingLabel(b: InventoryProductBindingSummary): string {
   const rackPart = b.rackCode ? `货架 ${b.rackCode}` : '货架'
@@ -65,7 +54,7 @@ function BindingBadges({ bindings }: { bindings?: InventoryProductBindingSummary
           }`}
         >
           {b.isPrimary && <Star className="h-3 w-3 shrink-0" aria-hidden="true" />}
-          <span>{b.isPrimary ? '主：' : '备：'}{formatBindingLabel(b)}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">{b.isPrimary ? '主：' : '备：'}{formatBindingLabel(b)}</span>
         </span>
       ))}
     </div>
@@ -80,6 +69,7 @@ function ContainerRow({ c }: { c: InventoryQueryContainer }) {
           <span className="min-w-0 text-doc-code font-medium text-foreground [overflow-wrap:anywhere]">{c.barcode}</span>
           <span className="shrink-0 rounded-label bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
             {c.containerKind === 'plastic_box' ? '散件盒' : c.individual ? '单件' : '库存'}
+            {c.containerStatus === 'empty' && ' · 空箱'}
             {c.containerStatus === 'waiting_putaway' && (c.inTransit ? ' · 调拨在途' : ' · 待上架')}
           </span>
         </div>
@@ -87,13 +77,14 @@ function ContainerRow({ c }: { c: InventoryQueryContainer }) {
         <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-xs text-muted-foreground [&>span]:min-w-0 [&>span]:[overflow-wrap:anywhere]">
           <span>仓库：{c.warehouseName}</span>
           <span>库位：{c.locationCode ?? '—'}</span>
-          <span>条码类型：{c.barcode.startsWith('B') ? '散件盒' : '库存'}</span>
         </div>
         <BindingBadges bindings={c.productBindings} />
         <div className="flex items-center justify-between border-t border-border/60 pt-1.5">
-          <span className="text-xs text-muted-foreground">
+          <span className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
             剩余 <b className="text-base tabular-nums text-foreground">{formatQty(c.remainingQty)}</b> {c.unit ?? ''}
-            {c.lockedByTaskNo ? ` · 已锁定（${c.lockedByTaskNo}）` : ''}
+            {isLocked(c) && <span className="font-medium text-warning-ink [overflow-wrap:anywhere]">
+              {c.lockedByTaskNo ? ` · 已锁定（${c.lockedByTaskNo}）` : ' · 已锁定，任务待核'}
+            </span>}
           </span>
         </div>
       </div>
@@ -105,8 +96,14 @@ function ProductGroupCard({
   group,
   canBindRack,
   onGoBind,
+  pagination,
+  limited,
+  collapse,
 }: {
   group: ProductInventoryQueryGroup
+  pagination: InventoryPagination
+  limited: boolean
+  collapse: boolean
   canBindRack: boolean
   onGoBind: (targetCode?: string) => void
 }) {
@@ -151,272 +148,105 @@ function ProductGroupCard({
         )}
       </div>
 
-      {/* 库存三联汇总 */}
-      <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
-        <div className="rounded-xl bg-muted/50 px-2 py-1.5">
-          <p className="text-xs text-muted-foreground">本仓总在库</p>
-          <p className="mt-0.5 text-sm font-bold text-foreground">
-            {formatQty(group.totalQty)}{group.unit ? ` ${group.unit}` : ''}
-          </p>
-        </div>
-        <div className="rounded-xl bg-primary/10 px-2 py-1.5">
-          <p className="text-xs text-info-ink">可拣数量</p>
-          <p className="mt-0.5 text-sm font-bold text-info-ink">
-            {formatQty(group.availableQty)}{group.unit ? ` ${group.unit}` : ''}
-          </p>
-        </div>
-        <div className="rounded-xl bg-warning/10 px-2 py-1.5">
-          <p className="text-xs text-warning-ink">已锁定占用</p>
-          <p className="mt-0.5 text-sm font-bold text-warning-ink">
-            {formatQty(group.lockedQty)}{group.unit ? ` ${group.unit}` : ''}
-          </p>
-        </div>
-      </div>
-
-      {/* 实际库位分布 */}
-      {group.containers.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-border px-3 py-2.5 text-center text-xs text-muted-foreground">
-          当前无在库现货
-        </p>
+      {limited ? (
+        <p className="text-xs text-warning-ink">旧版清单仅供定位，数量待核</p>
       ) : (
-        <div className="divide-y divide-border/60 rounded-xl border border-border/70 px-3">
-          {group.containers.map(c => (
-            <div key={c.containerId} className="flex items-start justify-between gap-2 py-2 text-xs">
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono font-semibold text-foreground">{c.locationCode ?? '未上架/无库位'}</span>
-                  <span className="rounded-label bg-muted px-1.5 py-0.5 text-muted-foreground">
-                    {c.containerKind === 'plastic_box' ? '散件盒' : c.individual ? '单件' : '整件'}
-                  </span>
-                </div>
-                <p className="font-mono text-muted-foreground [overflow-wrap:anywhere]">{c.barcode}</p>
-                {c.lockedByTaskNo && (
-                  <p className="text-warning-ink">已锁定：{c.lockedByTaskNo}</p>
-                )}
-              </div>
-              <span className="shrink-0 font-bold tabular-nums text-foreground">
-                {formatQty(c.remainingQty)}{group.unit ? ` ${group.unit}` : ''}
-              </span>
+        <div className="grid grid-cols-3 gap-1.5 text-center text-xs tabular-nums [overflow-wrap:anywhere]">
+          {([
+            ['本仓在库', group.totalQty, 'bg-muted/50 text-foreground'],
+            ['未锁定', group.availableQty, 'bg-primary/10 text-info-ink'],
+            ['已锁定', group.lockedQty, 'bg-warning/10 text-warning-ink'],
+          ] as const).map(([title, amount, style]) => (
+            <div key={title} className={`rounded-md px-1 py-1.5 ${style}`}>
+              <p>{title}</p>
+              <p className="mt-0.5 text-sm font-semibold">{formatQty(amount)}{group.unit ? ` ${group.unit}` : ''}</p>
             </div>
           ))}
         </div>
       )}
+
+      <InventoryQueryDetails
+        key={group.productId}
+        productId={group.productId}
+        rows={group.containers}
+        containerPage={group.containerPage}
+        pagination={pagination}
+        collapse={collapse}
+        empty={<p className="rounded-md border border-dashed border-border px-3 py-2.5 text-center text-xs text-muted-foreground">
+          {limited || group.totalQty > 0 ? '未返回箱码明细，请单独查询此商品' : '当前无在库现货'}
+        </p>}
+      >
+        {rows => (
+          <div className="divide-y divide-border/60 rounded-xl border border-border/70 px-3">
+            {rows.map(c => (
+              <div key={c.containerId} className="flex items-start justify-between gap-2 py-2 text-xs">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono font-semibold text-foreground [overflow-wrap:anywhere]">{c.locationCode ?? '未上架/无库位'}</span>
+                    <span className="rounded-label bg-muted px-1.5 py-0.5 text-muted-foreground">
+                      {c.containerKind === 'plastic_box' ? '散件盒' : c.individual ? '单件' : '整件'}
+                    </span>
+                  </div>
+                  <p className="font-mono text-muted-foreground [overflow-wrap:anywhere]">{c.barcode}</p>
+                  {isLocked(c) && (
+                    <p className="text-warning-ink [overflow-wrap:anywhere]">{c.lockedByTaskNo ? `已锁定：${c.lockedByTaskNo}` : '已锁定，任务待核'}</p>
+                  )}
+                </div>
+                <span className="max-w-[45%] shrink-0 font-bold tabular-nums text-foreground [overflow-wrap:anywhere]">
+                  {formatQty(c.remainingQty)}{group.unit ? ` ${group.unit}` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </InventoryQueryDetails>
     </PdaCard>
   )
 }
 
 export default function PdaInventoryQueryPage() {
-  const navigate = useNavigate()
-  const { flash, err, ok } = usePdaFeedback()
   const user = useAuthStore(s => s.user)
-  const { canAny } = usePdaRole()
-  const canBindRack = !user || canAny([
+  const generation = useAuthStore(s => s.sessionGeneration)
+  const endpoint = useSyncExternalStore(subscribeApiClientBaseURL, getApiClientBaseRevision, getApiClientBaseRevision)
+  useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
+  const warehouseId = getDeviceSession()?.warehouseId ?? 0
+  const { can, canAny } = usePdaRole()
+  const canRead = !!user && can(PERMISSIONS.INVENTORY_VIEW)
+  const canBindRack = !!user && canAny([
     PERMISSIONS.RACK_UPDATE,
     PERMISSIONS.LOCATION_UPDATE,
     PERMISSIONS.INVENTORY_CONTAINER_MOVE,
   ])
 
-  const [mode, setMode] = useState<QueryMode>('scan')
-  const [keyword, setKeyword] = useState('')
-  const [results, setResults] = useState<InventoryQueryContainer[] | null>(null)
-  const [locationResult, setLocationResult] = useState<InventoryLocationQueryResult | null>(null)
-  const [rackResult, setRackResult] = useState<InventoryRackQueryResult | null>(null)
-  const [productResults, setProductResults] = useState<ProductInventoryQueryGroup[] | null>(null)
-  const [lastQuery, setLastQuery] = useState('')
-  const [querying, setQuerying] = useState(false)
+  const key = [endpoint, user?.id, generation, getDeviceBindingGeneration(), warehouseId, canRead, canBindRack].join(':')
+  return <InventoryQuerySession key={key} warehouseId={warehouseId} canRead={canRead} canBindRack={canBindRack} />
+}
 
-  const clearAllResults = useCallback(() => {
-    setResults(null)
-    setLocationResult(null)
-    setRackResult(null)
-    setProductResults(null)
-    setLastQuery('')
-  }, [])
-
-  const runProductSearch = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
-    const kw = raw.trim()
-    if (!kw || querying) return 'ignored'
-    setQuerying(true)
-    try {
-      const list = await queryInventoryByProductKeywordApi(kw)
-      setResults(null)
-      setLocationResult(null)
-      setRackResult(null)
-      setProductResults(list)
-      setLastQuery(kw)
-      if (list.length === 0) {
-        err(`未找到匹配「${kw}」的商品`)
-        return 'rejected'
-      }
-      ok(`找到 ${list.length} 种商品`)
-      return 'accepted'
-    } catch (e: unknown) {
-      clearAllResults()
-      setLastQuery(kw)
-      err(formatPdaInventoryError(e))
-      return 'rejected'
-    } finally {
-      setQuerying(false)
-    }
-  }, [clearAllResults, err, ok, querying])
-
-  const doScanQuery = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
-    const bc = raw.trim()
-    if (!bc || querying) return 'ignored'
-    if (mode === 'product') {
-      setKeyword(bc)
-      return runProductSearch(bc)
-    }
-
-    setQuerying(true)
-    const parsed = parseBarcode(bc)
-    try {
-      // 1) 货架条码（H… / RCK…）
-      if (parsed.type === 'rack') {
-        const rackData = await queryInventoryByRackApi(bc)
-        setResults(null)
-        setLocationResult(null)
-        setProductResults(null)
-        setRackResult(rackData)
-        setLastQuery(rackData.rack.code)
-        ok(`货架 ${rackData.rack.code}：已绑 ${rackData.summary.bindingCount} 项，在库 ${rackData.summary.containerCount} 箱`)
-        return 'accepted'
-      }
-
-      // 2) 库位条码（R… / LOC…）
-      if (parsed.type === 'location') {
-        const locData = await queryInventoryByLocationApi(bc)
-        if (locData?.location) {
-          setResults(null)
-          setRackResult(null)
-          setProductResults(null)
-          setLocationResult(locData)
-          setLastQuery(locData.location.code)
-          if (locData.summary.containerCount === 0) {
-            ok(`库位 ${locData.location.code} 当前无在库货物`)
-          } else {
-            ok(`库位 ${locData.location.code}：${locData.summary.containerCount} 箱 / ${locData.summary.skuCount} 种商品`)
-          }
-          return 'accepted'
-        }
-        clearAllResults()
-        setLastQuery(bc)
-        err(`未找到库位 ${bc}，请核对库位条码后重试`)
-        return 'rejected'
-      }
-
-      // 3) 商品条码（P… / PRD…）直接按商品找货
-      if (parsed.type === 'product') {
-        const list = await queryInventoryByProductKeywordApi(bc)
-        setResults(null)
-        setLocationResult(null)
-        setRackResult(null)
-        setProductResults(list)
-        setLastQuery(bc)
-        if (list.length === 0) {
-          err(`未找到商品条码 ${bc}`)
-          return 'rejected'
-        }
-        ok(`找到 ${list.length} 种商品`)
-        return 'accepted'
-      }
-
-      // 4) 明确容器条码（I… / B… / CNT…）
-      if (parsed.type === 'container') {
-        const list = await queryInventoryByBarcodeApi(bc)
-        setLocationResult(null)
-        setRackResult(null)
-        setProductResults(null)
-        setResults(list)
-        setLastQuery(bc)
-        if (list.length === 0) {
-          err(PDA_INVENTORY_NOT_FOUND)
-          return 'rejected'
-        }
-        ok(`找到 ${list.length} 个库存条码`)
-        return 'accepted'
-      }
-
-      // 5) 未知格式（可能是库位编码、货架编码、商品 EAN 条码/品号或历史箱码）：按库位 → 货架 → 商品 → 容器依次回退
-      try {
-        const locData = await queryInventoryByLocationApi(bc)
-        if (locData?.location) {
-          setResults(null)
-          setRackResult(null)
-          setProductResults(null)
-          setLocationResult(locData)
-          setLastQuery(locData.location.code)
-          ok(`库位 ${locData.location.code}：${locData.summary.containerCount} 箱`)
-          return 'accepted'
-        }
-      } catch {
-        // 继续尝试货架与商品
-      }
-
-      try {
-        const rackData = await queryInventoryByRackApi(bc)
-        if (rackData?.rack) {
-          setResults(null)
-          setLocationResult(null)
-          setProductResults(null)
-          setRackResult(rackData)
-          setLastQuery(rackData.rack.code)
-          ok(`货架 ${rackData.rack.code}：已绑 ${rackData.summary.bindingCount} 项，在库 ${rackData.summary.containerCount} 箱`)
-          return 'accepted'
-        }
-      } catch {
-        // 继续尝试商品
-      }
-
-      try {
-        const prodList = await queryInventoryByProductKeywordApi(bc)
-        if (prodList.length > 0) {
-          setResults(null)
-          setLocationResult(null)
-          setRackResult(null)
-          setProductResults(prodList)
-          setLastQuery(bc)
-          ok(`找到 ${prodList.length} 种商品`)
-          return 'accepted'
-        }
-      } catch {
-        // 查不到商品时继续按库存条码兜底查询
-      }
-
-      const list = await queryInventoryByBarcodeApi(bc)
-      setLocationResult(null)
-      setRackResult(null)
-      setProductResults(null)
-      setResults(list)
-      setLastQuery(bc)
-      if (list.length === 0) {
-        err(PDA_INVENTORY_NOT_FOUND)
-        return 'rejected'
-      }
-      ok(`找到 ${list.length} 个库存条码`)
-      return 'accepted'
-    } catch (e: unknown) {
-      clearAllResults()
-      setLastQuery(bc)
-      err(formatPdaInventoryError(e))
-      return 'rejected'
-    } finally {
-      setQuerying(false)
-    }
-  }, [clearAllResults, err, mode, ok, querying, runProductSearch])
+function InventoryQuerySession({ warehouseId, canRead, canBindRack }: {
+  warehouseId: number; canRead: boolean; canBindRack: boolean
+}) {
+  const navigate = useNavigate()
+  const { mode, setMode, keyword, setKeyword, revision, querying, flash, result, pagination, doScanQuery, clearAllResults } = useInventoryLookup(warehouseId, canRead)
+  const results = result?.kind === 'barcode' ? result.data : null
+  const productResults = result?.kind === 'product' ? result.data : null
+  const locationResult = result?.kind === 'location' ? result.data : null
+  const rackResult = result?.kind === 'rack' ? result.data : null
+  const lastQuery = result?.query
+  const hasMore = productResults?.some(g => g.hasMoreProducts)
+    || (productResults?.length === 20 && productResults.some(g => g.hasMoreProducts == null))
+  const limited = !!productResults && productResults.some(g => !g.containerPage)
+    && productResults.reduce((n, g) => n + g.containers.length, 0) >= 200
 
   const handleProductFormSubmit = (e: FormEvent) => {
     e.preventDefault()
     if (keyword.trim()) e.currentTarget.querySelector<HTMLInputElement>('input[type="search"]')?.blur()
-    void runProductSearch(keyword)
+    void doScanQuery(keyword)
   }
 
   const goBindRack = useCallback((targetCode?: string) => {
     const query = targetCode ? `?target=${encodeURIComponent(targetCode)}` : ''
     navigate(`/pda/rack-binding${query}`)
   }, [navigate])
-
-  const hasAnyResult = results !== null || locationResult !== null || rackResult !== null || productResults !== null
 
   return (
     <div className="flex min-h-screen flex-1 flex-col bg-background">
@@ -430,10 +260,7 @@ export default function PdaInventoryQueryPage() {
         <PdaSegmentedControl
           ariaLabel="库存查询模式"
           value={mode}
-          onChange={(next) => {
-            setMode(next)
-            clearAllResults()
-          }}
+          onChange={setMode}
           options={[
             { value: 'scan', label: '扫码查货' },
             { value: 'product', label: '按商品找货' },
@@ -455,18 +282,20 @@ export default function PdaInventoryQueryPage() {
               aria-label="商品搜索关键词"
               className="min-h-11 flex-1"
             />
-            <Button type="submit" size="pda" disabled={querying || !keyword.trim()} className="shrink-0 px-4">
+            <Button type="submit" size="pda" disabled={!canRead || querying || !keyword.trim()} className="shrink-0 px-4">
               查找
             </Button>
           </form>
         )}
 
-        {!hasAnyResult ? (
+        {querying && !result ? (
+          <PdaCard><p role="status" className="py-4 text-center text-sm text-muted-foreground">正在查询本仓库存…</p></PdaCard>
+        ) : !result ? (
           mode === 'product' ? (
             <PdaEmptyCard
               icon={<Package className="h-12 w-12 text-muted-foreground" />}
               title="按商品反查本仓分布"
-              description="查货架、库位、可拣量和各箱位置。"
+              description="查货架、库位、未锁定数量和各箱位置。"
             />
           ) : (
             <PdaEmptyCard
@@ -477,30 +306,28 @@ export default function PdaInventoryQueryPage() {
           )
         ) : productResults !== null ? (
           <>
-            <p className="px-1 text-xs text-muted-foreground tabular-nums">
-              关键词「{lastQuery}」：共 {productResults.length} 种商品
+            <p className="px-1 text-xs text-muted-foreground tabular-nums [overflow-wrap:anywhere]">
+              关键词「{lastQuery}」：{hasMore ? '已显示' : '共'} {productResults.length} 种商品
             </p>
+            {hasMore && <p role="status" className="px-1 text-xs text-warning-ink">匹配商品较多，请缩小搜索范围</p>}
+            {limited && <p role="status" className="px-1 text-xs text-warning-ink">旧版服务返回箱码已达上限，结果可能不完整</p>}
             {productResults.map(group => (
               <ProductGroupCard
                 key={group.productId}
                 group={group}
+                pagination={pagination}
+                limited={limited}
+                collapse={productResults.length > 3}
                 canBindRack={canBindRack}
                 onGoBind={goBindRack}
               />
             ))}
-            <button
-              type="button"
-              onClick={clearAllResults}
-              className="min-h-11 w-full rounded-md border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              清除结果
-            </button>
           </>
         ) : rackResult !== null ? (
           <>
             <PdaCard active className="space-y-2.5">
               <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
+                <div className="min-w-0 [overflow-wrap:anywhere]">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-primary">
                     <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>货架绑定与在库清单</span>
@@ -525,20 +352,7 @@ export default function PdaInventoryQueryPage() {
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-3 gap-2 border-t border-border/60 pt-2.5 text-center tabular-nums">
-                <div className="rounded-xl bg-muted/50 px-2 py-1.5">
-                  <p className="text-xs text-muted-foreground">已绑商品</p>
-                  <p className="mt-0.5 text-sm font-bold text-foreground">{rackResult.summary.bindingCount}</p>
-                </div>
-                <div className="rounded-xl bg-muted/50 px-2 py-1.5">
-                  <p className="text-xs text-muted-foreground">在库箱数</p>
-                  <p className="mt-0.5 text-sm font-bold text-foreground">{rackResult.summary.containerCount}</p>
-                </div>
-                <div className="rounded-xl bg-primary/10 px-2 py-1.5">
-                  <p className="text-xs text-info-ink">合计数量</p>
-                  <p className="mt-0.5 text-sm font-bold text-info-ink">{formatQty(rackResult.summary.totalQty)}</p>
-                </div>
-              </div>
+              <PlaceTotals place={rackResult} />
             </PdaCard>
 
             <PdaCard className="space-y-2">
@@ -554,7 +368,7 @@ export default function PdaInventoryQueryPage() {
                       <div className="min-w-0 flex-1">
                         <PdaProductIdentity code={b.productCode || `#${b.productId}`} name={b.productName || '未命名商品'} view="overview" />
                       </div>
-                      <div className="flex shrink-0 items-center gap-1">
+                      <div className="flex max-w-[50%] shrink-0 flex-wrap items-center justify-end gap-1 [overflow-wrap:anywhere]">
                         {b.isPrimary && (
                           <span className="rounded-label bg-primary/10 px-1.5 py-0.5 font-semibold text-info-ink">主位</span>
                         )}
@@ -568,29 +382,18 @@ export default function PdaInventoryQueryPage() {
               )}
             </PdaCard>
 
-            {rackResult.containers.length === 0 ? (
-              <PdaCard>
-                <p className="py-4 text-center text-sm text-muted-foreground">
-                  该货架下当前无在库货物。
-                </p>
-              </PdaCard>
-            ) : (
-              rackResult.containers.map(c => <ContainerRow key={c.containerId} c={c} />)
-            )}
-
-            <button
-              type="button"
-              onClick={clearAllResults}
-              className="min-h-11 w-full rounded-md border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            <InventoryQueryDetails
+              rows={rackResult.containers} containerPage={rackResult.containerPage} pagination={pagination}
+              empty={<PdaCard><p className="py-4 text-center text-sm text-muted-foreground">该货架当前无在库货物。</p></PdaCard>}
             >
-              清除结果
-            </button>
+              {rows => rows.map(c => <ContainerRow key={c.containerId} c={c} />)}
+            </InventoryQueryDetails>
           </>
         ) : locationResult !== null ? (
           <>
             <PdaCard active className="space-y-2.5">
               <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
+                <div className="min-w-0 [overflow-wrap:anywhere]">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-primary">
                     <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>库位在库清单</span>
@@ -600,64 +403,36 @@ export default function PdaInventoryQueryPage() {
                   </p>
                   <p className="text-xs text-muted-foreground">{locationResult.location.warehouseName}</p>
                 </div>
-                <PdaQuantityBadge tone="info">{locationResult.summary.containerCount} 箱</PdaQuantityBadge>
               </div>
-              <div className="grid grid-cols-3 gap-2 border-t border-border/60 pt-2.5 text-center tabular-nums">
-                <div className="rounded-xl bg-muted/50 px-2 py-1.5">
-                  <p className="text-xs text-muted-foreground">在库箱数</p>
-                  <p className="mt-0.5 text-sm font-bold text-foreground">{locationResult.summary.containerCount}</p>
-                </div>
-                <div className="rounded-xl bg-muted/50 px-2 py-1.5">
-                  <p className="text-xs text-muted-foreground">商品种数</p>
-                  <p className="mt-0.5 text-sm font-bold text-foreground">{locationResult.summary.skuCount}</p>
-                </div>
-                <div className="rounded-xl bg-primary/10 px-2 py-1.5">
-                  <p className="text-xs text-info-ink">合计数量</p>
-                  <p className="mt-0.5 text-sm font-bold text-info-ink">{formatQty(locationResult.summary.totalQty)}</p>
-                </div>
-              </div>
+              <PlaceTotals place={locationResult} />
             </PdaCard>
 
-            {locationResult.containers.length === 0 ? (
-              <PdaCard>
-                <p className="py-4 text-center text-sm text-muted-foreground">
-                  该库位当前系统记录为空（无在库货物）。
-                </p>
-              </PdaCard>
-            ) : (
-              locationResult.containers.map(c => <ContainerRow key={c.containerId} c={c} />)
-            )}
-
-            <button
-              type="button"
-              onClick={clearAllResults}
-              className="min-h-11 w-full rounded-md border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            <InventoryQueryDetails
+              rows={locationResult.containers} containerPage={locationResult.containerPage} pagination={pagination}
+              empty={<PdaCard><p className="py-4 text-center text-sm text-muted-foreground">该库位当前无在库货物。</p></PdaCard>}
             >
-              清除结果
-            </button>
+              {rows => rows.map(c => <ContainerRow key={c.containerId} c={c} />)}
+            </InventoryQueryDetails>
           </>
         ) : (
           <>
-            <p className="px-1 text-xs text-muted-foreground tabular-nums">
+            <p className="px-1 text-xs text-muted-foreground tabular-nums [overflow-wrap:anywhere]">
               {results && results.length > 0 ? `查询条码 ${lastQuery}` : `条码 ${lastQuery}：未找到`}
             </p>
             {(results ?? []).map(c => <ContainerRow key={c.containerId} c={c} />)}
-            <button
-              type="button"
-              onClick={clearAllResults}
-              className="min-h-11 w-full rounded-md border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              清除结果
-            </button>
           </>
+        )}
+        {result && (
+          <Button type="button" size="pda" variant="outline" className="w-full" onClick={clearAllResults}>清除结果</Button>
         )}
       </div>
 
       <PdaBottomBar>
         <PdaScanner
           onScan={doScanQuery}
+          scanTarget={String(revision)}
           placeholder={mode === 'product' ? '扫商品码（P）查货' : '扫条码、库位或货架'}
-          disabled={querying}
+          disabled={!canRead || querying}
           busy={querying}
         />
       </PdaBottomBar>

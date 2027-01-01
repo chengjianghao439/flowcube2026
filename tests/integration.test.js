@@ -32,9 +32,11 @@
 
 'use strict'
 
+const assert = require('node:assert/strict')
 const {
   createLogger,
   prepareSmokeContext,
+  prepareSmokeMasters,
   dbQuery,
   login,
   createPurchaseOrder,
@@ -112,6 +114,40 @@ async function inboundStock(log, ctx, token, { product, warehouse, location, qua
   return { purchaseId, taskId }
 }
 
+async function verifyMasterSelection(ctx) {
+  const conn = await ctx.pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const { product, warehouse, supplier, location, customer } = ctx
+    await conn.query('UPDATE sale_customers SET credit_limit=0.01 WHERE id=?', [customer.id])
+    const limited = await prepareSmokeMasters(conn)
+    const [[credit]] = await conn.query('SELECT credit_limit FROM sale_customers WHERE id=?', [customer.id])
+    assert.equal(Number(credit.credit_limit), 0.01, '选择测试主档不得清空其他套件的授信')
+    assert.notEqual(limited.customer.id, customer.id)
+    await conn.query('UPDATE sale_customers SET is_active=0 WHERE id=?', [limited.customer.id])
+    await conn.query('UPDATE supply_suppliers SET is_active=0 WHERE id=?', [supplier.id])
+    await conn.query('UPDATE product_items SET is_active=0 WHERE id=?', [product.id])
+    await conn.query('UPDATE warehouse_locations SET status=2 WHERE id=?', [location.id])
+    const replacement = await prepareSmokeMasters(conn)
+    assert.equal(replacement.warehouse.id, warehouse.id)
+    assert.notEqual(replacement.product.id, product.id)
+    assert.notEqual(replacement.location.id, location.id)
+    assert.notEqual(replacement.customer.id, limited.customer.id)
+    assert.notEqual(replacement.supplier.id, supplier.id)
+    await conn.query('UPDATE inventory_warehouses SET is_active=0 WHERE id=?', [warehouse.id])
+    const next = await prepareSmokeMasters(conn, { supplierSettlementType: 1 })
+    assert.notEqual(next.warehouse.id, warehouse.id)
+    const [[rack]] = await conn.query('SELECT warehouse_id,status FROM warehouse_locations WHERE id=?', [next.location.id])
+    assert.deepEqual([Number(rack.warehouse_id), rack.status], [Number(next.warehouse.id), 1])
+    const [[cash]] = await conn.query('SELECT is_active,settlement_type FROM supply_suppliers WHERE id=?', [next.supplier.id])
+    assert.deepEqual([cash.is_active, cash.settlement_type], [1, 1])
+    assert.deepEqual(await prepareSmokeMasters(conn, { supplierSettlementType: 1 }), next)
+    console.log('[PASS] 测试主档跳过停用仓、库位、商品、客商，保留授信并按结算方式复用')
+  } finally {
+    try { await conn.rollback() } finally { conn.release() }
+  }
+}
+
 async function main() {
   const log = createLogger()
   // 全局一致性检查要限定在"本次运行touch过的数据"上——inventory_stock 是长期复用的
@@ -125,6 +161,8 @@ async function main() {
     const adminLogin = await login(http, 'smoke_admin', 'SmokeAdmin123!')
     const token = adminLogin.token
     log.assert('smoke_admin 登录成功', !!token, `status=${adminLogin.response.status}`)
+
+    await verifyMasterSelection(ctx)
 
     // 独立测试商品，确保起始库存为 0，不受 smoke 测试共享商品的累积影响
     const productCode = `INTEG-${randomRef('P')}`
@@ -684,11 +722,11 @@ async function main() {
     const negativeContainer = await dbQuery(pool, 'SELECT COUNT(*) AS cnt FROM inventory_containers WHERE remaining_qty < 0 AND updated_at >= ?', [runStartedAt])
     log.assert('无 remaining_qty < 0 的容器', Number(negativeContainer[0].cnt) === 0)
   } finally {
-    const summary = log.summary()
     await ctx.close()
-    // 强制退出：避免残留句柄导致进程挂住 CI（process.exitCode 不强制退出）
-    process.exit(summary.failed > 0 ? 1 : 0)
   }
+  // 只有完整走完才汇总。清理中的成功退出会吞掉断言或 SQL 异常，连后续场景也一并漏测。
+  const summary = log.summary()
+  process.exit(summary.failed > 0 ? 1 : 0)
 }
 
 main().catch((error) => {

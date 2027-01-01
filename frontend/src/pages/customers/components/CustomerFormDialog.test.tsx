@@ -106,3 +106,25 @@ test.each([
   expect(mocks.error).toHaveBeenCalledExactlyOnceWith(message)
   expect(document.querySelector<HTMLInputElement>(`#customer-${field}`)!.value).toBe(value)
 })
+
+test('已存四位授信额度可以无损保存，第五位或超限不提交', async () => {
+  const close = vi.fn()
+  await act(async () => root.render(<CustomerFormDialog open onClose={close} customer={{ ...customer, creditLimit: 0.0001 }} />))
+  const input = document.querySelector<HTMLInputElement>('#customer-creditLimit')!
+  expect(input.step).toBe('0.0001')
+  expect(input.value).toBe('0.0001')
+  const edit = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  for (const text of ['1.00001', '-0.0001', '10000000000']) {
+    await edit(text)
+    await submit()
+    expect(mocks.update).not.toHaveBeenCalled()
+    expect(close).not.toHaveBeenCalled()
+  }
+  await edit('1234.5678')
+  await submit()
+  expect(mocks.update).toHaveBeenCalledWith({ id: 7, data: expect.objectContaining({ creditLimit: 1234.5678 }) })
+  expect(close).toHaveBeenCalledOnce()
+})

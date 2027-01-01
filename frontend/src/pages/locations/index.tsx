@@ -1,22 +1,19 @@
-import { FormField } from '@/components/shared/FormField'
-import { usePermission } from '@/hooks/usePermission'
-import { PERMISSIONS } from '@/lib/permission-codes'
 /**
  * 库位管理页
  * 路由：/locations
  */
 import { useMemo, useState } from 'react'
-import { useQuery, useMutation } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 
-import { Input } from '@/components/ui/input'
+import { LocationForm } from './LocationForm'
+import { inspectLocation, locationCommand, locationDraft } from './locationFields'
+import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { activeTone } from '@/lib/statusTone'
-import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { getLocationsApi, createLocationApi, updateLocationApi, deleteLocationApi, printLocationLabelApi } from '@/api/locations'
 import { getWarehousesActiveApi } from '@/api/warehouses'
-import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
-import { LOCATION_STATUS_OPTIONS, type Location, type CreateLocationParams } from '@/types/locations'
+import type { Location } from '@/types/locations'
 import { Button } from '@/components/ui/button'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { downloadExport } from '@/lib/exportDownload'
@@ -29,33 +26,25 @@ import BaseCrudPage from '@/components/shared/BaseCrudPage'
 
 const STATUS_LABEL: Record<number, string> = { 1: '启用', 2: '停用' }
 
-const EMPTY_FORM: CreateLocationParams = { warehouseId: 0, code: '', zone: '', aisle: '', rack: '', level: '', position: '', capacity: 0, status: 1, remark: '' }
-
-/**
- * 根据库区/巷道/货架/层/位自动生成库位编码
- * 规则：zone + aisle.padStart(2,'0') + '-' + rack.padStart(2,'0') + '-' + level.padStart(2,'0') + position.padStart(2,'0')
- * 例：A + 01 + - + 01 + - + 01 + 01  →  A01-01-0101
- * 任意字段为空时返回空字符串
- */
-function buildCode(zone: string, aisle: string, rack: string, level: string, position: string): string {
-  if (!zone.trim() || !aisle.trim() || !rack.trim() || !level.trim() || !position.trim()) return ''
-  const pad = (v: string) => v.trim().padStart(2, '0')
-  return `${zone.trim()}${pad(aisle)}-${pad(rack)}-${pad(level)}${pad(position)}`
+function displayCount(value: unknown, capacity = false) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    return <span className="text-muted-foreground" title="未返回数据">—</span>
+  }
+  if (capacity && value === 0) return <span className="text-muted-foreground">不限</span>
+  return <span className="tabular-nums">{value}</span>
 }
-
-const segments = [
-  ['zone', '库区'], ['aisle', '通道'], ['rack', '货架'], ['level', '层'], ['position', '位'],
-] as const
 
 export default function LocationsPage() {
   const { can } = usePermission()
+  const queryClient = useQueryClient()
+  const showCounts = can(PERMISSIONS.INVENTORY_VIEW)
   const [keyword, setKeyword]         = useState('')
   const [warehouseFilter, setWarehouseFilter] = useState<number | null>(null)
   const [statusFilter, setStatusFilter] = useState('')
   const [zoneFilter, setZoneFilter]     = useState('')
   const [queryOpen, setQueryOpen]     = useState(false)
-  const [form, setForm]               = useState<CreateLocationParams>(EMPTY_FORM)
-  const [legacyCode, setLegacyCode] = useState('')
+  const [form, setForm] = useState(() => locationDraft())
+  const [conflict, setConflict] = useState(false)
   const page = 1
 
   const { data: whData } = useQuery({
@@ -80,35 +69,25 @@ export default function LocationsPage() {
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : '打印失败'),
   })
 
-  // 打开弹窗时回填表单（新建=默认值，编辑=行数据）
   function handleOpen(editing: Location | null) {
-    if (editing) {
-      setLegacyCode(buildCode(editing.zone ?? '', editing.aisle ?? '', editing.rack ?? '', editing.level ?? '', editing.position ?? '') ? '' : editing.code)
-      setForm({ warehouseId: editing.warehouseId, code: editing.code, zone: editing.zone ?? '', aisle: editing.aisle ?? '', rack: editing.rack ?? '', level: editing.level ?? '', position: editing.position ?? '', capacity: editing.capacity, status: editing.status, remark: editing.remark ?? '' })
-    } else {
-      setLegacyCode('')
-      setForm(EMPTY_FORM)
-    }
+    setConflict(false)
+    setForm(locationDraft(editing))
   }
 
-  /**
-   * 分段字段（区/巷/架/层/位）变化时自动重建编码。
-   * 新建及原分段完整的库位，在分段缺失时清空过期编码，阻止保存不一致的地址。
-   * 只有打开时分段不全的历史库位保留原手写编码；补齐五段后仍正常生成。
-   */
-  const missingSegments = segments.filter(([key]) => !form[key]?.trim()).map(([, label]) => label)
-  const missing = [
-    !form.warehouseId && '选择仓库',
-    !legacyCode && missingSegments.length > 0 && `填写「${missingSegments.join('、')}」`,
-  ].filter(Boolean).join('并')
-  const set = (k: keyof CreateLocationParams, v: string | number) => setForm(f => {
-    const next = { ...f, [k]: v }
-    if (segments.some(([key]) => key === k)) {
-      const code = buildCode(String(next.zone ?? ''), String(next.aisle ?? ''), String(next.rack ?? ''), String(next.level ?? ''), String(next.position ?? ''))
-      next.code = code || legacyCode
+  async function submitLocation(editing: Location | null) {
+    if (conflict || editing?.id !== form.original?.id) throw new Error('请重新打开库位核对')
+    const data = locationCommand(form)
+    if (!editing) return createLocationApi(data, { skipGlobalError: true })
+    try {
+      return await updateLocationApi(editing.id, data, { skipGlobalError: true })
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'LOCATION_CHANGED') {
+        setConflict(true)
+        void queryClient.invalidateQueries({ queryKey: ['locations'] })
+      }
+      throw error
     }
-    return next
-  })
+  }
 
   // ── 查询弹窗筛选值 ──
   const initialQuery = useMemo<LocationQueryValues>(() => ({
@@ -125,6 +104,7 @@ export default function LocationsPage() {
 
   const listFilters = {
     keyword,
+    ...(showCounts ? { includeContainerCount: 1 as const } : {}),
     ...(warehouseFilter != null ? { warehouseId: warehouseFilter } : {}),
     ...(statusFilter ? { status: statusFilter } : {}),
     ...(zoneFilter ? { zone: zoneFilter } : {}),
@@ -140,29 +120,33 @@ export default function LocationsPage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const columns: TableColumn<Location>[] = [
-    { key: 'code',          title: '库位编号', width: 166,
-      render: v => <span className="text-doc-code-strong">{v as string}</span> },
-    { key: 'warehouseName', title: '仓库 / 库区', width: 156,
+    { key: 'code', title: '库位编码 / 名称', width: 176,
+      render: (v, row) => <div className="min-w-0">
+        <span className="text-doc-code-strong">{v as string}</span>
+        {row.name && <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{row.name}</div>}
+      </div> },
+    { key: 'warehouseName', title: '仓库 / 库区', width: 136,
       render: (_, row) => [row.warehouseName, row.zone].filter(Boolean).join(' · ') || '—' },
-    { key: 'aisle',   title: '通道', width: 100, render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
-    { key: 'rack',    title: '货架', width: 100, render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
-    { key: 'capacity', title: '容量', width: 80, align: 'right', render: v => <span className="tabular-nums">{String(v ?? 0)}</span> },
-    { key: 'status', title: '状态', width: 80,
-      render: v => <SoftStatusLabel label={STATUS_LABEL[v as number]} tone={activeTone(Number(v) === 1)} /> },
-    { key: 'containerCount', title: '条码数', width: 80, align: 'right',
-      render: v => <span className="tabular-nums">{(v as number | null) ?? 0}</span> },
+    { key: 'aisle',   title: '通道', width: 70, render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
+    { key: 'rack',    title: '货架', width: 74, render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
+    { key: 'level', title: '层 / 位', width: 82, render: (_, row) => [row.level || '—', row.position || '—'].join(' / ') },
+    { key: 'capacity', title: '容量', width: 104, align: 'right', render: value => displayCount(value, true) },
+    ...(showCounts ? [{ key: 'containerCount', title: '在库条码数', width: 102, align: 'right' as const,
+      render: (value: unknown) => displayCount(value) }] : []),
+    { key: 'status', title: '状态', width: 76,
+      render: v => <SoftStatusLabel label={STATUS_LABEL[v as number] ?? '未知'} tone={activeTone(Number(v) === 1)} /> },
   ]
 
   return (
     <>
       <BaseCrudPage<Location>
         title="库位管理"
-      description="维护仓库内的存储库位。"
+        description="维护库位地址、容量和启停状态。"
         canCreate={can(PERMISSIONS.LOCATION_CREATE)}
-      canEdit={can(PERMISSIONS.LOCATION_UPDATE)}
-      canDelete={can(PERMISSIONS.LOCATION_DELETE)}
-      columns={columns}
-        queryKey={['locations', keyword, warehouseFilter, statusFilter, zoneFilter]}
+        canEdit={can(PERMISSIONS.LOCATION_UPDATE)}
+        canDelete={can(PERMISSIONS.LOCATION_DELETE)}
+        columns={columns}
+        queryKey={['locations', keyword, warehouseFilter, statusFilter, zoneFilter, showCounts]}
         listQuery={() => getLocationsApi({
           ...listFilters,
           pageSize: 20,
@@ -175,7 +159,7 @@ export default function LocationsPage() {
         saveSuccessMessage={(editing) => editing ? '库位已保存' : '库位已创建'}
         formWidthClass="max-w-2xl"
         onOpen={handleOpen}
-        canSubmit={() => !!form.warehouseId && !!form.code}
+        canSubmit={() => !conflict && inspectLocation(form).ready}
         headerActions={
           <>
             <Button variant="outline" onClick={() => downloadExport('/export/locations', exportFilters).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
@@ -201,49 +185,14 @@ export default function LocationsPage() {
           />
         )}
         renderToolbar={<QueryChips chips={chips.map(({ key, label, onRemove }) => ({ key, text: label, onClear: onRemove }))} onClearAll={clearAll} />}
-        renderForm={(editing, _open, locked) => (
-          <div className="space-y-3 py-2">
-            <FormField id="location-warehouse" label="仓库" required={!editing}>
-              {field => <WarehouseSelect {...field} disabled={locked || !!editing}
-                value={form.warehouseId || null}
-                onChange={id => !locked && set('warehouseId', id ?? 0)}
-                placeholder="选择仓库" />}
-            </FormField>
-            <div className="grid grid-cols-3 gap-3">
-              {segments.map(([key, label]) => (
-                <FormField key={key} id={`location-${key}`} label={label} required={!legacyCode}>
-                  {field => <Input {...field} placeholder={key === 'zone' ? '如 A' : '如 01'}
-                    value={form[key] ?? ''} onChange={e => set(key, e.target.value)} />}
-                </FormField>
-              ))}
-              <div>
-                <Label htmlFor="location-code">库位编码</Label>
-                <Input id="location-code" className="mt-1 bg-muted/50 font-mono" placeholder="自动生成" value={form.code} readOnly />
-              </div>
-            </div>
-            {missing && !locked && <p role="status" className="text-helper">还需{missing}{!form.code && '，填齐后自动生成库位编码'}。</p>}
-            <div><Label htmlFor="location-capacity">容量</Label><Input id="location-capacity" className="mt-1" type="number" min={0} value={form.capacity} onChange={e => set('capacity', +e.target.value)} /></div>
-            {editing && (
-              <div>
-                <Label htmlFor="location-status">状态</Label>
-                <Select disabled={locked} value={String(form.status ?? editing.status ?? 1)} onValueChange={v => !locked && set('status' as keyof CreateLocationParams, +v)}>
-                  <SelectTrigger id="location-status" className="mt-1"><SelectValue placeholder="选择状态" /></SelectTrigger>
-                  <SelectContent>
-                    {LOCATION_STATUS_OPTIONS.map((option) => (
-                      <SelectItem key={option.value} value={String(option.value)}>{option.label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
-            <div><Label htmlFor="location-remark">备注</Label><Input id="location-remark" className="mt-1" placeholder="可选" value={form.remark} onChange={e => set('remark', e.target.value)} /></div>
-          </div>
+        renderForm={(_editing, _open, locked, markDirty) => (
+          <LocationForm form={form} locked={locked} conflict={conflict} change={patch => {
+            if (locked) return
+            setForm(prev => ({ ...prev, ...patch }))
+            markDirty?.()
+          }} />
         )}
-        submitForm={(editing) => {
-          return editing
-            ? updateLocationApi(editing.id, form, { skipGlobalError: true })
-            : createLocationApi(form, { skipGlobalError: true })
-        }}
+        submitForm={submitLocation}
       />
       <LocationQueryDialog
         open={queryOpen}

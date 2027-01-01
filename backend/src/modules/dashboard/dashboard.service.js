@@ -1,3 +1,4 @@
+const { creditRisk } = require('../../utils/creditAmounts')
 const { getCreditWarningRows } = require('../../utils/creditExposure')
 const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
@@ -15,37 +16,35 @@ async function getSummary(scopeWarehouseIds = null) {
   const itemScope = Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length
     ? ' AND NOT EXISTS (SELECT 1 FROM sale_order_items si WHERE si.order_id=sale_orders.id AND si.warehouse_id NOT IN (?))' : ''
 
-  const [
-    [[stockSummary]],
-    [[{ purchaseOrders }]],
-    [saleRows],
-  ] = await Promise.all([
-    pool.query(
-      `SELECT
-         COUNT(DISTINCT CASE WHEN ip.quantity > 0 THEN ip.product_id END) AS totalSkus,
-         COALESCE(SUM(ip.quantity), 0) AS totalQty,
-         COALESCE(SUM(CASE WHEN p.id IS NOT NULL THEN ip.quantity * (${effectiveCostSql('p')}) ELSE 0 END), 0) AS totalValue
+  // 三块数据共享一个 InnoDB 语句快照。先按基本单位汇总，避免明细互相相乘；
+  // 同一商品在所有仓使用同一基本单位，各组去重后的 SKU 数可以相加。
+  const [[row]] = await pool.query(
+    `WITH stock AS (
+       SELECT MIN(p.unit) unit,COUNT(DISTINCT IF(ip.quantity>0,ip.product_id,NULL)) skus,
+              SUM(ip.quantity) qty,MIN(ip.quantity) min_qty,
+              SUM(CASE WHEN p.id IS NOT NULL THEN ip.quantity * (${effectiveCostSql('p')}) ELSE 0 END) valuation
        FROM ${inventoryDisplayProjectionSql} ip
-       LEFT JOIN product_items p ON ip.product_id = p.id AND p.deleted_at IS NULL
-       WHERE 1=1${wh.sql}`,
-      wh.params,
-    ),
-    pool.query(
-      `SELECT COUNT(*) AS purchaseOrders FROM purchase_orders WHERE deleted_at IS NULL AND status IN (1,2)${poScope.sql}`,
-      poScope.params,
-    ),
-    pool.query(
-      `SELECT status, COUNT(*) AS count FROM sale_orders WHERE deleted_at IS NULL${soScope.sql}${itemScope} GROUP BY status`,
-      [...soScope.params, ...(itemScope ? [scopeWarehouseIds] : [])],
-    ),
-  ])
-  const { totalSkus, totalQty, totalValue } = stockSummary || { totalSkus: 0, totalQty: 0, totalValue: 0 }
-  const saleStatusCounts = Object.fromEntries(saleRows.map(r => [String(r.status), Number(r.count)]))
+       LEFT JOIN product_items p ON ip.product_id=p.id AND p.deleted_at IS NULL
+       WHERE ip.quantity<>0${wh.sql} GROUP BY CAST(p.unit AS BINARY)
+     ), sales AS (
+       SELECT status,COUNT(*) n FROM sale_orders WHERE deleted_at IS NULL${soScope.sql}${itemScope} GROUP BY status
+     )
+     SELECT COALESCE(SUM(skus),0) totalSkus,COALESCE(SUM(qty),0) totalQty,COALESCE(SUM(valuation),0) totalValue,
+       JSON_ARRAYAGG(JSON_OBJECT('unit',unit,'qty',IF(min_qty<0,NULL,CAST(qty AS CHAR)))) unitTotals,
+       (SELECT JSON_OBJECTAGG(status,n) FROM sales) saleCounts,
+       (SELECT COUNT(*) FROM purchase_orders WHERE deleted_at IS NULL AND status IN (1,2)${poScope.sql}) purchaseOrders
+     FROM stock`,
+    [...wh.params, ...soScope.params, ...(itemScope ? [scopeWarehouseIds] : []), ...poScope.params],
+  )
+  const saleStatusCounts = row.saleCounts ?? {}
+  const unitTotals = (row.unitTotals ?? []).map(({ unit, qty }) => ({ unit, qty: qty == null ? null : Number(qty) }))
+    .sort((a, b) => String(a.unit).localeCompare(String(b.unit), 'zh-CN'))
   return {
-    totalSkus: Number(totalSkus),
-    totalQty: Number(totalQty),
-    totalValue: Number(totalValue),
-    pendingPurchaseOrders: Number(purchaseOrders),
+    totalSkus: Number(row.totalSkus),
+    totalQty: Number(row.totalQty),
+    unitTotals,
+    totalValue: Number(row.totalValue),
+    pendingPurchaseOrders: Number(row.purchaseOrders),
     pendingSaleOrders: [1,2,6].reduce((total, status) => total + (saleStatusCounts[status] || 0), 0),
     saleStatusCounts
   }
@@ -60,11 +59,21 @@ async function getLowStock(threshold = 10, scopeWarehouseIds = null, pagination 
     GROUP BY p.id,p.code,p.name,p.unit,p.spec,p.color,ip.warehouse_id,w.name HAVING SUM(ip.quantity)<=?`
   const params = [...sc.params, threshold]
   const { page, pageSize, offset } = normalizePagination(pagination || {pageSize:20})
-  const [rows] = await pool.query(`${base} ORDER BY quantity ASC,id,warehouse_id LIMIT ? OFFSET ?`, [...params,pageSize,offset])
-  const list = rows.map(r=>({id:r.id,code:r.code,name:r.name,unit:r.unit,spec:r.spec,color:r.color,warehouseId:r.warehouse_id,warehouseName:r.warehouse_name,quantity:Number(r.quantity)}))
+  const order = 'ORDER BY quantity ASC,id,warehouse_id'
+  // 对同一范围只汇总一次。结果越界时由计数行带回总数，不混用后续时点的库存。
+  const sql = pagination
+    ? `WITH risk AS (${base})
+       SELECT items.*,counts.total FROM (SELECT COUNT(*) total FROM risk) counts
+       LEFT JOIN (SELECT * FROM risk ${order} LIMIT ? OFFSET ?) items ON 1=1
+       ${order}`
+    : `${base} ${order} LIMIT ? OFFSET ?`
+  const [rows] = await pool.query(sql, [...params, pageSize, offset])
+  const list = rows.filter(r => r.id != null).map(r => ({
+    id: r.id, code: r.code, name: r.name, unit: r.unit, spec: r.spec, color: r.color,
+    warehouseId: r.warehouse_id, warehouseName: r.warehouse_name, quantity: Number(r.quantity),
+  }))
   if (!pagination) return list
-  const [[{total}]] = await pool.query(`SELECT COUNT(*) AS total FROM (${base}) risk`,params)
-  return {list,pagination:{page,pageSize,total:Number(total)}}
+  return { list, pagination: { page, pageSize, total: Number(rows[0].total) } }
 }
 
 async function getRecentTrend(days = 7, scopeWarehouseIds = null) {
@@ -185,37 +194,37 @@ async function saveLayout(userId, layout) {
 /**
  * 授信预警（文档05 Phase2）：统计超限客户与占用率，供 dashboard 看板磁贴。
  * 口径与 creditExposure 一致：已用 = 未清应收(A) + 在途敞口(B) − 未核销预收(C)；占用率 = used/credit_limit。
- * 超限客户 = 占用率 > 1；高风险 = 占用率 >= 0.9。
+ * 零额度且有用信排在最前，其余按四位占用率、客户编号稳定排序。
  */
 async function getCreditWarning(pagination = null) {
   const rows = await getCreditWarningRows(pool)
-  const list = rows.map(r => {
-    const limit = Number(r.credit_limit)
-    const used = r.used
-    return {
-      customerId: Number(r.id),
-      customerName: r.name,
-      creditLimit: limit,
-      used,
-      usageRate: Math.round((used / limit) * 10000) / 10000,
-      over: used > limit,
+  let overCount = 0, highRiskCount = 0
+  const list = []
+  for (const row of rows) {
+    const { high, ...risk } = creditRisk(row.used, row.credit_limit)
+    if (risk.over) overCount++
+    if (high) highRiskCount++
+    if (!pagination || risk.over) list.push({
+      customerId: Number(row.id),
+      customerName: row.name,
+      creditLimit: Number(row.credit_limit),
+      used: row.used,
+      ...risk,
+    })
+  }
+  list.sort((a, b) => {
+    if (a.usageRate == null || b.usageRate == null) {
+      if (a.usageRate != null) return 1
+      if (b.usageRate != null) return -1
+      return b.used - a.used || a.customerId - b.customerId
     }
-  }).sort((a, b) => b.usageRate - a.usageRate || a.customerId - b.customerId)
-
+    return b.usageRate - a.usageRate || a.customerId - b.customerId
+  })
   if (pagination) {
     const { page, pageSize, offset } = normalizePagination(pagination)
-    const filtered = list.filter(x=>x.over)
-    return {list:filtered.slice(offset,offset+pageSize).map(x=>({...x,usageRatePct:Math.round(x.usageRate*100)})), pagination:{page,pageSize,total:filtered.length}}
+    return { list: list.slice(offset, offset + pageSize), pagination: { page, pageSize, total: overCount } }
   }
-  const overCount = list.filter(x => x.over).length
-  const highRiskCount = list.filter(x => !x.over && x.usageRate >= 0.9).length
-  const top = list.slice(0, 5).map(x => ({ ...x, usageRatePct: Math.round(x.usageRate * 100) }))
-  return {
-    totalCustomers: list.length,
-    overCount,
-    highRiskCount,
-    top,
-  }
+  return { totalCustomers: rows.length, overCount, highRiskCount, top: list.slice(0, 5) }
 }
 
 module.exports = { getSummary, getLowStock, getRecentTrend, getTopStockByValue, getIncomingPurchases, getLayout, saveLayout, getCreditWarning }

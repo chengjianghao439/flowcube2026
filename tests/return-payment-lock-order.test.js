@@ -17,11 +17,18 @@ function load(file, deps) {
   } }, { filename })
   return module.exports
 }
-function fixture({ movedMember = false, movedRecord = false, paid = 20, projectionRows, snapshotEmpty = false, currentExists = true, recordType = 1 } = {}) {
+function fixture({ movedMember = false, movedRecord = false, paid = 20, balance = 100 - paid, projectionRows, snapshotEmpty = false, currentExists = true, recordType = 1, adjustments = [] } = {}) {
   const events = [], updates = [], sqls = [], statementBindings = []
-  const record = { id: 5, type: recordType, order_id: 10, order_no: recordType === 2 ? 'SO10' : 'PO10', total_amount: 100, paid_amount: paid, balance: 100 - paid }
+  const record = { id: 5, type: recordType, order_id: 10, order_no: recordType === 2 ? 'SO10' : 'PO10', total_amount: 100, paid_amount: paid, balance }
   const conn = { query: async (sql, params = []) => {
     sqls.push(sql)
+    if (sql.includes('FROM payment_adjustments')) {
+      assert.equal(params[0], 5)
+      assert.match(sql, /ORDER BY id FOR SHARE$/)
+      assert.ok(events.includes('AP') && !events.includes('writeAP'))
+      events.push('adjustments:S')
+      return [adjustments]
+    }
     if (sql.includes('FROM payment_records WHERE')) {
       if (sql.includes('FOR UPDATE')) { events.push('AP'); return [[{ ...record, id: movedRecord ? 6 : 5 }]] }
       if (sql.includes('FOR SHARE')) { events.push('currentPresence'); return [currentExists ? [{ ...record }] : []] }
@@ -49,11 +56,15 @@ function fixture({ movedMember = false, movedRecord = false, paid = 20, projecti
     unknown.push(`SQL ${sql}`); throw Error(`Unexpected SQL ${sql}`)
   } }
   const statements = load('modules/payments/reconciliation-statements.service.js', {
+    './payment-query': require('../backend/src/modules/payments/payment-query'),
     '../../utils/exportRows': require('../backend/src/utils/exportRows'),
     '../../config/db': {}, '../../utils/AppError': AppError, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../../utils/codeGenerator': {}, '../../utils/decimalMoney': require('../backend/src/utils/decimalMoney'), '../../constants/settlementType': { SETTLEMENT_TYPE: { MONTHLY: 2 } }, '../../utils/pagination': {},
   })
   const helpers = load('modules/returns/returns.helpers.js', {
+    '../payments/party-identity': require('../backend/src/modules/payments/party-identity'),
+    '../payments/payment-balances': require('../backend/src/modules/payments/payment-balances'),
+    '../payments/record-adjustments': require('../backend/src/modules/payments/record-adjustments'),
     '../../utils/AppError': AppError, '../../utils/codeGenerator': {}, '../../utils/cashMoney': require('../backend/src/utils/cashMoney'),
     '../payments/payment-events.service': { PAYMENT_EVENT: {}, record: async actual => { assert.equal(actual, conn); events.push('event') } },
     '../payments/reconciliation-statements.service': statements, '../../utils/requestContext': { getRequestId: () => null },
@@ -266,6 +277,42 @@ test('statement fixture retains exact raw DECIMAL4 bindings as well as stored va
   assert.deepEqual(Array.from(f.updates[0]).slice(0, 3), [0.3, 0.1, 0.2])
 })
 const saleInput = { ...input, recordType: 2, orderNo: 'SO10', returnNo: 'SR11', returnType: 'sale' }
+test('退货冲减无论新旧来源都在原账款锁内校验折让归属，传入的预锁上下文必须匹配本单', async () => {
+  for (const item of [input, saleInput]) {
+    for (const existingContext of [false, true]) {
+      const f = fixture({ recordType: item.recordType, adjustments: [
+        { party_type: item.recordType, party_id: 4, amount: '0.30', status: 1 },
+      ] })
+      const paymentContext = existingContext ? await f.helpers.lockReturnPaymentRecord(f.conn, item) : null
+      await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, { ...item, sourcePartyId: 3, paymentContext }),
+        { statusCode: 409, code: 'PAYMENT_ADJUSTMENT_REVIEW_REQUIRED' })
+      assert.ok(f.events.includes('adjustments:S'))
+      assert.deepEqual(f.updates, [])
+    }
+    const f = fixture({ recordType: item.recordType })
+    const paymentContext = await f.helpers.lockReturnPaymentRecord(f.conn, item)
+    for (const changed of [{ orderId: 11 }, { recordType: 3 - item.recordType }, { orderNo: 'OTHER' }]) {
+      await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, { ...item, ...changed, paymentContext }),
+        { statusCode: 409, code: 'RETURN_PAYMENT_CONTEXT_CHANGED' })
+    }
+    assert.deepEqual(f.updates, [])
+  }
+})
+
+test('普通销售退货在应收锁内核对折让，不能以原成交额覆盖或多扣原折让', async () => {
+  const setup = () => fixture({ recordType: 2, adjustments: [{ party_type: 2, amount: '0.30', status: 1 }] })
+  const f = setup()
+  const result = await f.helpers.adjustPaymentRecordForReturn(f.conn, { ...saleInput, expectedTotal: 100.30 })
+  assert.equal(result.newTotal, 90)
+  assert.equal(result.newBalance, 70)
+  assert.ok(f.events.includes('adjustments:S'))
+  for (const expectedTotal of [100.29, 100, 100.31]) {
+    const bad = setup()
+    await assert.rejects(bad.helpers.adjustPaymentRecordForReturn(bad.conn, { ...saleInput, expectedTotal }),
+      { statusCode: 409, code: 'SALE_RETURN_NET_BASIS_REQUIRED' })
+    assert.deepEqual(bad.updates, [])
+  }
+})
 test('ordinary sale return empty RR identity but current AR exists rejects before statements, money or events', async () => {
   const f = fixture({ snapshotEmpty: true, recordType: 2 })
   await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, saleInput), e => e.code === 'RETURN_PAYMENT_CONTEXT_CHANGED')
@@ -292,4 +339,63 @@ test('PR explicit headroom opt-in supplies exact RF source; ordinary sale/manual
     await assert.rejects(f.helpers.assertReturnPaymentHeadroom(f.conn, { ...variant, amount: 30 }), e => e.statusCode === 409 && !e.code && !e.data)
   }
   assert.equal(f.updates.length, 0)
+})
+
+test('采购和销售退货在确认与最终冲账分别核对原余额，旧账差额与负实收均不得被自动改写', async () => {
+  for (const item of [input, saleInput]) {
+    for (const fault of [
+      { balance: 80.01 }, { balance: 79.99 }, { paid: -1, balance: 101 }, { paid: 101, balance: 0.01 },
+    ]) {
+      for (const phase of ['confirm', 'locked', 'direct']) {
+        const f = fixture({ ...fault, recordType: item.recordType })
+        const paymentContext = phase === 'locked' ? await f.helpers.lockReturnPaymentRecord(f.conn, item) : null
+        const attempt = phase === 'confirm'
+          ? f.helpers.assertReturnPaymentHeadroom(f.conn, { ...item, allowExcessCredit: true })
+          : f.helpers.adjustPaymentRecordForReturn(f.conn, { ...item, paymentContext })
+        await assert.rejects(attempt, { statusCode: 409, code: 'PAYMENT_BALANCE_REVIEW_REQUIRED' })
+        assert.equal(f.updates.length, 0)
+        assert.ok(!f.events.includes('event'))
+      }
+    }
+    const credit = fixture({
+      recordType: item.recordType, paid: 99.99, balance: 0.01,
+      projectionRows: [{ total_amount: 99, paid_amount: 99.99, balance: 0 }],
+    })
+    const preview = await credit.helpers.assertReturnPaymentHeadroom(credit.conn, { ...item, amount: 1, allowExcessCredit: true })
+    assert.equal(preview.excessCredit, 0.99)
+    const applied = await credit.helpers.adjustPaymentRecordForReturn(credit.conn, { ...item, amount: 1 })
+    assert.deepEqual([applied.newTotal, applied.newBalance, applied.excessPaidAmount, applied.status], [99, 0, 0.99, 3])
+  }
+})
+
+test('确认和实际退货均不得以负冲减额增记原账款', async () => {
+  for (const source of [input, saleInput]) {
+    const f = fixture({ recordType: source.recordType })
+    const negative = { ...source, amount: -0.01, allowExcessCredit: true }
+    await assert.rejects(f.helpers.assertReturnPaymentHeadroom(f.conn, negative),
+      { statusCode: 409, code: 'RETURN_AMOUNT_REVIEW_REQUIRED' })
+    await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, negative),
+      { statusCode: 409, code: 'RETURN_AMOUNT_REVIEW_REQUIRED' })
+    assert.equal(f.updates.length, 0)
+    assert.ok(!f.events.includes('event'))
+  }
+})
+
+test('退货分摊复用同一连接和原账款的折让依据，复制或二次冲减须拒绝', async () => {
+  const f = fixture({ recordType: 2, adjustments: [{ status: 1, party_type: 2, party_id: 9, amount: '0.30' }] })
+  const params = { ...saleInput, sourcePartyId: 9 }
+  const paymentContext = await f.helpers.lockReturnPaymentRecord(f.conn, params)
+  const apply = (conn, context) => f.helpers.adjustPaymentRecordForReturn(conn,
+    { ...params, paymentContext: context, expectedTotal: 100.30 })
+  const changed = { statusCode: 409, code: 'RETURN_PAYMENT_CONTEXT_CHANGED' }
+  await assert.rejects(apply({ query: async () => { throw Error('不得交给另一连接') } }, paymentContext), changed)
+  await assert.rejects(apply(f.conn, { ...paymentContext }), changed)
+  assert.equal(f.updates.length, 0)
+  assert.equal(paymentContext.adjusted, 30n)
+  assert.equal(f.events.filter(e => e === 'adjustments:S').length, 1)
+  const applied = await apply(f.conn, paymentContext)
+  assert.equal(applied.newTotal, 90)
+  await assert.rejects(apply(f.conn, paymentContext), changed)
+  assert.equal(f.events.filter(e => e === 'adjustments:S').length, 1)
+  assert.equal(f.events.filter(e => e === 'writeAP').length, 1)
 })

@@ -186,6 +186,36 @@ async function start(mode: Mode, type: 1 | 2 = 1) {
 
 for (const type of [1, 2] as const) for (const mode of ['pay', 'create', 'allocate', 'settle'] as const) {
   const tag = (type === 1 ? '应付' : '应收') + ' ' + mode
+  if (mode === 'pay' || mode === 'settle') it(tag + ' 首次返回正文冲突时仍能按原键核对，改金额不能重录', async () => {
+    const app = await mount(mode, type)
+    await app.fill()
+    api.post.mockRejectedValueOnce(new ApiClientError({ code: 'REQUEST_BODY_CONFLICT', status: 409, message: '请核对原结果' }))
+    await app.submit()
+    expect(app.notice()).toBeTruthy()
+    expect(app.close).not.toHaveBeenCalled()
+    const key = call(0).key
+    await app.fill(mode === 'settle' ? 7 : 20, 2)
+    await app.submit()
+    expect(api.post).toHaveBeenCalledTimes(1)
+    await app.check()
+    expect(api.check.mock.calls[0].slice(0, 2)).toEqual([key, action(mode)])
+    expect(app.notice()).toBeTruthy()
+    expect(app.host.textContent).toContain('与原操作不一致')
+    expect(app.submitButton()!.disabled).toBe(true)
+    await app.destroy()
+    const reopened = await mount(mode, type)
+    expect(reopened.host.textContent).toContain('与原操作不一致')
+    await reopened.fill()
+    await reopened.submit()
+    expect(api.post).toHaveBeenCalledTimes(1)
+    api.check.mockResolvedValueOnce(success(call(0)))
+    await reopened.check()
+    expect(reopened.notice()).toBeUndefined()
+    expect(reopened.close).not.toHaveBeenCalled()
+    expect(api.success).not.toHaveBeenCalled()
+    expect(api.warning).toHaveBeenCalledWith(expect.stringContaining('本次内容未提交'))
+    expect(reopened.submitButton()!.disabled).toBe(true)
+  })
   it.each(['刷新', '同人重登'])(tag + ' 部分金额失联后%s保留原键，变更账户或分配不重录', async transition => {
     const a = await start(mode, type)
     const key = call(0).key

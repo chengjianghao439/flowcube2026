@@ -29,6 +29,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { reviewBody } = require('./helpers/stockInitReview')
 const path = require('node:path')
 const bcrypt = require(path.resolve(__dirname, '../backend/node_modules/bcryptjs'))
 const {
@@ -152,6 +153,8 @@ async function run() {
     assert.ok(adminToken, '管理员登录失败')
     const [[adminRow]] = await pool.query("SELECT id FROM sys_users WHERE username = 'smoke_admin' LIMIT 1")
     const adminId = Number(adminRow.id)
+    await require('./helpers/rolePermissionReview')({ pool, http, adminToken, randomRef })
+    log.pass('并发编辑角色权限只接受同一原始状态下的一份变更，岗位权限与历史项不混写')
 
     const purchaseMgr = await createPresetAccount(pool, http, { username: 'seg_purchase_mgr', realName: '采购主管', roleCode: 'preset_purchase_manager' })
     const salesUser = await createPresetAccount(pool, http, { username: 'seg_sales', realName: '销售员', roleCode: 'sales' })
@@ -586,6 +589,29 @@ async function run() {
         assert.equal(stale.status, 409, '旧页面或无版本核实不能覆盖已复扫标签')
         assert.equal(stale.data.code, expectedFormalVersion?.trim() ? 'FORMAL_SCANS_CHANGED' : 'FORMAL_VERSION_REQUIRED')
       }
+      // 对支持原键恢复的客户端，过期保存必须留下可复查的拒绝依据。
+      const checkResult = (actor, device, key, action) => http.get('/api/system/request-status/' + key + '?action=' + action,
+        { token: actor.token, headers: device.headers() })
+      const staleKey = randomRef('init-stale-key')
+      const verifyAction = 'stock_init.verify.' + itemId
+      const staleRequest = { ...staleBody, receiptVersion: 1, expectedFormalVersion: original.formalVersion }
+      const staleSave = await save(other, otherPda, staleRequest, staleKey)
+      assert.equal(staleSave.data.code, 'FORMAL_SCANS_CHANGED')
+      for (const query of [verifyAction, 'stock_init.verify', 'stock_init']) {
+        const receipt = await checkResult(other, otherPda, staleKey, query)
+        assert.equal(receipt.status, 200)
+        assert.equal(receipt.data.data.status, 'failed', '旧版实盘拒绝后应能核对原键')
+        assert.equal(receipt.data.data.data, null)
+        assert.equal(receipt.data.data.resourceType, 'stock_init_item')
+        assert.equal(receipt.data.data.resourceId, itemId)
+        assert.match(receipt.data.data.stockInitFailureFingerprint, /^[a-f0-9]{16}$/)
+      }
+      const anotherUser = await checkResult(warehouseOp, warehousePda, staleKey, verifyAction)
+      assert.equal(anotherUser.data.data.status, 'not_found')
+      assert.equal(anotherUser.data.data.stockInitReceiptVersion, 1)
+      assert.equal(anotherUser.data.data.stockInitFailureFingerprint, undefined)
+      const withCurrent = await save(other, otherPda, { ...staleRequest, expectedFormalVersion: confirmed.formalVersion }, staleKey)
+      assert.equal(withCurrent.status, 409, '同键已拒绝不能改用新依据重新执行')
       assert.ok(original.formalVersion)
       assert.notEqual(beforeConfirm.formalVersion, original.formalVersion)
       assert.notEqual(confirmed.formalVersion, beforeConfirm.formalVersion)
@@ -637,7 +663,7 @@ async function run() {
       const reqApp = await http.post(`/api/import/stock-batches/${batchId}/request-approval`, {
         token: warehouseOp.token,
         headers: warehousePda.headers(),
-        json: {},
+        json: await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()),
       })
       assert.ok(reqApp.ok && Number(reqApp.data.data.status) === 5)
 
@@ -651,18 +677,39 @@ async function run() {
       // 3.6 ERP 确认通过（5→6），此时库存尚未改动（boxB 仍是 ACTIVE qty=4）
       const erpApp = await http.post(`/api/import/stock-batches/${batchId}/approve`, {
         token: adminToken,
-        json: {},
+        json: await reviewBody(http, adminToken, batchId),
       })
       assert.ok(erpApp.ok && Number(erpApp.data.data.status) === 6)
       const [[boxBBeforeComplete]] = await pool.query('SELECT status, remaining_qty FROM inventory_containers WHERE id = ?', [boxB.id])
       assert.equal(Number(boxBBeforeComplete.status), 1)
       assert.equal(Number(boxBBeforeComplete.remaining_qty), 4)
 
+      const lostPostKey = randomRef('init-old-approval')
+      const postAction = 'stock_init.complete.' + batchId
+      const stalePost = await http.post(batchUrl + '/complete', {
+        token: warehouseOp.token, headers: warehousePda.headers({ 'X-Request-Key': lostPostKey }),
+        json: { receiptVersion: 1, expectedReviewVersion: '0'.repeat(64) },
+      })
+      assert.equal(stalePost.data.code, 'STOCK_INIT_REVIEW_CHANGED')
+      const declined = await checkResult(warehouseOp, warehousePda, lostPostKey, postAction)
+      assert.equal(declined.data.data.status, 'failed', '落账版本冲突应能复查原键')
+      assert.equal(declined.data.data.resourceType, 'stock_init_batch')
+      assert.equal(declined.data.data.resourceId, batchId)
+      assert.equal(declined.data.data.data, null)
+      assert.match(declined.data.data.stockInitFailureFingerprint, /^[a-f0-9]{16}$/)
+      const blockedPost = await http.post(batchUrl + '/complete', {
+        token: warehouseOp.token, headers: warehousePda.headers({ 'X-Request-Key': lostPostKey }),
+        json: { ...await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()), receiptVersion: 1 },
+      })
+      assert.equal(blockedPost.status, 409)
+      const [[stillActive]] = await pool.query('SELECT status, remaining_qty FROM inventory_containers WHERE id = ?', [boxB.id])
+      assert.deepEqual(stillActive, boxBBeforeComplete)
+
       // 3.7 PDA 执行最终落账（6→3）：boxB 清零 EMPTY(2)，boxA 保持 6，总库存 = 6
       const compRes = await http.post(`/api/import/stock-batches/${batchId}/complete`, {
         token: warehouseOp.token,
         headers: warehousePda.headers({ 'X-Request-Key': randomRef('init-comp') }),
-        json: {},
+        json: { ...await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()), receiptVersion: 1 },
       })
       assert.ok(compRes.ok && Number(compRes.data.data.status) === 3, `期初落账失败: ${JSON.stringify(compRes.data)}`)
       const [[boxBAfter]] = await pool.query('SELECT status, remaining_qty FROM inventory_containers WHERE id = ?', [boxB.id])
@@ -832,7 +879,7 @@ async function run() {
       const reqApp = await http.post(`/api/import/stock-batches/${batchId}/request-approval`, {
         token: warehouseOp.token,
         headers: warehousePda.headers(),
-        json: {},
+        json: await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()),
       })
       assert.ok(reqApp.ok && Number(reqApp.data.data.status) === 5)
 
@@ -882,7 +929,7 @@ async function run() {
       assert.ok((pendingWith5.data.data || []).some(b => Number(b.id) === batchId && Number(b.status) === 5), '待审批(status=5)期初批应对 PDA 只读可见')
 
       // 5.4 ERP 批准 (5→6)
-      const erpApp = await http.post(`/api/import/stock-batches/${batchId}/approve`, { token: adminToken, json: {} })
+      const erpApp = await http.post(`/api/import/stock-batches/${batchId}/approve`, { token: adminToken, json: await reviewBody(http, adminToken, batchId) })
       assert.ok(erpApp.ok && Number(erpApp.data.data.status) === 6)
 
       // 5.5 批准后通过 PDA 拆箱制造 box1 漂移（6→5 + 1新箱），导致 complete 返回 409 STOCK_INIT_SNAPSHOT_CHANGED
@@ -896,7 +943,7 @@ async function run() {
       const blockedComp = await http.post(`/api/import/stock-batches/${batchId}/complete`, {
         token: warehouseOp.token,
         headers: warehousePda.headers({ 'X-Request-Key': randomRef('init-drift-comp') }),
-        json: {},
+        json: await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()),
       })
       assert.equal(blockedComp.status, 409)
       assert.equal(blockedComp.data?.code, 'STOCK_INIT_SNAPSHOT_CHANGED')
@@ -904,7 +951,7 @@ async function run() {
       // 5.6 ERP 撤回批准 (6→2)，保留既有扫码记录、暴露 driftedBoxes，并将漂移明细回退为 status=1（未重核不可直接再提审）
       const revokeRes = await http.post(`/api/import/stock-batches/${batchId}/revoke-approval`, {
         token: adminToken,
-        json: { reason: '批准后发生拆箱漂移，退回重核' },
+        json: { ...await reviewBody(http, adminToken, batchId), reason: '批准后发生拆箱漂移，退回重核' },
       })
       assert.ok(revokeRes.ok && Number(revokeRes.data.data.status) === 2, `撤回批准失败: ${JSON.stringify(revokeRes.data)}`)
       const afterRevokeDet = await http.get(`/api/import/stock-batches/${batchId}`, {
@@ -920,7 +967,7 @@ async function run() {
       const prematureReq = await http.post(`/api/import/stock-batches/${batchId}/request-approval`, {
         token: warehouseOp.token,
         headers: warehousePda.headers(),
-        json: {},
+        json: await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()),
       })
       assert.ok(prematureReq.status === 400 || prematureReq.status === 409, `未重核不得直接再提审，实得 ${prematureReq.status}`)
 
@@ -978,7 +1025,7 @@ async function run() {
       })
       assert.ok(reVerify.ok, `重核失败: ${JSON.stringify(reVerify.data)}`)
 
-      const reReq = await http.post(`/api/import/stock-batches/${batchId}/request-approval`, { token: warehouseOp.token, headers: warehousePda.headers(), json: {} })
+      const reReq = await http.post(`/api/import/stock-batches/${batchId}/request-approval`, { token: warehouseOp.token, headers: warehousePda.headers(), json: await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()) })
       assert.ok(reReq.ok && Number(reReq.data.data.status) === 5)
 
       // 5.8 审批期间发生再次漂移（拆 box2），ERP 批准 (5→6) 必须拦截返回 409 STOCK_INIT_REVERIFY_REQUIRED
@@ -988,14 +1035,14 @@ async function run() {
         json: { qty: 1 },
       })
       assert.ok(midDriftSplit.ok, `审批期制造漂移失败: ${JSON.stringify(midDriftSplit.data)}`)
-      const blockedApprove = await http.post(`/api/import/stock-batches/${batchId}/approve`, { token: adminToken, json: {} })
+      const blockedApprove = await http.post(`/api/import/stock-batches/${batchId}/approve`, { token: adminToken, json: await reviewBody(http, adminToken, batchId) })
       assert.equal(blockedApprove.status, 409, `审批期间发生库存漂移时 ERP 批准必须 409，实得 ${blockedApprove.status}`)
       assert.equal(blockedApprove.data?.code, 'STOCK_INIT_REVERIFY_REQUIRED')
 
       // ERP 驳回重核 (5→2) → PDA 确认拆箱新码后按最新箱集合重核 → 提审 → 批准 → 落账成功
       const rejMid = await http.post(`/api/import/stock-batches/${batchId}/reject`, {
         token: adminToken,
-        json: { reason: '审批期间箱数变动，请重核' },
+        json: { ...await reviewBody(http, adminToken, batchId), reason: '审批期间箱数变动，请重核' },
       })
       assert.ok(rejMid.ok && Number(rejMid.data.data.status) === 2)
       const pendingConfirmRes = await http.get('/api/inventory/containers/pending-confirm?page=1&pageSize=100', {
@@ -1028,13 +1075,13 @@ async function run() {
         },
       })
       assert.ok(finalVerify.ok, `最终重核失败: ${JSON.stringify(finalVerify.data)}`)
-      assert.ok((await http.post(`/api/import/stock-batches/${batchId}/request-approval`, { token: warehouseOp.token, headers: warehousePda.headers(), json: {} })).ok)
-      const reApp = await http.post(`/api/import/stock-batches/${batchId}/approve`, { token: adminToken, json: {} })
+      assert.ok((await http.post(`/api/import/stock-batches/${batchId}/request-approval`, { token: warehouseOp.token, headers: warehousePda.headers(), json: await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()) })).ok)
+      const reApp = await http.post(`/api/import/stock-batches/${batchId}/approve`, { token: adminToken, json: await reviewBody(http, adminToken, batchId) })
       assert.ok(reApp.ok)
       const reComp = await http.post(`/api/import/stock-batches/${batchId}/complete`, {
         token: warehouseOp.token,
         headers: warehousePda.headers({ 'X-Request-Key': randomRef('init-rev-comp2') }),
-        json: {},
+        json: await reviewBody(http, warehouseOp.token, batchId, warehousePda.headers()),
       })
       assert.ok(reComp.ok && Number(reComp.data.data.status) === 3, `重核后最终落账失败: ${JSON.stringify(reComp.data)}`)
     }

@@ -8,6 +8,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { TabPathContext } from '@/components/layout/TabPathContext'
+import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import type { SaleOrder } from '@/types/sale'
@@ -140,7 +141,7 @@ test('真实普通详情的部分实发4保留原需求10，补占走供需与�
   expect(document.querySelector('[role="dialog"][data-state="open"]')).toBeNull()
   expect(reservePanel()).not.toBeNull()
   expect(reservePanel()!.querySelector('input[type="number"]')).toBeNull()
-  await act(async () => panelButton('编辑').click()); await settleEditor()
+  await act(async () => panelButton('编辑占库').click()); await settleEditor()
   const quantity = reservePanel()!.querySelector<HTMLInputElement>('input[aria-label="示例商品占用库存数量"]')!
   expect(quantity.value).toBe('4')
   expect(quantity.step).toBe('1')
@@ -156,7 +157,7 @@ test('供需与交期编辑并取消保持未写事实，原需求不被打开�
   render()
   await act(async () => button('供需与交期').click()); await settleEditor()
   for (let i = 0; i < 2; i++) {
-    await act(async () => panelButton('编辑').click()); await settleEditor()
+    await act(async () => panelButton('编辑占库').click()); await settleEditor()
     expect(reservePanel()!.querySelector<HTMLInputElement>('input[aria-label="示例商品占用库存数量"]')!.value).toBe('4')
     await act(async () => panelButton('取消').click()); await settleEditor()
     expect(reservePanel()!.querySelector('input[type="number"]')).toBeNull()
@@ -175,6 +176,7 @@ test.each([4, 5] as const)('终态%s详情在供需与交期中无补占编辑�
   render()
   await act(async () => button('供需与交期').click()); await settleEditor()
   expect(panelButton('编辑')).toBeUndefined()
+  expect(panelButton('编辑占库')).toBeUndefined()
   expect(mocks.reserveSaleApi).not.toHaveBeenCalled()
 })
 
@@ -183,6 +185,7 @@ test('全部累计已占时供需页隐藏补占编辑，仍保留已占未派�
   render()
   await act(async () => button('供需与交期').click()); await settleEditor()
   expect(panelButton('编辑')).toBeUndefined()
+  expect(panelButton('编辑占库')).toBeUndefined()
   expect(panelButton('继续发货')).toBeTruthy()
 })
 
@@ -191,8 +194,9 @@ test('其他旧任务待取消/改单确认时隐藏供需补占编辑，正常�
   render()
   await act(async () => button('供需与交期').click()); await settleEditor()
   expect(panelButton('编辑')).toBeUndefined()
+  expect(panelButton('编辑占库')).toBeUndefined()
   await act(async () => { setOrder(continuationOrder({ tasks: [{ taskId: 99, taskNo: '原任务', status: 2, statusName: '拣货中', warehouseId: 1, warehouseName: '示例仓库' }] })); await new Promise(resolve => setTimeout(resolve, 5)) })
-  expect(panelButton('编辑')).toBeTruthy()
+  expect(panelButton('编辑占库')).toBeTruthy()
 })
 
 test('无占库权限的真实详情在供需与交期中不提供续补编辑入口', async () => {
@@ -200,4 +204,77 @@ test('无占库权限的真实详情在供需与交期中不提供续补编辑�
   render()
   await act(async () => button('供需与交期').click()); await settleEditor()
   expect(panelButton('编辑')).toBeUndefined()
+  expect(panelButton('编辑占库')).toBeUndefined()
+})
+
+const draftRegistered = () => useDirtyGuardStore.getState().isTabDirty('/sale/12')
+const quantityField = () => reservePanel()!.querySelector<HTMLInputElement>('input[type="number"]')!
+async function panelClick(action: HTMLButtonElement) {
+  expect(action?.disabled).toBe(false)
+  await act(async () => action.click())
+  await settleEditor()
+}
+async function fillDraft() {
+  render()
+  await panelClick(button('供需与交期'))
+  await panelClick(panelButton('编辑占库'))
+  expect(draftRegistered()).toBe(false)
+  await panelClick(panelButton('一键全占'))
+  expect(quantityField().value).toBe('10')
+}
+const dialogAction = (text: string) => [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')]
+  .find(el => el.textContent?.trim() === text)!
+
+test('切到订单信息再返回保留占库草稿，保存仅提交差量且解除离开保护', async () => {
+  await fillDraft()
+  await panelClick(button('订单信息'))
+  await panelClick(button('供需与交期'))
+  expect(quantityField().value).toBe('10')
+  expect(draftRegistered()).toBe(true)
+  expect(mocks.reserveSaleApi).not.toHaveBeenCalled()
+  await panelClick(panelButton('保存'))
+  await vi.waitFor(() => expect(draftRegistered()).toBe(false))
+  expect(mocks.reserveSaleApi).toHaveBeenCalledOnce()
+  expect(mocks.reserveSaleApi.mock.calls[0][1]).toEqual([{ id: 9, warehouseId: 1, warehouseName: '示例仓库', qty: 6 }])
+})
+
+test('从其他详情页签可回到未保存的占库并核对同事修改，不能覆盖当前占用', async () => {
+  await fillDraft()
+  await panelClick(button('订单信息'))
+  expect(draftRegistered()).toBe(true)
+  const updated = { ...preview, items: [{ ...preview.items[0], reservedQty: 8, remainToReserve: 2 }] }
+  mocks.getSaleReservePreviewApi.mockResolvedValue(updated)
+  await act(async () => { client.setQueryData(['sale-reserve-preview', 12], updated) })
+  await panelClick(button('返回占库'))
+  expect(quantityField().value).toBe('10')
+  expect(panelButton('保存').disabled).toBe(true)
+  await panelClick(panelButton('核对最新占用'))
+  expect(quantityField().value).toBe('8')
+  expect(draftRegistered()).toBe(false)
+  expect(mocks.reserveSaleApi).not.toHaveBeenCalled()
+})
+
+test('编辑订单与占库入口明确分开，取消后继续编辑或明确放弃，仅放弃后解除整单编辑锁', async () => {
+  const order = continuationOrder({ status: 1, shippedTotalQty: 0 })
+  order.items = order.items!.map(item => ({ ...item, dispatchedQty: 0, shippedQty: 0, reservedQty: 0 }))
+  setOrder(order)
+  mocks.getSaleReservePreviewApi.mockResolvedValue({ ...preview, items: [{ ...preview.items[0], reservedQty: 0, remainToReserve: 10 }] })
+  render()
+  await panelClick(button('供需与交期'))
+  expect(button('编辑订单')?.disabled).toBe(false)
+  await panelClick(panelButton('编辑占库'))
+  await panelClick(panelButton('一键全占'))
+  expect(button('编辑订单').disabled).toBe(true)
+  expect(draftRegistered()).toBe(true)
+  await panelClick(panelButton('取消'))
+  await panelClick(dialogAction('继续编辑'))
+  expect(quantityField().value).toBe('6')
+  expect(draftRegistered()).toBe(true)
+  await panelClick(panelButton('取消'))
+  await panelClick(dialogAction('放弃占库修改'))
+  expect(quantityField()).toBeNull()
+  expect(draftRegistered()).toBe(false)
+  expect(button('编辑订单').disabled).toBe(false)
+  expect(mocks.reserveSaleApi).not.toHaveBeenCalled()
+  expect(mocks.updateSaleApi).not.toHaveBeenCalled()
 })
