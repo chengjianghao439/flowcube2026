@@ -225,7 +225,7 @@ export function useNewBarcodeConfirm({
         return 'rejected'
       }
       if (location && (res.locationId !== location.id || res.locationCode !== location.code)) {
-        setNotice({ tone: 'err', text: '回执库位与核对目标不同，请查验实物位置和在库记录。' })
+        setNotice({ tone: 'err', text: '系统记录的库位与核对目标不同，请查验实物位置和在库记录。' })
         return 'rejected'
       }
       if (res.alreadyConfirmed && !restrictToLoadedItems) {

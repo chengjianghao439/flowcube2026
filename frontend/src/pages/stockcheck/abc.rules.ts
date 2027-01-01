@@ -111,7 +111,7 @@ export function useCycleRules(warehouseId: number, canManage: boolean, active: b
             && saved.enabled === change.enabled && saved.isOverride === (target > 0)
         }))
       if ((response?.warehouseId != null && response.warehouseId !== target) || !applied) {
-        throw Object.assign(new Error('保存回执不完整，请核对最新规则'), { code: 'CYCLE_RULES_CHANGED' })
+        throw Object.assign(new Error('保存结果不完整，请核对最新规则'), { code: 'CYCLE_RULES_CHANGED' })
       }
       if (response?.rules) return { ...response, warehouseId: target }
       // 兼容无版本、只确认成功的旧接口，随后重新读取服务器结果。

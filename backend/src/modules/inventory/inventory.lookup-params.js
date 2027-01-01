@@ -9,7 +9,7 @@ function containerPage(query) {
   const page = queryId(query, 'page', '页码') ?? 1
   const pageSize = queryId(query, 'pageSize', '每页条码数') ?? MAX_CONTAINERS
   if (pageSize > MAX_CONTAINERS || !Number.isSafeInteger(page * pageSize)) {
-    throw new AppError('容器明细分页超出范围', 400, 'INVALID_FILTER')
+    throw new AppError('库存条码明细分页超出范围', 400, 'INVALID_FILTER')
   }
   return { page, pageSize }
 }

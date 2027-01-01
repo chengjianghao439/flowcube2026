@@ -153,7 +153,7 @@ test('同帧翻页只请求一次，清除后旧回包不能覆盖新查询', as
   await scan('R000008')
   await act(async () => { const next = button('下一页'); next.click(); next.click() })
   expect(h.get).toHaveBeenCalledTimes(2)
-  expect(host.textContent).toContain('正在读取第 2 页')
+  expect(host.textContent).toContain('正在加载第 2 页')
   await click('清除结果')
   expect(h.get.mock.calls[1][1].signal.aborted).toBe(true)
   await scan('P000021')

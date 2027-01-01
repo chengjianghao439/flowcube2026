@@ -512,7 +512,7 @@ function SessionUserMenu({ owner }: { owner: OperatorReadScope }) {
                 <p role="status" className="px-4 py-3 text-sm text-muted-foreground">等待网络恢复后重新读取个人资料。</p>
               )}
               {profile.fetchStatus === 'fetching' && !profileEditing && (
-                <p role="status" className="px-4 py-3 text-sm text-muted-foreground">正在读取个人资料…</p>
+                <p role="status" className="px-4 py-3 text-sm text-muted-foreground">正在加载个人资料…</p>
               )}
               {myInfoError && (
                 <QueryErrorState

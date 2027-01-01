@@ -162,22 +162,37 @@ async function refreshSettlement(conn, statementId, { currentRead = false, exact
 }
 
 /** 某往来方在期间内、尚未进过任何对账单的月结账款 */
-async function listCandidates({ type, partyName, startDate, endDate }) {
-  if (!partyName) throw new AppError('请先选择往来方', 400)
+async function listCandidates({ type, partyName, partyId = null, startDate, endDate }, conn = pool) {
+  const side = Number(type)
+  if (![1, 2].includes(side) || (partyId != null && (!/^[1-9]\d*$/.test(String(partyId)) || !Number.isSafeInteger(Number(partyId))))) {
+    throw new AppError('请核对往来方向与单位编号', 400)
+  }
+  if (partyId == null) {
+    if (!partyName) throw new AppError('请先选择往来方', 400)
+    const [matches] = await conn.query(
+      'SELECT DISTINCT party_id FROM party_identity_names WHERE type=? AND BINARY party_name=BINARY ? AND party_id IS NOT NULL LIMIT 2',
+      [side, partyName],
+    )
+    if (matches.length > 1) throw new AppError('同名往来单位不止一个，请选定单位编号后查询', 409, 'STATEMENT_PARTY_AMBIGUOUS')
+    partyId = matches[0]?.party_id ?? null
+  }
+  const owner = 'COALESCE(pr.party_id, CASE WHEN pr.type=2 THEN so.customer_id ELSE po.supplier_id END)'
   const conds = [
     'pr.type = ?',
-    'pr.party_name = ?',
+    partyId == null ? `${owner} IS NULL AND BINARY pr.party_name=BINARY ?` : `${owner}=?`,
     'pr.settlement_type = ?',
     'pr.status <> 3',
     'pr.balance > 0',
     'i.id IS NULL',
   ]
-  const params = [Number(type), partyName, SETTLEMENT_TYPE.MONTHLY]
+  const params = [side, partyId == null ? partyName : Number(partyId), SETTLEMENT_TYPE.MONTHLY]
   if (startDate) { conds.push('pr.created_at >= ?'); params.push(`${startDate} 00:00:00`) }
   if (endDate) { conds.push('pr.created_at < DATE_ADD(?, INTERVAL 1 DAY)'); params.push(endDate) }
-  const [rows] = await pool.query(
-    `SELECT pr.id, pr.order_no, pr.total_amount, pr.paid_amount, pr.balance, pr.status, pr.due_date, pr.created_at
+  const [rows] = await conn.query(
+    `SELECT pr.id, pr.party_name, ${owner} AS party_id, pr.order_no, pr.total_amount, pr.paid_amount, pr.balance, pr.status, pr.due_date, pr.created_at
        FROM payment_records pr
+       LEFT JOIN sale_orders so ON pr.type=2 AND so.id=pr.order_id
+       LEFT JOIN purchase_orders po ON pr.type=1 AND po.id=pr.order_id
        LEFT JOIN reconciliation_statement_items i ON i.record_id = pr.id
       WHERE ${conds.join(' AND ')}
       ORDER BY pr.created_at ASC`,
@@ -185,6 +200,8 @@ async function listCandidates({ type, partyName, startDate, endDate }) {
   )
   return rows.map(r => ({
     id: Number(r.id),
+    partyId: r.party_id == null ? null : Number(r.party_id),
+    partyName: r.party_name,
     orderNo: r.order_no,
     totalAmount: Number(r.total_amount),
     paidAmount: Number(r.paid_amount),
@@ -229,7 +246,14 @@ async function create({ type, partyId = null, partyName, periodStart, periodEnd,
       if (!rec) throw new AppError(`账款 ${recordId} 不存在`, 404)
       if (Number(rec.type) !== Number(type)) throw new AppError(`${rec.order_no} 与本对账单类型不符`, 400)
       if (rec.party_name !== partyName) {
-        throw new AppError(`${rec.order_no} 属于「${rec.party_name}」，与本单往来方不一致`, 400)
+        // 跨改名前后的快照必须再次核实锁内归属与档案名称，不能因同名扩大可选范围。
+        const { recordParties } = require('./party-identity')
+        const [owner] = await recordParties(conn, [rec.id], type)
+        const table = Number(type) === 2 ? 'sale_customers' : 'supply_suppliers'
+        const [[party]] = resolvedPartyId && owner === resolvedPartyId
+          ? await conn.query(`SELECT name FROM ${table} WHERE id=? AND deleted_at IS NULL FOR SHARE`, [owner])
+          : [[]]
+        if (!party || party.name !== partyName) throw new AppError(`${rec.order_no} 属于「${rec.party_name}」，与本单往来方不一致`, 400)
       }
       if (Number(rec.settlement_type) !== SETTLEMENT_TYPE.MONTHLY) {
         throw new AppError(`${rec.order_no} 不是月结账款，请在账款页逐笔处理`, 400)

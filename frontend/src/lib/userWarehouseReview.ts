@@ -32,7 +32,7 @@ export interface ScopeDraft {
 const validId = (id: number) => Number.isSafeInteger(id) && id > 0 && id <= 2147483647
 
 export function parseWarehouseReview(data: unknown, id: number): WarehouseReview {
-  if (Array.isArray(data)) throw Error('服务端未提供原仓库范围版本，请更新服务端后重新打开。')
+  if (Array.isArray(data)) throw Error('缺少原仓库范围版本，请更新系统后重新打开。')
   const record = data as WarehouseReview
   if (record?.userId !== id || typeof record.reviewVersion !== 'string' || !/^[0-9a-f]{64}$/.test(record.reviewVersion)
     || typeof record.isAdmin !== 'boolean' || typeof record.canGrantAll !== 'boolean'

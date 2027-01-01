@@ -114,6 +114,20 @@ describe('useAssistantSession 切账套隔离旧确认卡（d8ee3a8 P2）', () =
     proposals: [makeProposal({ id: 'card-' + id, sessionId: id })],
   })
 
+  it('17 前翻按消息序号合并历史，保留未决卡', async () => {
+    const state = await mountSession()
+    const page = {mode:'replace', prefix:'abc', afterSeq:3, firstSeq:2, hasEarlier:true}
+    const data = detail('A')
+    const row = (seq: number) => ({id:seq, seq, role:'user',content:String(seq)})
+    getAssistantSessionDetailApiMock.mockResolvedValueOnce({...data, messages:[row(2),row(3)], page})
+    await act(async () => { await state().openSession('A') })
+    getAssistantSessionDetailApiMock.mockResolvedValueOnce({...data,messages:[row(1)],page:{...page,mode:'prepend',firstSeq:1,hasEarlier:false}})
+    await act(async () => { await state().loadEarlier() })
+    expect(state().messages.map(m => m.seq)).toEqual([1,2,3])
+    expect(state().proposals[0].id).toBe('card-A')
+    expect(state().hasEarlier).toBe(false)
+  })
+
   it('慢返回的旧会话详情不能覆盖新会话或新建对话', async () => {
     const state = await mountSession()
     for (const reset of [false, true]) {

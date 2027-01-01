@@ -204,7 +204,7 @@ export function useStockcheckCreate(requestKey: { current: string }, warehouses:
         && result.resourceType == null && result.resourceId == null && marker?.state === 'reserved'
       if (missing && retry) return send(r, await reserveTerminalSlot(terminalKey(r), r, true), false)
       const safe = missing && withinRetryWindow(r) && permitted(true)
-      const message = safe ? '尚未查到回执。已核对任务列表后，可按原内容重试。'
+      const message = safe ? '尚未查到提交结果。请先核对任务列表，再按原内容重试。'
         : result?.status === 'pending' ? '服务器正在处理，请稍后再查。' : '尚不能确认结果，请核对任务列表或联系管理员，暂勿再次下发。'
       setProbe({ record: identity(r), epoch: owner.epoch, retry: safe, message })
       return null

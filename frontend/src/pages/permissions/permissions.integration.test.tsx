@@ -40,6 +40,7 @@ beforeEach(() => {
   login()
   data = initial
   vi.spyOn(payloadClient, 'get').mockImplementation(async url => url === '/roles' ? roles : data)
+  vi.spyOn(payloadClient, 'post').mockResolvedValue({ items: [] })
   vi.spyOn(payloadClient, 'put').mockResolvedValue(null)
   host = document.createElement('div')
   document.body.append(host)
@@ -64,6 +65,7 @@ test('旧服务权限数组仅供查看，不让无版本的客户端整组写�
   expect(host.textContent).toContain('查看库存')
   expect(button('编辑').disabled).toBe(true)
   expect(host.textContent).toContain('仅可查看')
+  expect(payloadClient.post).not.toHaveBeenCalled()
   expect(save()).not.toHaveBeenCalled()
 })
 
@@ -75,6 +77,7 @@ test.each([
   await draw()
   expect(button('编辑').disabled).toBe(true)
   expect(host.textContent).toContain('角色权限数据不完整')
+  expect(payloadClient.post).not.toHaveBeenCalled()
   expect(save()).not.toHaveBeenCalled()
 })
 
@@ -95,6 +98,7 @@ test('先保存者已变更权限时保留草稿，显示双方差异，取消�
   expect(button('查看账款').getAttribute('aria-pressed')).toBe('true')
   expect(button('查看商品').getAttribute('aria-pressed')).toBe('false')
   const alert = host.querySelector('[role=alert]')!
+  expect(host.querySelector('[data-testid=xiaoman-permission-preview]')).toBeNull()
   expect(alert.textContent).toContain('查看商品')
   expect(alert.textContent).toContain('查看账款')
   expect(notice.success).not.toHaveBeenCalled()
@@ -200,5 +204,33 @@ test('管理员角色使用自动全权，普通查看人员无法编辑权限',
   })
   await waitForPage()
   expect(button('编辑')).toBeUndefined()
+  expect(save()).not.toHaveBeenCalled()
+})
+
+test.each(['重登', '切换服务器', '撤权再授权'])('%s 后重新核对相同权限，不沿用之前的小满预览', async reason => {
+  data = { ...initial, permissions: ['assistant.use', 'inventory.view'] }
+  const item = { name: 'inventory.inspect', label: '按仓核对', description: '查看本仓库存', missingPermissions: [] }
+  const post = vi.mocked(payloadClient.post)
+  post.mockResolvedValueOnce({ items: [{ ...item, allowed: true }] })
+  post.mockResolvedValueOnce({ items: [{ ...item, allowed: false }] })
+  await draw()
+  await vi.waitFor(async () => { await settle(); expect(host.textContent).toContain('已开通 1/1') })
+  await act(async () => {
+    if (reason === '重登') login()
+    else if (reason === '切换服务器') setApiClientBaseURL('/new/api')
+    else {
+      const user = useAuthStore.getState().user!
+      useAuthStore.setState({ user: { ...user, roleId: 9 } })
+      useAuthStore.setState({ user })
+    }
+  })
+  await waitForPage()
+  await settle()
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(post).toHaveBeenLastCalledWith('/roles/assistant-preview',
+    { permissions: ['assistant.use', 'inventory.view'], isSuper: false },
+    expect.objectContaining({ baseURL: getApiClientBaseURL(), signal: expect.anything(), _erpApiFallbackTried: true }))
+  expect(host.textContent).toContain('已开通 0/1')
+  expect(host.textContent).not.toContain('已开通 1/1')
   expect(save()).not.toHaveBeenCalled()
 })

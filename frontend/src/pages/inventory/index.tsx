@@ -484,7 +484,7 @@ export default function InventoryPage() {
                 {refreshingOverview && <p role="status" className="text-sm text-muted-foreground">正在刷新库存，明细为上次查询结果。</p>}
                 {/* 库存表格 */}
                 <div className="desktop-table desktop-inventory-table card-base overflow-hidden">
-                  <TableScrollArea showColumnControls className="overflow-x-auto" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
+                  <TableScrollArea className="overflow-x-auto" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
                     <ResizableTable columns={inventoryColumns} columnStorageKey="inventory-overview-v2" aria-rowcount={list.length + 1}>
                       {showOverviewRows && list.length >= VIRTUAL_TABLE_THRESHOLD ? <VirtualTableBody data={list} columns={inventoryColumns.length} getRowKey={inventoryRowKey} renderRow={renderInventoryRow} /> : <tbody>
                         {!showOverviewRows ? (

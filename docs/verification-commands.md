@@ -539,6 +539,8 @@ npm run test:permissions
 
 发布页面脚本回归由 `npm run test:browser-smoke` 执行。先用 `npm ci --prefix scripts/browser-smoke --ignore-scripts` 安装锁定依赖，再用 `npm --prefix scripts/browser-smoke run install:chromium` 安装匹配浏览器。测试使用真实 Chromium 和随机回环端口夹具，覆盖 ERP/PDA、受限权限、错页、对账重定向失败及进程退出。旧地址由共用路由注册提供，实际 HashRouter 保留查询参数的行为由前端路由测试覆盖。此套件在 Tests CI 的 `browser-smoke-runtime` 中使用本地合成数据。
 
+回环夹具收到访问记录并确认后才显示对应页面，导航变化后丢弃旧回执。这样即使验收脚本在末页断言后立即关闭浏览器，访问记录也已可核对。夹具拒收末页记录时，页面检查必须失败。原有逐路由断言、权限对照和超时保持不变。
+
 发布工具离线回归由 `npm run test:audit-tooling` 验证页面运行时、HTTPS 归档验证与回退，以及 main、PDA 和桌面 tag 的顺序。`npm run test:release-tooling` 覆盖下载流的 SHA256、404、损坏包和缺摘要。CI 浏览器夹具使用 `ubuntu-24.04`，与固定 Playwright 版本的 Noble 发布验收镜像一致。工作流语法可用 `actionlint -shellcheck=''` 核对。线上可用 `npm run release:verify -- --origin https://<生产域名>` 下载并校验两种安装包，每包最多 120 秒。
 
 

@@ -41,12 +41,13 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
   const active = useActiveWorkspaceTab()
   const partyLabel = type === 1 ? '供应商' : '客户'
   const recent30d = getRelativeDateRange(30)
+  const [partyId, setPartyId] = useState<number>()
   const [partyName, setPartyName] = useState('')
   const [finderOpen, setFinderOpen] = useState(false)
   const supplierRead = useFinderReadContext(canFindSupplier, open && active && finderOpen, PERMISSIONS.SUPPLIER_VIEW, 'statement-supplier')
   const [startDate, setStartDate] = useState(recent30d.startDate)
   const [endDate, setEndDate] = useState(recent30d.endDate)
-  const [applied, setApplied] = useState<{ partyName:string; startDate:string; endDate:string } | null>(null)
+  const [applied, setApplied] = useState<{ partyId?:number; partyName:string; startDate:string; endDate:string } | null>(null)
   const [picked, setPicked] = useState<Set<number>>(new Set())
   const [remark, setRemark] = useState('')
 
@@ -55,14 +56,14 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
   useEffect(() => {
     setFinderOpen(false)
     if (!open) return
-    setPartyName(''); setStartDate(recent30d.startDate); setEndDate(recent30d.endDate)
+    setPartyId(undefined); setPartyName(''); setStartDate(recent30d.startDate); setEndDate(recent30d.endDate)
     setApplied(null); setPicked(new Set()); setRemark('')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
   const { data: candidates, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['statement-candidates', type, applied],
-    queryFn: () => getStatementCandidatesApi({ type, partyName: applied!.partyName, startDate: applied!.startDate, endDate: applied!.endDate }),
+    queryFn: () => getStatementCandidatesApi({ type, ...(applied!.partyId && { partyId: applied!.partyId }), partyName: applied!.partyName, startDate: applied!.startDate, endDate: applied!.endDate }),
     enabled: active && open && !!applied,
   })
 
@@ -83,15 +84,16 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
     mutationFn: () => {
       if (!can(PERMISSIONS.PAYMENT_EXECUTE)) throw new Error('没有创建对账单权限')
       return createStatementApi({
-        type, partyName: applied!.partyName, periodStart: applied!.startDate, periodEnd: applied!.endDate,
+        type, ...(applied!.partyId && { partyId: applied!.partyId }), partyName: applied!.partyName, periodStart: applied!.startDate, periodEnd: applied!.endDate,
         recordIds: validPicked, remark: remark || undefined,
       })
     },
     onSuccess: (res) => { toast.success(`对账单 ${res.statementNo} 已生成`); onCreated() },
   })
 
-  function updatePartyName(name: string) {
-    if (name.trim() !== partyName.trim()) {
+  function updatePartyName(name: string, id?: number) {
+    setPartyId(id)
+    if (name.trim() !== partyName.trim() || partyId !== id) {
       setApplied(null)
       setPicked(new Set())
     }
@@ -126,6 +128,8 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
             <div className="flex items-center gap-2">
               <Input id={partyInputId} className="min-w-0 flex-1" aria-describedby={`${partyInputId}-hint`} value={partyName}
                 onChange={e => updatePartyName(e.target.value)} placeholder={`输入${partyLabel}名称`} />
+              {!canFindSupplier && <Input type="number" min={1} aria-label={partyLabel + '编号'} className="w-28" value={partyId || ''}
+                placeholder="编号（选填）" onChange={e => updatePartyName(partyName, Number(e.target.value) || undefined)} />}
               {canFindSupplier && <Button type="button" variant="outline" onClick={() => setFinderOpen(true)}>选择供应商</Button>}
             </div>
             <p id={`${partyInputId}-hint`} className="text-helper">按账款记录上的完整名称匹配。重名时请逐笔核对单号。</p>
@@ -137,7 +141,7 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
           size="sm"
           className="w-32"
           disabled={!partyName.trim()}
-          onClick={() => { setPicked(new Set()); setApplied({ partyName: partyName.trim(), startDate, endDate }) }}
+          onClick={() => { setPicked(new Set()); setApplied({ partyId, partyName: partyName.trim(), startDate, endDate }) }}
         >
           查待对账账款
         </Button>
@@ -166,7 +170,10 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
                     return next
                   })}
                 />
-                <span className="text-doc-code flex-1">{it.orderNo}</span>
+                <span className="text-doc-code flex-1">{it.orderNo}
+                  {it.partyId === null && <span className="ml-2 text-warning-ink">历史归属待核</span>}
+                  {it.partyName && it.partyName !== applied?.partyName && <span className="ml-2 text-muted-foreground">原名 {it.partyName}</span>}
+                </span>
                 <span className="text-xs text-muted-foreground">
                   {it.dueDate ? `到期 ${formatDisplayDate(it.dueDate)}` : ''}
                 </span>
@@ -186,7 +193,7 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
     {canFindSupplier && open && active && finderOpen && <SupplierFinder open compact context={supplierRead}
       dialogId="statement-supplier-finder"
       onClose={() => { supplierRead?.cancel(); setFinderOpen(false) }}
-      onConfirm={supplier => { updatePartyName(supplier.name); setFinderOpen(false) }} />}
+      onConfirm={supplier => { updatePartyName(supplier.name, supplier.id); setFinderOpen(false) }} />}
     </>
   )
 }

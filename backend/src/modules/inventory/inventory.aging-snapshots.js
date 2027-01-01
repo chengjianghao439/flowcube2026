@@ -63,7 +63,7 @@ function createAgingSnapshots(options = {}) {
     if (snapshotId != null) return resume(query, owner)
     if (page !== 1) throw restart()
     if (building >= maxBuilders || (builders.get(userId) || 0) >= 2) {
-      throw new AppError('存放明细正在读取，请稍后重试', 503, 'INVENTORY_AGING_SNAPSHOT_BUSY')
+      throw new AppError('正在加载存放明细，请稍后重试', 503, 'INVENTORY_AGING_SNAPSHOT_BUSY')
     }
     building++
     builders.set(userId, (builders.get(userId) || 0) + 1)

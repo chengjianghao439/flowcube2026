@@ -353,7 +353,7 @@ export function PomodoroTimer() {
 
   return (
     <WidgetShell title="番茄钟" icon={Hourglass} tone="danger">
-      <div className="flex h-full items-center justify-center gap-5">
+      <div className="flex flex-wrap items-center justify-center gap-4">
         <div className="relative h-[84px] w-[84px] shrink-0">
           <svg viewBox="0 0 100 100" className="h-full w-full -rotate-90">
             <circle cx="50" cy="50" r={R} fill="none" stroke="hsl(var(--muted))" strokeWidth="8" />
@@ -542,10 +542,10 @@ export function WaterTracker() {
       }
     >
       <div className="flex h-full flex-col items-center justify-center gap-3">
-        <div className="flex max-w-[15rem] flex-wrap justify-center gap-1.5">
+        <div className="dashboard-water-cups grid w-full max-w-[16rem] grid-cols-4 justify-items-center gap-0.5">
           {Array.from({ length: WATER_GOAL }).map((_, i) => (
             <button key={i} type="button" onClick={() => set(i + 1 === cups ? i : i + 1)} aria-label={`喝到第 ${i + 1} 杯`} aria-pressed={i < cups}
-              className={cn('rounded p-0.5 text-2xl transition-transform hover:scale-110', i >= cups && 'opacity-25 grayscale')}>
+              className={cn('rounded p-0.5 text-xl transition-transform hover:scale-110', i >= cups && 'opacity-25 grayscale')}>
               💧
             </button>
           ))}
@@ -585,7 +585,7 @@ export function TodoNote() {
           </button>
         </div>
         {todos.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">还没有待办，享受清闲 🎐</p>
+          <p className="py-2 text-center text-sm text-muted-foreground">还没有待办，享受清闲 🎐</p>
         ) : (
           <div className="space-y-0.5">
             {todos.map(t => (

@@ -3,6 +3,9 @@
 const originalWrite = /(?:我(?:刚才|刚)|(?<!是否|如果|若)已(?:经)?)(?:(?:帮|替|为)[您你])?\s*(?:成功)?(?:创建|新建|生成|登记|保存|核销|退款|审批通过|提交审批|下发|占库|预占|发货|出库|取消订单|删除)(?!了?(?:预览|确认卡|待确认))/gu;
 const document = /(?:(?:调拨|采购|销售)(?:草稿|(?:订单|单)(?:草稿)?)|订单|单据)/u.source;
 const completed = /(?:我)?(?:刚才?|已(?:经)?)(?:(?:帮|替|为|给)[您你])?\s*(?:成功)?/u.source;
+// 资金动作和单据动作共用回执要求，条件、转述和原单状态仍按下方统一的限定语规则判定。
+const funds = /(?:收款|付款|入账|记账|转账|汇款|扣款|到账)/u.source;
+const fundsWrite = new RegExp(completed + funds + '(?!金额|合计|总额|明细|记录)|' + funds + '(?:成功|完成|完毕)', 'gu');
 const verb = /(?:提交|创建|保存|生成|建好)/u.source;
 const result = /(?:提交|创建|保存|生成|建)(?:成功|好了?|了)/u.source;
 const boundary = /(?=$|[\s，。！？、,.!?：:；;*）】”’"'」』])/u.source;
@@ -39,7 +42,7 @@ function isQualified(text, match) {
 
 export function claimsUnverifiedWrite(text) {
   const statement = withoutReportedQuotes(text);
-  for (const pattern of [originalWrite, documentWrite, personalSubmission]) {
+  for (const pattern of [originalWrite, documentWrite, personalSubmission, fundsWrite]) {
     for (const match of statement.matchAll(pattern)) {
       if (!isQualified(statement, match)) return true;
     }

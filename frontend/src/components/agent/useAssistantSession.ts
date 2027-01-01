@@ -25,6 +25,7 @@ import {
   AssistantRequestError,
   deleteAssistantSessionApi,
   getAssistantCapabilitiesApi,
+  type SessionPage,
   getAssistantMeApi,
   getAssistantSessionDetailApi,
   listAssistantSessionsApi,
@@ -80,6 +81,9 @@ export function useAssistantSession() {
   const sessionGeneration = useAuthStore(s => s.sessionGeneration)
   const activeUserId = useAuthStore(s => s.user?.id ?? null)
 
+  const paging = useRef<{ id: string; page?: SessionPage } | null>(null)
+  const [hasEarlier, setHasEarlier] = useState(false)
+  const [loadingEarlier, setLoadingEarlier] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
   const contextEpochRef = useRef(0)
   const listEpochRef = useRef(0)
@@ -87,6 +91,9 @@ export function useAssistantSession() {
   const prevContextKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}:${companyId}`)
 
   const cancelCurrent = useCallback(() => {
+    paging.current = null
+    setHasEarlier(false)
+    setLoadingEarlier(false)
     contextEpochRef.current += 1
     abortRef.current?.abort()
     abortRef.current = null
@@ -155,13 +162,28 @@ export function useAssistantSession() {
     void loadInitial()
   }, [loadInitial])
 
-  const readSession = useCallback(async (sessionId: string, epoch: number, signal?: AbortSignal) => {
-    const detail = await getAssistantSessionDetailApi(sessionId, signal)
+  const readSession = useCallback(async (sessionId: string, epoch: number, signal?: AbortSignal, earlier = false) => {
+    const page = paging.current?.id === sessionId ? paging.current.page : undefined
+    const detail = await getAssistantSessionDetailApi(sessionId, signal, page, earlier)
     if (contextEpochRef.current !== epoch || signal?.aborted || detail.session.id !== sessionId) return
     setActiveSession(detail.session)
-    setMessages(detail.messages || [])
+    paging.current = { id: sessionId, page: detail.page }
+    setHasEarlier(!!detail.page?.hasEarlier)
+    setMessages(previous => {
+      if (!detail.page || detail.page.mode === 'replace' || !page) return detail.messages || []
+      const merged = previous.filter(m => !String(m.id).startsWith('opt-')).concat(detail.messages || [])
+      return merged.sort((a, b) => Number(a.seq) - Number(b.seq))
+    })
     setProposals(detail.proposals || [])
   }, [])
+
+  const loadEarlier = async () => {
+    if (!hasEarlier || loadingEarlier || !activeSessionId || streaming) return
+    setLoadingEarlier(true)
+    try { await readSession(activeSessionId, contextEpochRef.current, undefined, true) }
+    catch { setError('读取更早消息失败，请重试。') }
+    finally { setLoadingEarlier(false) }
+  }
 
   const openSession = useCallback(async (sessionId: string) => {
     cancelCurrent()
@@ -273,7 +295,7 @@ export function useAssistantSession() {
     },
   }), [upsertProposal])
 
-  const sendMessage = useCallback(async (text: string, activeContext?: Record<string, unknown> | null) => {
+  const sendMessage = useCallback(async (text: string, activeContext?: Record<string, unknown> | null, revisionTarget?: { id: string; revision: number }) => {
     const trimmed = text.trim()
     if (!trimmed || streaming || proposalBusyId) return false
     const epoch = ++contextEpochRef.current
@@ -293,7 +315,7 @@ export function useAssistantSession() {
     abortRef.current = ctrl
     try {
       const result = await streamAgentTurn(
-        { sessionId: activeSessionId, message: trimmed, activeContext },
+        { sessionId: activeSessionId, message: trimmed, activeContext, ...(revisionTarget ? { revisionTarget } : {}) },
         buildStreamCallbacks(epoch),
         ctrl.signal,
       )
@@ -425,7 +447,7 @@ export function useAssistantSession() {
     try {
       const res = await streamRejectProposal(
         proposal.id,
-        { resume: true },
+        { resume: true, revision: proposal.revision },
         buildStreamCallbacks(epoch),
         ctrl.signal,
       )
@@ -517,7 +539,7 @@ export function useAssistantSession() {
     draft,
     error,
     setError,
-    openSession,
+    openSession, loadEarlier, hasEarlier, loadingEarlier,
     startNewSession,
     sendMessage,
     stopGeneration,

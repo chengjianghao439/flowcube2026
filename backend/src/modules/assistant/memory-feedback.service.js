@@ -20,13 +20,15 @@ const VALID_ISSUE_TYPES = new Set([
 ])
 const MAX_ACTIVE_MEMORIES_PER_USER = 50
 
+const { sharedText, sharedStructure } = require('./shared-text')
+
 function getPool() {
   return require('../../config/db').pool
 }
 
 /** 过滤口令、Token、手机号、邮箱，避免敏感凭据进入反馈或经验表 */
 function redactSensitiveText(raw, maxLen = 1000) {
-  const s = String(raw || '').trim()
+  const s = sharedText(raw).trim()
   if (!s) return ''
   if (/(?:password|passwd|口令|密码|api[_-]?key|secret|bearer\s+[a-z0-9._-]{10,}|sk-[a-z0-9]{12,})/i.test(s)) {
     return '[已过滤含疑似凭据或口令的文本]'
@@ -59,8 +61,8 @@ function formatMemoryRow(row, scopeWarehouseIds = null) {
     id: Number(row.id),
     memoryKey: row.memory_key,
     category: row.category,
-    content: row.content,
-    structuredValue: structured,
+    content: sharedText(row.content),
+    structuredValue: sharedStructure(structured, row.content),
     source: row.source,
     isActive: Number(row.is_active) === 1,
     outOfScope,
@@ -197,8 +199,8 @@ async function submitFeedback(operator, {
   }
   const cleanIssue = issueType && VALID_ISSUE_TYPES.has(issueType) ? issueType : (rating === 'down' ? 'other' : null)
   const safeQuery = redactSensitiveText(userQuery, 1000)
-  const safeReply = redactSensitiveText(assistantReplyExcerpt, 1000)
-  const safeNote = redactSensitiveText(correctionNote, 1000)
+  const safeReply = redactSensitiveText(sharedText(assistantReplyExcerpt, userQuery), 1000)
+  const safeNote = redactSensitiveText(sharedText(correctionNote, userQuery), 1000)
   const initialStatus = rating === 'up' ? 'adopted' : 'pending'
 
   const pool = getPool()
@@ -254,9 +256,9 @@ async function listFeedbackQueue({ status = 'pending', rating = 'down', limit = 
     taskId: r.task_id || null,
     rating: r.rating,
     issueType: r.issue_type || null,
-    userQuery: r.user_query || '',
-    assistantReplyExcerpt: r.assistant_reply_excerpt || '',
-    correctionNote: r.correction_note || '',
+    userQuery: sharedText(r.user_query),
+    assistantReplyExcerpt: sharedText(r.assistant_reply_excerpt, r.user_query),
+    correctionNote: sharedText(r.correction_note, r.user_query),
     status: r.status,
     reviewedByName: r.reviewed_by_name || null,
     reviewedAt: r.reviewed_at || null,
@@ -279,11 +281,11 @@ async function reviewFeedback(feedbackId, { action, lessonContent, triggerKeywor
 
     let createdRuleId = null
     if (action === 'adopt_global') {
-      const lesson = redactSensitiveText(lessonContent || fb.correction_note, 800)
+      const lesson = redactSensitiveText(sharedText(lessonContent || fb.correction_note, fb.user_query), 800)
       if (!lesson || lesson.startsWith('[已过滤')) {
         throw new AppError('请填写清晰的全局经验说明后再采纳', 400)
       }
-      const keywords = String(triggerKeywords || extractKeywordsFromText(`${fb.user_query} ${lesson}`)).slice(0, 300)
+      const keywords = sharedText(triggerKeywords || extractKeywordsFromText(`${fb.user_query} ${lesson}`)).slice(0, 300)
       const [r] = await conn.query(
         `INSERT INTO ai_experience_rules
            (scope, owner_user_id, scenario_tag, trigger_keywords, lesson_content, source_feedback_id, status, approved_by, approved_by_name)
@@ -323,8 +325,8 @@ async function listExperiences(userId, { includeGlobal = false } = {}) {
     scope: r.scope,
     ownerUserId: r.owner_user_id != null ? Number(r.owner_user_id) : null,
     scenarioTag: r.scenario_tag,
-    triggerKeywords: r.trigger_keywords || '',
-    lessonContent: r.lesson_content,
+    triggerKeywords: sharedText(r.trigger_keywords, r.lesson_content),
+    lessonContent: sharedText(r.lesson_content, r.trigger_keywords),
     sourceFeedbackId: r.source_feedback_id != null ? Number(r.source_feedback_id) : null,
     status: r.status,
     approvedByName: r.approved_by_name || null,
@@ -337,7 +339,7 @@ async function listExperiences(userId, { includeGlobal = false } = {}) {
 async function createGlobalExperience({ scenarioTag = 'general', triggerKeywords = '', lessonContent }, reviewer) {
   const lesson = redactSensitiveText(lessonContent, 800)
   if (!lesson || lesson.startsWith('[已过滤')) throw new AppError('请填写有效的经验规则说明', 400)
-  const keywords = String(triggerKeywords || extractKeywordsFromText(lesson)).slice(0, 300)
+  const keywords = sharedText(triggerKeywords || extractKeywordsFromText(lesson)).slice(0, 300)
   const [res] = await getPool().query(
     `INSERT INTO ai_experience_rules
        (scope, owner_user_id, scenario_tag, trigger_keywords, lesson_content, status, approved_by, approved_by_name)
@@ -370,23 +372,55 @@ async function deleteExperience(id, actor, canManageGlobal) {
 
 // ─── 3. 运行时上下文召回（记忆 + Top-3 相关经验，供小满 planner 注入） ─────────────
 
-function scoreExperienceMatch(rule, queryText) {
-  const q = String(queryText || '').toLowerCase()
-  if (!q) return rule.scope === 'personal' ? 1 : 0.5
-  const keywords = String(rule.trigger_keywords || '')
-    .split(/[\s,，、;；]+/)
-    .map(s => s.trim().toLowerCase())
-    .filter(s => s.length >= 2)
+const segmenter = new Intl.Segmenter('zh', { granularity: 'word' })
+const normalized = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{Cf}]/gu, '')
+function concepts(text) {
+  const words = new Set()
+  for (const {segment, isWordLike} of segmenter.segment(String(text ?? '').normalize('NFKC').toLowerCase().slice(0, 800))) {
+    if (isWordLike && segment.length >= 2 && /\p{L}/u.test(segment)) words.add(segment)
+  }
+  return words
+}
+
+// 查询只参与排序，不能决定授权或动作。分词使用语言边界，避免把问法写成新的业务分支。
+function scoreExperienceMatch(rule, queryText, terms = concepts(queryText)) {
+  const query = normalized(queryText)
+  if (!query) return 0
+  const triggers = new Set(String(rule.trigger_keywords || '').split(/[\s,，、;；]+/).map(normalized).filter(k => k.length >= 2))
+  const words = concepts(rule.lesson_content)
+  const hints = concepts(rule.trigger_keywords)
   let score = 0
-  for (const kw of keywords) {
-    if (q.includes(kw)) score += 3
+  for (const phrase of triggers) if (query.includes(phrase)) score += 4
+  for (const term of terms) {
+    if (hints.has(term)) score += 2
+    if (words.has(term)) score += 1
   }
-  const lessonTokens = extractKeywordsFromText(rule.lesson_content).toLowerCase().split(/\s+/).filter(Boolean)
-  for (const tk of lessonTokens.slice(0, 6)) {
-    if (q.includes(tk)) score += 1
-  }
-  if (score > 0 && rule.scope === 'personal') score += 0.5
   return score
+}
+
+function selectExperiences(rows, userId, query) {
+  const terms = concepts(query)
+  const groups = { company: [], personal: [] }
+  const seen = new Set()
+  const eligible = rows.filter(r => r.status === 'active' && !r.deleted_at &&
+    ((r.scope === 'global' && r.owner_user_id == null && Number(r.approved_by) > 0) ||
+     (r.scope === 'personal' && Number(r.owner_user_id) === Number(userId))))
+  const ranked = eligible.map(r => ({ rule: r, score: scoreExperienceMatch(r, query, terms) }))
+    .filter(item => item.score > 0)
+    .sort((a,b) => b.score - a.score || Number(b.rule.id) - Number(a.rule.id))
+  for (const {rule} of ranked) {
+    const text = redactSensitiveText(sharedText(rule.lesson_content, rule.trigger_keywords), 400)
+    const identity = normalized(text)
+    // 经验表达可复用的方法。价格和具体交易数值不能作为长期业务事实反复注入。
+    if (!identity || seen.has(identity) || text.startsWith('[已过滤') || text.includes('内部价格已隐藏') ||
+        /[¥￥$€]\s*\d|\d+(?:\.\d+)?\s*(?:元|分(?:钱)?\b|件|副|套|箱|吨|公斤|千克|%)/u.test(text.normalize('NFKC'))) continue
+    const target = rule.scope === 'global' ? groups.company : groups.personal
+    if (target.length >= 2) continue
+    target.push(text)
+    seen.add(identity)
+    if (seen.size >= 3) break
+  }
+  return groups
 }
 
 async function loadPromptContextForActor(userId, scopeWarehouseIds, queryText = '') {
@@ -398,26 +432,30 @@ async function loadPromptContextForActor(userId, scopeWarehouseIds, queryText = 
   const activeMemories = structuredMemories
     .map(m => `[${m.category}] ${m.content}`)
 
+  // 分别限制两个候选集。只需一次往返，个人与公司经验各自保留最近的可用记录。
   const [expRows] = await getPool().query(
-    `SELECT id, scope, scenario_tag, trigger_keywords, lesson_content
-       FROM ai_experience_rules
-      WHERE deleted_at IS NULL AND status = 'active'
-        AND (scope = 'global' OR (scope = 'personal' AND owner_user_id = ?))
-      ORDER BY id DESC
-      LIMIT 120`,
+    `SELECT * FROM (
+       SELECT id, scope, trigger_keywords, lesson_content, owner_user_id, approved_by, status, deleted_at
+         FROM ai_experience_rules
+        WHERE deleted_at IS NULL AND status = 'active' AND scope = 'global'
+          AND owner_user_id IS NULL AND approved_by IS NOT NULL
+        ORDER BY id DESC LIMIT 120
+     ) AS company_candidates
+     UNION ALL
+     SELECT * FROM (
+       SELECT id, scope, trigger_keywords, lesson_content, owner_user_id, approved_by, status, deleted_at
+         FROM ai_experience_rules
+        WHERE deleted_at IS NULL AND status = 'active' AND scope = 'personal' AND owner_user_id = ?
+        ORDER BY id DESC LIMIT 120
+     ) AS personal_candidates`,
     [userId],
   )
-  const ranked = expRows
-    .map(r => ({ rule: r, score: scoreExperienceMatch(r, queryText) }))
-    .filter(item => item.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 3)
-
-  const experienceItems = ranked.map(({ rule }) =>
-    `[${rule.scope === 'global' ? '公司经验' : '个人经验'}] ${rule.lesson_content}`,
-  )
-
-  return { memoryItems: activeMemories, structuredMemories, experienceItems }
+  const experienceGroups = selectExperiences(expRows, userId, String(queryText).slice(0, 240))
+  const experienceItems = [
+    ...experienceGroups.company.map(text => '[公司经验] ' + text),
+    ...experienceGroups.personal.map(text => '[个人经验] ' + text),
+  ]
+  return { memoryItems: activeMemories, structuredMemories, experienceItems, experienceGroups }
 }
 
 module.exports = {

@@ -72,7 +72,7 @@ function Reconciliation({ scope }: { scope: OperatorReadScope }) {
         </p>
       )}
       {canAdjust && review.changed && !review.validVersion && (
-        <p role="alert" className="text-sm text-warning-ink">缺少对账版本，请刷新。若仍无法校正，请先更新服务端。</p>
+        <p role="alert" className="text-sm text-warning-ink">缺少对账版本，请刷新。若仍无法校正，请先更新系统。</p>
       )}
       {isPaused && <p role="alert" className="text-sm text-warning-ink">网络不可用，恢复连接后请重新核对。</p>}
       <ReportQueryFeedback title="成本对账" hasData={!!data} isError={isError} isFetching={isFetching}

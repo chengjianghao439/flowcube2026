@@ -12,7 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { usePermission } from '@/hooks/usePermission'
-import { useOperatorReadScope } from '@/hooks/useOperatorReadScope'
+import { useOperatorReadScope, type OperatorReadScope } from '@/hooks/useOperatorReadScope'
 import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import {
@@ -20,7 +20,10 @@ import {
   type Role,
 } from '@/hooks/usePermissions'
 import { PERMISSIONS, PERMISSION_GROUPS } from '@/lib/permission-codes'
-import { resolveXiaomanCapabilities } from '@/lib/xiaomanPermissions'
+import { useQuery } from '@tanstack/react-query'
+import { payloadClient } from '@/api/client'
+import { coverage, permissionHint } from '@/components/agent/capabilities'
+import type { AgentCapabilitiesResponse } from '@/components/agent/types'
 import { allowsWarehouseDuty, REVIEWER_ROLE } from '@/lib/warehouseDuties'
 import { visibleRoles } from '@/lib/visibleRoles'
 
@@ -152,10 +155,10 @@ function CreateRoleDialog({ open, onClose }: { open: boolean; onClose: () => voi
 export default function PermissionsPage() {
   const scope = useOperatorReadScope()
   const { can } = usePermission()
-  return can(PERMISSIONS.ROLE_VIEW) ? <RoleEditor key={scope.key} /> : <EmptyState title="暂无角色查看权限" />
+  return can(PERMISSIONS.ROLE_VIEW) ? <RoleEditor key={scope.key} scope={scope} /> : <EmptyState title="暂无角色查看权限" />
 }
 
-function RoleEditor() {
+function RoleEditor({ scope }: { scope: OperatorReadScope }) {
   const { can, roleId } = usePermission()
   const isSuperAdmin = can(PERMISSIONS.ROLE_ASSIGN) && roleId === 1
   const [selectedRole, setSelectedRole] = useState<number>(2)
@@ -297,17 +300,29 @@ function RoleEditor() {
       setSelectedRole(roleList[0].id)
     }
   }, [roleList, selectedRole])
-  const xiaomanPreview = useMemo(
-    () => resolveXiaomanCapabilities(perms, { isSuperAdmin: selectedRole === 1 }),
-    [perms, selectedRole],
-  )
+  const permissions = [...perms].sort()
+  const isSuper = currentRole?.code === 'admin'
+  const preview = useQuery({
+    queryKey: ['role-assistant-preview', scope.key, selectedRole, reviewVersion, isSuper, permissions],
+    enabled: ready,
+    queryFn: ({ signal }) => payloadClient.post<AgentCapabilitiesResponse>('/roles/assistant-preview', { permissions, isSuper }, { ...scope.config, signal }),
+    staleTime: 30_000,
+    retry: false,
+  })
+  const xiaomanPreview = {
+    entryEnabled: isSuper || perms.has(PERMISSIONS.ASSISTANT_USE),
+    items: (preview.data?.items || []).map(item => ({
+      id: item.name, label: item.label + (coverage(item).startsWith('部分') ? ' · ' + coverage(item) : ''),
+      enabled: item.allowed, description: permissionHint(item),
+    })),
+  }
   const enabledXiaomanCount = xiaomanPreview.items.filter(item => item.enabled).length
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="权限管理"
-        description="权限保存后，服务端将在下次请求时核对。请通知相关用户重新登录以刷新菜单。"
+        description="权限保存后，系统会在下次请求时核对。请通知相关用户重新登录以刷新菜单。"
         status={editing ? <><EditModeBadge /><UnsavedBadge show={isDirty} /><span className="text-sm text-muted-foreground">{roleList.find(r => r.id === selectedRole)?.name ?? ''}</span></> : undefined}
         actions={isSuperAdmin ? (
           editing ? (
@@ -332,7 +347,7 @@ function RoleEditor() {
       ) : editing && saveError ? (
         <p role="alert" className="text-sm text-destructive">{saveError.message}</p>
       ) : isSuperAdmin && Array.isArray(rolePerms) && !reviewVersion && !isError ? (
-        <p role="status" className="text-sm text-muted-foreground">服务端未提供原权限版本，仅可查看。请更新服务端后重新打开。</p>
+        <p role="status" className="text-sm text-muted-foreground">缺少原权限版本，仅可查看。请更新系统后重新打开。</p>
       ) : null}
       <div className="grid items-start gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
         {/* 左栏：角色列表（选中高亮，hover 显示复制/删除） */}
@@ -399,7 +414,7 @@ function RoleEditor() {
         {/* 右栏：权限配置 */}
         <section className="min-w-0 flex-1 space-y-4">
           {rolesFailed ? null : rolesLoading || (!currentRole && roleList.length > 0) ? (
-            <p role="status" className="text-sm text-muted-foreground">正在读取角色…</p>
+            <p role="status" className="text-sm text-muted-foreground">正在加载角色…</p>
           ) : !currentRole ? (
             <EmptyState title="没有可查看的角色" />
           ) : isError ? (
@@ -447,27 +462,28 @@ function RoleEditor() {
               </div>
 
               {/* 小满能力实时联动预览：修改上方/下方任意权限时即时同步，无第二套权限表 */}
-              <details className="group rounded-lg border border-primary/25 bg-primary/[0.03] px-4 py-2.5" data-testid="xiaoman-permission-preview">
+              {ready && <details className="group rounded-lg border border-primary/25 bg-primary/[0.03] px-4 py-2.5" data-testid="xiaoman-permission-preview">
                 <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <img src={xiaomanLogo} alt="" aria-hidden="true" className="h-5 w-5 shrink-0 object-contain" />
                     <h3 className="text-sm font-semibold text-foreground">小满能力联动预览</h3>
                     <SoftStatusLabel
                       tone={xiaomanPreview.entryEnabled ? 'success' : 'draft'}
-                      label={xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
+                      label={preview.isError ? '预览加载失败' : !preview.data ? '正在核对动作权限' : xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
                     />
                   </div>
                   <span className="text-xs text-primary group-open:hidden">查看详情</span>
                   <span className="hidden text-xs text-primary group-open:inline">收起</span>
                 </summary>
                 <p className="my-2 text-xs text-foreground/80">
-                    小满自动跟随本页业务权限与账号仓库范围生效，无需单独维护第二套权限
+                    小满按本页权限与账号仓库范围生效。{preview.data && (preview.data.purchasePrice ? '进价仅限明确询问指定商品或主动查看采购卡。' : '当前无进价查看权。')}
+                    {preview.isError && <button type="button" onClick={() => void preview.refetch()}>重新核对</button>}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {xiaomanPreview.items.map(item => (
                     <span
                       key={item.id}
-                      title={item.enabled ? item.description : `需勾选：${item.missingLabels.join('、')}`}
+                      title={item.description}
                       className={`inline-flex items-center gap-1 rounded-label border px-2.5 py-1 text-xs transition-colors ${
                         item.enabled
                           ? 'border-success/30 bg-success/10 font-medium text-success-ink'
@@ -479,7 +495,7 @@ function RoleEditor() {
                     </span>
                   ))}
                 </div>
-              </details>
+              </details>}
 
               {retainedPermissions.length > 0 && (
                 <div className="rounded-lg border border-border bg-card p-4 text-sm">

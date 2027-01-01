@@ -353,12 +353,15 @@ function createMysqlSessionStore(dbPool = pool, heldSession = null) {
 
     async getLatestUserMessage(sessionId, userId) {
       const [rows] = await dbPool.query(
-        `SELECT id, content FROM ai_session_messages
+        `SELECT id, content, JSON_UNQUOTE(JSON_EXTRACT(metadata_json, '$.modelId')) AS model_id FROM ai_session_messages
           WHERE session_id = ? AND user_id = ? AND role = 'user'
           ORDER BY seq DESC LIMIT 1`,
         [sessionId, Number(userId)],
       )
-      return rows.length ? { id: Number(rows[0].id), content: rows[0].content } : null
+      return rows.length ? {
+        id: Number(rows[0].id), content: rows[0].content,
+        ...(rows[0].model_id ? { metadata: { modelId: rows[0].model_id } } : {}),
+      } : null
     },
 
     async createProposal(data) {

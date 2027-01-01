@@ -53,7 +53,17 @@ async function remove(req, res, next) {
   }
 }
 
+async function assistantPreview(req, res, next) {
+  try {
+    const { previewCapabilities } = require('../assistant/assistant.service')
+    return successResponse(res, await previewCapabilities(req.body), '查询成功')
+  } catch (error) {
+    next(error)
+  }
+}
+
 module.exports = {
+  assistantPreview,
   list,
   permissions,
   updatePermissions,

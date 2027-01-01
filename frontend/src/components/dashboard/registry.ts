@@ -24,6 +24,8 @@ const ChartAccountBalance = lazy(() => import('./widgets/ChartWidgets').then(m =
 import * as List from './widgets/ListWidgets'
 import * as Fun from './widgets/FunWidgets'
 import DashboardVersionCard from './DashboardVersionCard'
+import { BoardWarehouse, BoardChecks, BoardAlerts } from './widgets/WarehouseOverview'
+import { recommendedIds, type DashboardCan } from './roleLayout'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import type { PermissionRequirement } from '@/lib/permissions'
 import type { DashboardLayout } from '@/types/dashboard'
@@ -49,17 +51,20 @@ interface WidgetDef {
 }
 
 export const CATEGORY_LABEL: Record<WidgetCategory, string> = {
-  kpi: '关键指标', chart: '图表分析', list: '列表看板', fun: '趣味组件', system: '系统',
+  kpi: '关键指标', chart: '图表分析', list: '列表看板', fun: '个人工具', system: '系统',
 }
-export const CATEGORY_ORDER: WidgetCategory[] = ['kpi', 'chart', 'list', 'fun', 'system']
+export const CATEGORY_ORDER: WidgetCategory[] = ['list', 'kpi', 'chart', 'fun', 'system']
 
-// 注册表：新增小组件只需在此追加一项 + 写好组件，默认布局与组件库会自动纳入。
+// 所有可读取的定义（含已保存布局的兼容卡片）。新增可选项还须列入下方组件库。
 // permission 必须与后端对应接口的 requirePermission 一致，否则会向无权限用户发出注定 403 的请求。
 export const WIDGETS: WidgetDef[] = [
+  { id: 'board-warehouse', title: '仓库进度', description: '收货、上架和出库各环节的进度', icon: Warehouse, category: 'list', permission: [PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW], defaultW: 2, size: 'lg', Component: BoardWarehouse },
+  { id: 'board-checks', title: '库存盘点', description: '最近的盘点单及当前状态', icon: ClipboardList, category: 'list', permission: PERMISSIONS.STOCKCHECK_VIEW, defaultW: 2, size: 'lg', Component: BoardChecks },
+  { id: 'board-alerts', title: '作业提醒', description: '到货可占、拣货异常、上架超时与补打', icon: AlertTriangle, category: 'list', permission: [PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.STOCKCHECK_VIEW, PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.PRINT_JOB_VIEW], defaultW: 2, size: 'lg', Component: BoardAlerts },
   {id:'kpi-approval-count',title:'待我审批',description:'当前待审批总量',icon:ClipboardCheck,category:'kpi',permission:PENDING_APPROVAL_PERMISSIONS,defaultW:1,size:'sm',Component:KpiApprovalCount},
-  {id:'board-sales-actions',title:'今天要推进的业务',description:'销售与采购下一步',icon:ClipboardList,category:'list',permission:PERMISSIONS.DASHBOARD_VIEW,defaultW:2,size:'lg',Component:BoardSalesActions},
+  {id:'board-sales-actions',title:'今天要推进的业务',description:'销售与采购下一步',icon:ClipboardList,category:'list',permission:[PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW],defaultW:2,size:'lg',Component:BoardSalesActions},
   {id:'board-business-risk',title:'需要关注',description:'账款、授信与库存风险',icon:AlertTriangle,category:'list',permission:PERMISSIONS.DASHBOARD_VIEW,defaultW:2,size:'lg',Component:BoardBusinessRisk},
-  {id:'chart-receivable-due',title:'应收到期分布',description:'逾期、今天、未来七天和更晚',icon:CalendarClock,category:'chart',permission:PERMISSIONS.PAYMENT_VIEW,defaultW:2,size:'lg',Component:ReceivableDueDistribution},
+  {id:'chart-receivable-due',title:'应收跟进',description:'未清总额、到期分布和主要客户',icon:CalendarClock,category:'chart',permission:PERMISSIONS.PAYMENT_VIEW,defaultW:2,size:'lg',Component:ReceivableDueDistribution},
 
   // —— 关键指标（sm）——
   { id: 'kpi-total-qty',       title: '库存数量',        description: '按商品基本单位分别汇总',        icon: Boxes,         category: 'kpi', permission: PERMISSIONS.DASHBOARD_VIEW,       defaultW: 1, size: 'sm', Component: Kpi.KpiTotalQty },
@@ -85,15 +90,15 @@ export const WIDGETS: WidgetDef[] = [
 
   // —— 列表看板（lg）——
   { id: 'list-low-stock',    title: '低库存预警',    description: '库存不足的商品清单',        icon: AlertTriangle, category: 'list', permission: PERMISSIONS.DASHBOARD_VIEW, defaultW: 2, size: 'lg', Component: List.ListLowStock },
-  { id: 'board-incoming',    title: '到货看板',      description: '逾期 / 今日 / 本周待到货',  icon: Truck,         category: 'list', permission: PERMISSIONS.DASHBOARD_VIEW, defaultW: 2, size: 'lg', Component: List.BoardIncoming },
-  { id: 'list-pda-perf',     title: '今日 PDA 作业', description: '今日扫码 / 拣货与操作员排行', icon: ScanLine,     category: 'list', permission: PERMISSIONS.REPORT_VIEW,    defaultW: 2, size: 'lg', Component: List.ListPdaPerf },
+  { id: 'board-incoming',    title: '到货看板',      description: '按预计日期跟进采购到货',  icon: Truck,         category: 'list', permission: PERMISSIONS.PURCHASE_ORDER_VIEW, defaultW: 2, size: 'lg', Component: List.BoardIncoming },
+  { id: 'list-pda-perf',     title: '今日仓库作业', description: '今日出库、扫码和拣货情况', icon: ScanLine,     category: 'list', permission: PERMISSIONS.REPORT_VIEW,    defaultW: 2, size: 'lg', Component: List.ListPdaPerf },
   { id: 'list-collect-top',  title: '催收 Top',      description: '应收敞口最高的往来单位',      icon: HandCoins,     category: 'list', permission: PERMISSIONS.PAYMENT_VIEW,   defaultW: 2, size: 'lg', Component: List.ListCollectTop },
-  { id: 'list-pay-top',      title: '催付 Top',      description: '应付敞口最高的往来单位',      icon: Wallet,        category: 'list', permission: PERMISSIONS.PAYMENT_VIEW,   defaultW: 2, size: 'lg', Component: List.ListPayTop },
+  { id: 'list-pay-top',      title: '应付跟进',     description: '应付总额和主要供应商',      icon: Wallet,        category: 'list', permission: PERMISSIONS.PAYMENT_VIEW,   defaultW: 2, size: 'lg', Component: List.ListPayTop },
   { id: 'board-workbench',   title: '待处理与关注',    description: '按岗位汇总的处理入口与关注事项',    icon: ListTodo,      category: 'list', permission: PERMISSIONS.REPORT_VIEW,    defaultW: 2, size: 'lg', Component: List.BoardWorkbench },
   { id: 'list-top-customer', title: 'Top 客户',      description: '销售额最高的客户',          icon: Users,         category: 'list', permission: PERMISSIONS.REPORT_VIEW,    defaultW: 2, size: 'lg', Component: List.ListTopCustomer },
   { id: 'list-top-supplier', title: 'Top 供应商',    description: '采购额最高的供应商',        icon: Building2,     category: 'list', permission: PERMISSIONS.REPORT_VIEW,    defaultW: 2, size: 'lg', Component: List.ListTopSupplier },
   { id: 'list-anomaly',      title: '异常扫码分析',  description: '近 30 天扫码异常概况',      icon: TriangleAlert, category: 'list', permission: PERMISSIONS.SCAN_LOG_VIEW,  defaultW: 2, size: 'lg', Component: List.ListAnomaly },
-  { id: 'list-pending-approvals', title: '待我审批', description: '可处理的引擎与业务单级审核', icon: ClipboardCheck, category: 'list', permission: PENDING_APPROVAL_PERMISSIONS, defaultW: 2, size: 'lg', Component: List.ListPendingApprovals },
+  { id: 'list-pending-approvals', title: '待我审批', description: '待审总数与前五张单据', icon: ClipboardCheck, category: 'list', permission: PENDING_APPROVAL_PERMISSIONS, defaultW: 2, size: 'lg', Component: List.ListPendingApprovals },
 
   // —— 趣味 ——
   { id: 'fun-wooden-fish', title: '电子木鱼',   description: '敲一敲，功德 +1（连击特效）', icon: Sparkles,    category: 'fun', defaultW: 1, size: 'sm', Component: Fun.WoodenFish },
@@ -118,46 +123,59 @@ const clampW = (w: number, id: string): number => {
   return Math.min(4, Math.max(1, n))
 }
 
-// 新用户 / 未个性化时的默认布局：这些默认显示，其余进组件库待添加（visible:false）。
-const DEFAULT_VISIBLE_ORDER = ['board-workbench', 'kpi-pending-sale', 'kpi-shipped-today', 'kpi-receivable', 'kpi-approval-count']
-
-/** 推荐排版的业务分类；仅生成推荐顺序，不重排用户保存的布局。 */
+// 兼容旧布局中的单独卡片。新组件库、全览和岗位推荐只使用下列可选项。
 export const DASHBOARD_SECTIONS = [
-  { id: 'focus', title: '今日重点', description: '待办、作业进度与需要优先处理的风险', widgetIds: [
-    'kpi-pending-sale', 'kpi-shipped-today', 'kpi-receivable', 'kpi-approval-count',
-    'board-sales-actions', 'board-business-risk', 'board-workbench', 'list-pending-approvals',
-  ] },
-  { id: 'trade', title: '采购与销售', description: '订单走势、到货安排与主要往来单位', widgetIds: [
-    'kpi-pending-purchase', 'chart-sale-trend', 'chart-purchase-trend', 'board-incoming', 'list-top-customer', 'list-top-supplier',
-  ] },
-  { id: 'warehouse', title: '库存与仓储', description: '库存分布、实物预警与 PDA 作业情况', widgetIds: [
-    'kpi-total-qty', 'kpi-total-value', 'kpi-scan-today', 'chart-io-trend', 'chart-top-stock',
-    'chart-warehouse-stock', 'list-low-stock', 'list-pda-perf', 'list-anomaly',
-  ] },
-  { id: 'finance', title: '财务与资金', description: '应收应付、授信和资金流动', widgetIds: [
-    'kpi-payable', 'kpi-account-balance', 'kpi-credit-warning', 'chart-receivable-due',
-    'chart-aging', 'chart-cashflow', 'chart-account-balance', 'list-collect-top', 'list-pay-top',
-  ] },
-  { id: 'personal', title: '个人工具', description: '专注、便签与日常提醒 · 个人内容保存在本机', widgetIds: [
-    'fun-pomodoro', 'fun-offwork', 'fun-water', 'fun-year', 'fun-todo', 'fun-holiday',
-    'fun-quote', 'fun-slacking', 'fun-wooden-fish', 'fun-fortune',
-  ] },
-  { id: 'system', title: '系统信息', description: '客户端版本与更新说明', widgetIds: ['system-version'] },
+  { id: 'focus', widgetIds: ['board-workbench', 'board-sales-actions', 'board-business-risk', 'list-pending-approvals', 'board-alerts'] },
+  { id: 'trade', widgetIds: ['board-incoming', 'chart-sale-trend', 'chart-purchase-trend', 'list-top-customer', 'list-top-supplier'] },
+  { id: 'warehouse', widgetIds: ['board-warehouse', 'board-checks', 'list-pda-perf', 'list-anomaly', 'kpi-total-value', 'chart-top-stock', 'chart-warehouse-stock'] },
+  { id: 'finance', widgetIds: ['chart-receivable-due', 'list-pay-top', 'chart-aging', 'chart-cashflow', 'chart-account-balance'] },
+  { id: 'personal', widgetIds: ['fun-todo', 'fun-pomodoro', 'fun-water'] },
 ]
 
-export function buildAllLayout(): DashboardLayout {
-  const ids = DASHBOARD_SECTIONS.flatMap(section => section.widgetIds)
-  const widths: Record<string, number> = { 'kpi-pending-purchase': 4, 'kpi-scan-today': 2, 'kpi-credit-warning': 2, 'board-incoming': 4, 'fun-quote': 1, 'system-version': 4 }
-  return { widgets: ids.map(id => ({ id, visible: true, w: widths[id] ?? WIDGET_MAP[id].defaultW })) }
+const catalog = DASHBOARD_SECTIONS.flatMap(section => section.widgetIds)
+const available = new Set(catalog)
+export function inWidgetLibrary(id: string) { return available.has(id) }
+
+// 保存过的布局保留原卡片。用户主动添加合并版时，同类旧卡让出原位置。
+const replacements: Record<string, string[]> = {
+  'board-sales-actions': ['kpi-pending-sale', 'kpi-pending-purchase'],
+  'list-pending-approvals': ['kpi-approval-count'],
+  'list-pda-perf': ['kpi-shipped-today', 'kpi-scan-today'],
+  'chart-receivable-due': ['kpi-receivable', 'list-collect-top'],
+  'list-pay-top': ['kpi-payable'],
+  'chart-account-balance': ['kpi-account-balance'],
+  'board-business-risk': ['kpi-credit-warning', 'list-low-stock'],
 }
 
-export function buildDefaultLayout(): DashboardLayout {
-  const visible = DEFAULT_VISIBLE_ORDER
-    .filter(id => WIDGET_MAP[id])
-    .map(id => ({ id, visible: true, w: id === 'board-workbench' ? 4 : WIDGET_MAP[id].defaultW }))
-  const rest = WIDGETS
-    .filter(w => !DEFAULT_VISIBLE_ORDER.includes(w.id))
-    .map(w => ({ id: w.id, visible: false, w: w.defaultW }))
+export function addWidget(widgets: DashboardLayout['widgets'], id: string, allowed: Record<string, boolean>) {
+  if (!available.has(id) || !allowed[id]) return widgets
+  const former = replacements[id] ?? []
+  const rest = widgets.filter(w => w.id !== id)
+  const index = rest.findIndex(w => w.visible && allowed[w.id] && former.includes(w.id))
+  const current = widgets.find(w => w.id === id)
+  if (index < 0) return [...rest, { id, visible: true, w: current?.w ?? WIDGET_MAP[id].defaultW }]
+  const result = rest.filter(w => !w.visible || !allowed[w.id] || !former.includes(w.id))
+  result.splice(index, 0, { id, visible: true, w: rest[index].w })
+  return result
+}
+
+export function buildAllLayout(): DashboardLayout {
+  const previewWidth: Record<string, number> = { 'board-workbench': 4, 'board-incoming': 4, 'kpi-total-value': 2 }
+  return { widgets: catalog.map(id => ({ id, visible: true, w: previewWidth[id] ?? WIDGET_MAP[id].defaultW })) }
+}
+
+export function buildDefaultLayout(roleCode = 'admin', can: DashboardCan = () => true, roleId?: number): DashboardLayout {
+  const allowed = (id: string) => {
+    const def = WIDGET_MAP[id]
+    return available.has(id) && (!def.permission || can(def.permission))
+  }
+  const ids = recommendedIds(roleCode, roleId, allowed)
+  const fullFirst = ids.length % 2 === 1 || ids[0] === 'board-workbench' || ids[0] === 'board-incoming'
+  const visible = ids.map((id, i) => {
+    const full = fullFirst && i === 0
+    return { id, visible: true, w: full ? 4 : 2 }
+  })
+  const rest = catalog.filter(id => !ids.includes(id)).map(id => ({ id, visible: false, w: WIDGET_MAP[id].defaultW }))
   return { widgets: [...visible, ...rest] }
 }
 
@@ -165,15 +183,15 @@ export function buildDefaultLayout(): DashboardLayout {
  * 把后端存的布局与当前注册表对齐：丢弃已不存在的 widget、去重、补入注册表新出现的
  * widget（默认隐藏、排末尾）、夹紧 w。保证注册表演进后老布局不崩、也不丢新组件。
  */
-export function mergeLayout(saved: DashboardLayout | null | undefined): DashboardLayout {
-  if (saved == null || !Array.isArray(saved.widgets)) return buildDefaultLayout()
+export function mergeLayout(saved: DashboardLayout | null | undefined, recommended = buildDefaultLayout()): DashboardLayout {
+  if (saved == null || !Array.isArray(saved.widgets)) return recommended
   const seen = new Set<string>()
   const merged: DashboardLayout['widgets'] = []
   for (const w of saved.widgets) {
-    if (!WIDGET_MAP[w.id] || seen.has(w.id)) continue
+    if (!Object.hasOwn(WIDGET_MAP, w.id) || seen.has(w.id) || (!w.visible && !available.has(w.id))) continue
     seen.add(w.id)
     merged.push({ id: w.id, visible: !!w.visible, w: clampW(w.w, w.id) })
   }
-  for (const d of WIDGETS) if (!seen.has(d.id)) merged.push({ id: d.id, visible: false, w: d.defaultW })
+  for (const id of catalog) if (!seen.has(id)) merged.push({ id, visible: false, w: WIDGET_MAP[id].defaultW })
   return { widgets: merged }
 }

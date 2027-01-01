@@ -1,7 +1,9 @@
 // Tier-1 核心正交原语（常驻上下文，覆盖跨模块检索、单据读取、库存、订单、作业、财务、报表、知识、精确计算与按需工具发现）。
+import { dispatchPlan } from '../specialists.js';
+import { completeStock } from '../stock-evidence.js';
 import { calculatePrecise, redactSensitiveText } from '../guards.js';
 import { listPlaybooks, getPlaybook } from '../playbooks/index.js';
-import { hasPerm } from '../perms.js';
+import { hasPerm, isWarehouseInActorScope } from '../perms.js';
 import {
   DOC_ENDPOINT_MAP,
   MASTER_RESOURCE_PERMS,
@@ -43,24 +45,35 @@ export function createCoreReadTools(registry) {
       tier: 'core',
       riskTier: 'R0',
       internalOnly: true,
-      description: '当需要执行写操作（建销售/采购/退货/调拨/盘点/报销草稿、销售占库）或查询发票/HR/报废/拣货波次/日志/导出链接时，先调用本工具按域或关键词解锁对应工具的完整参数定义（自动按当前账号权限过滤）。收款登记、核销、退款出账与销售改单不通过小满直接执行。',
+      description: '按领域或关键词发现授权能力。用 plan 分配只读任务并加载完整定义，查询和写入另行调用。',
       parameters: {
         type: 'object',
         properties: {
+          plan: { type: 'array', maxItems: 10, description: '可选。跨域任务按目标列出所需只读工具，分派专业职责。此步不执行查询。',
+            items: { type: 'object', properties: { tool: { type: 'string' } }, required: ['tool'] } },
           query: { type: 'string', description: '意图或关键词，例如 "销售草稿"、"收款"、"会计"、"调拨"、"导出"' },
           domain: {
             type: 'string',
-            enum: ['sale', 'purchase', 'inventory', 'finance', 'accounting', 'returns', 'warehouse', 'operations', 'export'],
+            enum: ['general','system','master','orders','analytics','knowledge','approvals','sale', 'purchase', 'inventory', 'finance', 'accounting', 'returns', 'warehouse', 'operations', 'export'],
             description: '可选业务域过滤',
           },
         },
       },
       async run(_client, args, actor, ctx) {
-        const found = registry.discover(actor, { query: args?.query, domain: args?.domain });
-        if (ctx?.unlockTools && found.length) {
-          ctx.unlockTools(found.map(f => f.name));
+        const dispatch = dispatchPlan(registry, actor, args?.plan);
+        const found = Array.isArray(args?.plan) && !args.query && !args.domain
+          ? dispatch : registry.discover(actor, { query: args?.query, domain: args?.domain });
+        // 只提供当前领域、当前身份可读的指南索引，不把参考材料当成计划，也不据此执行任何业务。
+        const manual = registry.get('playbooks.read');
+        const guides = args?.domain && manual && registry.capability(actor,manual).allowed
+          ? listPlaybooks().filter(p => p.domain === args.domain) : [];
+        if (ctx?.unlockTools && (found.length || dispatch.length || guides.length)) {
+          ctx.unlockTools([...new Set([...found.map(f => f.name || f.tool), ...dispatch.map(f => f.tool),
+            ...(guides.length ? [manual.name] : [])])]);
         }
         return {
+          ...(guides.length && { guides, guidance: '可用 playbooks__read 核对必要条件，未指定的必选档案应先查询可见选项再交接。' }),
+          ...(Array.isArray(args?.plan) && { dispatch }),
           unlocked: found,
           count: found.length,
           note: found.length
@@ -72,6 +85,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'math.calculate',
+      brief: '精确运算。金额用 sum_cents、diff_cents，明细用 line_totals。业务合计按输入顺序列出 sourceRefs。',
       label: '精确十进制与整数分计算器',
       domain: 'system',
       tier: 'core',
@@ -86,6 +100,7 @@ export function createCoreReadTools(registry) {
             enum: ['sum_cents', 'diff_cents', 'line_totals', 'ratio', 'growth_rate', 'sum', 'avg', 'min', 'max'],
             description: 'sum_cents=金额求和(按分), diff_cents=金额相减, line_totals=逐行单价×数量并汇总, ratio=分子/分母占比, growth_rate=(现期-基期)/基期',
           },
+          sourceRefs: { type: 'array', items: { type: 'string' }, description: '按 values 顺序列出本轮 _facts 的字段编号，计算业务合计时使用' },
           values: { type: 'array', items: { type: 'number' }, description: '数值数组（sum_cents/diff_cents/sum/avg/min/max 用）' },
           items: {
             type: 'array',
@@ -113,6 +128,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'playbooks.read',
+      onDemand: true,
       label: '查阅极序业务规则与 SOP 手册',
       domain: 'knowledge',
       tier: 'core',
@@ -225,6 +241,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'master.list',
+      brief: '核实必选档案与选项。finance_accounts 为可用资金账户，warehouses 为可用仓库。products 按货号或名称查公开售价、规格、单位和数量精度。customer_price 仅查指定客户价格，必传 customerId 与 productId。进价须本轮明确询问并有权限。',
       label: '查询主数据与报价（商品/客户/供应商/仓库/账户/承运商）',
       domain: 'master',
       tier: 'core',
@@ -253,6 +270,9 @@ export function createCoreReadTools(registry) {
           throw new Error(`不支持的主数据资源：${resource}`);
         }
         assertToolActionAuthorized(actor, 'master.list', { resource });
+        if (resource === 'customer_price' && ![customerId, productId].every(id => Number.isSafeInteger(id) && id > 0)) {
+          throw Object.assign(new Error('客户价格需同时指定客户和商品。'), { code:'MISSING_PRICE_SCOPE', status:400 });
+        }
         const endpointMap = {
           warehouses: () => `/api/warehouses/?${qs({ keyword, page, pageSize })}`,
           products: () => `/api/products/?${qs({ keyword, categoryId, page, pageSize })}`,
@@ -272,12 +292,13 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'inventory.inspect',
+      brief: '库存按仓核实。product_stock 必传 productId，指定仓时传 warehouseId。实存、预占、现货、在途与可承诺不可混用。',
       label: '库存全维核查（现存容器/预占/补货/流水/库龄）',
       domain: 'inventory',
       tier: 'core',
       riskTier: 'R0',
       requires: 'inventory.view',
-      description: '统一核查实时库存：product_stock（按商品查 ACTIVE 容器实存与预占）、containers（容器条码/库位/锁定明细）、reservations（预占明细）、replenishment（补货建议与低库存，需 report.view）、logs（出入库流水）、aging（库龄/效期预警，需 report.view）、stock_overview（库存汇总）。',
+      description: '统一核查实时库存：product_stock（按商品一次返回授权范围内全部分仓实存、预占、现货可用、预计到货和可承诺量，查库存无需再按仓重复调用）、containers（容器条码/库位/锁定明细）、reservations（预占明细）、replenishment（补货建议与低库存，需 report.view）、logs（出入库流水）、aging（库龄/效期预警，需 report.view）、stock_overview（库存汇总）。',
       parameters: {
         type: 'object',
         properties: {
@@ -302,6 +323,15 @@ export function createCoreReadTools(registry) {
         assertToolActionAuthorized(actor, 'inventory.inspect', { action });
         if (action === 'product_stock') {
           if (!productId) throw new Error('product_stock 需要提供 productId');
+          if (client.stockFacts) {
+            const facts = await client.stockFacts(productId, warehouseId);
+            if (Number(facts?.productId) !== Number(productId) || !facts.warehouseIds?.length ||
+              (warehouseId != null && (facts.warehouseIds.length !== 1 || Number(facts.warehouseIds[0]) !== Number(warehouseId))) ||
+              !facts.warehouseIds.every(id => isWarehouseInActorScope(actor,id)) ||
+              (Array.isArray(facts.warehouses) && (facts.warehouses.length !== facts.warehouseIds.length ||
+                !facts.warehouses.every((w, i) => Number(w.warehouseId) === Number(facts.warehouseIds[i]))))) throw reservationReadError();
+            return { action, ...facts };
+          }
           const data = await client.get(`/api/inventory/query-by-product?${qs({ productId, warehouseId })}`);
           const containers = Array.isArray(data) && !data.length ? data : data?.containers;
           if (!Array.isArray(containers)) throw reservationReadError();
@@ -418,6 +448,19 @@ export function createCoreReadTools(registry) {
       },
       toUiBlocks(result) {
         if (!result?.action) return [];
+        if (result.action === 'product_stock' && result.warehouses?.length) {
+          const time = new Date(result.asOf).toLocaleString('zh-CN', { timeZone:'Asia/Shanghai', hour12:false });
+          return [{type:'data_table',title: result.productName + '（' + result.unit + '） · ' + time + ' 北京时间',
+            columns:[['warehouseName','仓库'],['onHand','实存'],['reservedQty','预占'],['available','现货可用'],
+              ['expectedQty','预计到货'],['atp','可承诺'],['pickableQty','未锁实物']].map(([key,label])=>({key,label,align:key==='warehouseName'?'left':'right'})),
+            rows:result.warehouses, total:result.warehouses.length,
+            ...(completeStock(result) ? { stock:{
+              productName:result.productName, productCode:result.productCode, unit:result.unit, asOf:result.asOf,
+              allowDecimalQty:result.allowDecimalQty === true, warehouseId:result.warehouseId ?? null,
+              available:result.available, expectedQty:result.expectedQty, atp:result.atp,
+            } } : {}) },
+            {type:'entity_links',items:[{label:'查看库存与预占',route:'/inventory',permission:'inventory.view'}]}];
+        }
         if (result.action === 'replenishment') {
           return [{ type: 'entity_links', items: [{ label: '打开补货建议页', route: '/reports/replenishment', permission: 'report.view' }] }];
         }
@@ -505,6 +548,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'warehouse.ops_query',
+      brief: '仓储作业、履约、物流与打印诊断。',
       label: '仓储作业、履约、物流与打印诊断查询',
       domain: 'warehouse',
       tier: 'core',
@@ -574,6 +618,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'finance.query',
+      brief: 'customer 应收，supplier 应付。unsettled_payments 当前未结明细和欠款（按创建日），payment_records 账款明细，party_ledger 按发生日的往来流水净额（含预收预付，不等于未结），receipts 收付款单。定向查询同时传 partyType 和 partyId。',
       label: '往来账款、收款、对账单、退款与报销查询',
       domain: 'finance',
       tier: 'core',
@@ -588,7 +633,7 @@ export function createCoreReadTools(registry) {
           },
           partyType: { type: 'string', enum: ['customer', 'supplier'], description: 'customer=客户应收(type=2), supplier=供应商应付(type=1)' },
           partyId: { type: 'integer' },
-          partyName: { type: 'string', description: 'statement_candidates 可传往来方名称（缺省时若提供 partyId+partyType 会自动查询）' },
+          partyName: { type: 'string', description: '定向查询先确认方向和编号。账款、对账单、收付款单可传名称筛选。账龄排行只支持 topLimit。' },
           keyword: { type: 'string' },
           status: { type: 'string', description: 'receipts 可传 1 待核销、2 部分核销、3 已核销。supplier_refunds 仅支持阶段和分页，1 草稿、2 待收退款、3 已收退款、4 已取消。以上省略状态查全部阶段。unsettled_payments 固定为未结。' },
           startDate: { type: 'string', description: '起始日（含当天），YYYY-MM-DD，可单独传入' },
@@ -604,19 +649,46 @@ export function createCoreReadTools(registry) {
         const pageSize = clampPageSize(args.pageSize, 30, 100);
         const typeNum = partyType === 'supplier' ? 1 : (partyType === 'customer' ? 2 : undefined);
         assertToolActionAuthorized(actor, 'finance.query', { action });
+        const describe = data => {
+          const list = Array.isArray(data) ? data : data?.list;
+          if (Array.isArray(list) && partyId != null && list.some(row => row.partyId != null && Number(row.partyId) !== partyId)) {
+            throw Object.assign(new Error('往来单位与指定编号不一致，未展示账款。'), { status: 409, code: 'PARTY_SCOPE_CONFLICT' });
+          }
+          const total = Number(data?.pagination?.total ?? data?.total ?? list?.length);
+          const side = partyType || (action === 'unsettled_payments' ? 'customer' : undefined);
+          return { action, partyType: side, partyId, partyName, startDate, endDate, data, asOf: new Date().toISOString(),
+            complete: Array.isArray(list) && page === 1 && list.length >= total,
+            ...(action === 'unsettled_payments' && { basis: '创建期内发生、截至查询时未结，不能还原历史期末余额' }) };
+        };
+        const invalid = message => { throw Object.assign(new Error(message), {status:400}); };
+        if (['refunds', 'expense_claims'].includes(action) && (partyId || partyName || partyType)) invalid('该动作不支持指定往来单位，请改查原单。');
+        if (action === 'aging' && [partyType,partyId,partyName,keyword,startDate,endDate,status,args.page,args.pageSize].some(x=>x!=null && x!=='')) {
+          invalid('账龄排行只反映今天全部往来方。指定单位或期间请改查往来明细，不能用排行替代。');
+        }
+        if (['unsettled_payments','statement_candidates','statements','payment_records','receipts','party_ledger'].includes(action)) {
+          if ((partyId != null || partyName || partyType || action === 'statement_candidates') && !typeNum) invalid('请先确认是客户应收还是供应商应付。');
+          if (partyId != null && (!Number.isSafeInteger(partyId) || partyId < 1)) invalid('请提供有效的往来单位编号。');
+          if (action === 'party_ledger' && (partyName || keyword || status)) invalid('往来流水只支持按方向、单位编号和发生日期查询。');
+          if (action === 'statement_candidates' && status) invalid('月结候选只查询尚未对账的未结记录。');
+          financeCreatedRange(startDate,endDate);
+        }
         if (action === 'party_ledger') {
           if (!typeNum || !partyId) throw new Error('party_ledger 必须提供 partyType 与 partyId');
           const data = await client.get(`/api/payments/party-ledger?${qs({ type: typeNum, partyId, startDate, endDate, page, pageSize })}`);
-          return { action, partyType, partyId, data, asOf: new Date().toISOString() };
+          if (data?.party?.id !== partyId || data.type !== typeNum) {
+            throw Object.assign(new Error('往来流水与指定单位或收付方向不一致，未展示账款。'),
+              { status:409, code:'PARTY_SCOPE_CONFLICT' });
+          }
+          return { ...describe(data), partyName:data.party.name, basis: '期末净额含预收预付，不能据此判断单据未结余额或是否结清。' };
         }
         if (action === 'unsettled_payments') {
           const dates = financeCreatedRange(startDate, endDate);
-          const data = await client.get(`/api/payments/?${qs({ type: typeNum ?? 2, partyId, status: 'unsettled', keyword, ...dates, page, pageSize })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          const data = await client.get(`/api/payments/?${qs({ type: typeNum ?? 2, partyId, partyName, status: 'unsettled', keyword, ...dates, page, pageSize })}`);
+          return describe(data);
         }
         if (action === 'payment_records') {
-          const data = await client.get(`/api/payments/?${qs({ type: typeNum, partyId, status, keyword, startDate, endDate, page, pageSize })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          const data = await client.get(`/api/payments/?${qs({ type: typeNum, partyId, partyName, status, keyword, startDate, endDate, page, pageSize })}`);
+          return describe(data);
         }
         if (action === 'receipts') {
           const stage = typeof status === 'string' ? status.trim() : status;
@@ -624,34 +696,36 @@ export function createCoreReadTools(registry) {
             throw Object.assign(new Error('收付款单状态请传 1 待核销、2 部分核销或 3 已核销'), { status: 400 });
           }
           const data = await client.get(`/api/payments/receipts?${qs({ type: typeNum, partyId, partyName, keyword, status: stage, startDate, endDate, page, pageSize })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          return describe(data);
         }
         if (action === 'statements') {
           const dates = financeCreatedRange(startDate, endDate);
-          const data = await client.get(`/api/payments/statements?${qs({ type: typeNum, partyId, keyword, status, ...dates, page, pageSize })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          const data = await client.get(`/api/payments/statements?${qs({ type: typeNum, partyId, partyName, keyword, status, ...dates, page, pageSize })}`);
+          return describe(data);
         }
         if (action === 'statement_candidates') {
           let resolvedPartyName = String(partyName || keyword || '').trim();
-          if (!resolvedPartyName && partyId && typeNum) {
+          if (partyId && typeNum) {
             const masterPath = typeNum === 1 ? `/api/suppliers/${Number(partyId)}` : `/api/customers/${Number(partyId)}`;
             const masterDoc = await client.get(masterPath).catch(() => null);
-            resolvedPartyName = String(masterDoc?.name || '').trim();
+            const actualName = String(masterDoc?.name || '').trim();
+            if (resolvedPartyName && actualName && actualName !== resolvedPartyName) invalid('名称与编号不一致，请重新核对往来单位。');
+            resolvedPartyName = actualName || resolvedPartyName;
           }
-          if (!resolvedPartyName) {
+          if (!resolvedPartyName && !partyId) {
             throw Object.assign(new Error('statement_candidates 必须提供 partyName（或 partyType + partyId）'), { status: 400 });
           }
-          const data = await client.get(`/api/payments/statements/candidates?${qs({ type: typeNum ?? 2, partyId, partyName: resolvedPartyName, startDate, endDate })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          const data = await client.get(`/api/payments/statements/candidates?${qs({ type: typeNum ?? 2, partyId, partyName: resolvedPartyName || undefined, startDate, endDate })}`);
+          return describe(data);
         }
         if (action === 'aging') {
           const data = await client.get(`/api/payments/aging?${qs({ topLimit })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          return describe(data);
         }
         if (action === 'refunds') {
           const dates = financeCreatedRange(startDate, endDate);
           const data = await client.get(`/api/refunds?${qs({ keyword, status, ...dates, page, pageSize })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          return describe(data);
         }
         if (action === 'supplier_refunds') {
           const unsupported = Object.entries(args).some(([field, value]) =>
@@ -670,11 +744,11 @@ export function createCoreReadTools(registry) {
             row?.status !== Number(stage) && row?.status !== String(stage)))) {
             throw new Error('返回的供应商退款单与筛选阶段不符，请在供应商退款页核对。');
           }
-          return { action, data, asOf: new Date().toISOString() };
+          return describe(data);
         }
         if (action === 'expense_claims') {
           const data = await client.get(`/api/finance/expense-claims?${qs({ keyword, status, startDate, endDate, page, pageSize })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          return describe(data);
         }
         throw new Error(`不支持的财务查询：${action}`);
       },
@@ -691,13 +765,34 @@ export function createCoreReadTools(registry) {
           supplier_refunds: { label: '打开供应商退款', route: '/supplier-refunds', permission: 'supplier.refund.view' },
           expense_claims: { label: '打开费用报销', route: '/finance/expenses', permission: 'finance.expense.view' },
         };
-        const item = map[result.action];
-        return item ? [{ type: 'entity_links', items: [item] }] : [];
+        const payment = ['party_ledger', 'unsettled_payments', 'payment_records', 'receipts', 'statements', 'statement_candidates'].includes(result.action);
+        const item = payment && result.partyType === 'supplier'
+          ? { label: '打开供应商往来', route: '/payments/payable', permission: 'payment.view' } : map[result.action];
+        const blocks = item ? [{ type: 'entity_links', items: [item] }] : [];
+        const rows = Array.isArray(result.data) ? result.data : result.data?.list;
+        if (payment && rows?.length) {
+          const columns = [['partyName','往来单位'], ['orderNo','原单'], ['receiptNo','收付单号'], ['statementNo','对账单号'],
+            ['totalAmount','金额（元）'], ['amount','发生额（元）'], ['paidAmount','已收付（元）'], ['balance','余额（元）']]
+            .filter(([key]) => rows.some(row => row[key] != null)).map(([key, label]) => ({ key, label }));
+          const time = new Date(result.asOf).toLocaleString('zh-CN', { timeZone:'Asia/Shanghai', hour12:false });
+          const range = result.startDate || result.endDate
+            ? (result.startDate || '不限') + ' 至 ' + (result.endDate || '不限') : '全部日期';
+          const side = result.partyType === 'supplier' ? '应付' : result.partyType === 'customer' ? '应收' : '往来';
+          const basis = result.action === 'unsettled_payments' ? ' · 创建于所选期间且当前未结' : '';
+          if (columns.length) blocks.unshift({
+            type:'data_table', columns, total:Number(result.data?.pagination?.total ?? result.data?.total ?? rows.length),
+            rows:rows.slice(0,20).map(row => Object.fromEntries(columns.map(c => [c.key, row[c.key]]))),
+            truncated:!result.complete || rows.length > 20, asOf:result.asOf,
+            title:side + basis + ' · ' + range + ' · 截至 ' + time + ' 北京时间',
+          });
+        }
+        return blocks;
       },
     },
 
     {
       name: 'analytics.query',
+      brief: '按统计范围读取经营分析、交易或趋势报表。',
       label: '经营分析、销采统计与客户/供应商画像',
       domain: 'analytics',
       tier: 'core',
@@ -771,6 +866,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'approvals.query',
+      brief: '查询审批任务及进度，不代审批。',
       label: '查询待审批队列与单据审批进度',
       domain: 'approvals',
       tier: 'core',
@@ -803,6 +899,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'knowledge.search',
+      onDemand: true,
       label: '检索商品分类知识库与公司业务文档',
       domain: 'knowledge',
       tier: 'core',
@@ -839,7 +936,7 @@ export function createCoreReadTools(registry) {
         return [{
           type: 'citations',
           items: hits.slice(0, 5).map(h => ({
-            docId: h.documentId ?? h.id ?? null,
+            docId: h.documentId ?? h.id ?? null, version: h.version,
             title: h.title || '知识库文档',
             categoryPath: Array.isArray(h.categories)
               ? h.categories.map(c => (typeof c === 'string' ? c : (c?.fullPath || c?.name || ''))).filter(Boolean).join(' / ')
@@ -852,6 +949,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'order.habit_check',
+      onDemand: true,
       label: '订单习惯与往来备注异常巡检',
       domain: 'orders',
       tier: 'core',
@@ -900,6 +998,7 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'memory.manage',
+      onDemand: true,
       label: '读写个人习惯记忆与查阅往来备注',
       domain: 'knowledge',
       tier: 'core',

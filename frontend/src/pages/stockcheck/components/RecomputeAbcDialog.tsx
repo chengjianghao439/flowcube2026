@@ -84,7 +84,7 @@ function ReadBasis({ warehouseId, ...props }: EditProps & { warehouseId: number 
     <div className="fc-form-dialog-body text-sm">
       {query.isError || query.isPaused
         ? <OrderFieldError>{formatErrorMessage(query.error?.message, '未连接到服务器，暂时无法读取本仓口径')}</OrderFieldError>
-        : <p role="status">正在读取本仓统计口径…</p>}
+        : <p role="status">正在加载本仓统计口径…</p>}
     </div>
     <DialogFooter>
       <Button type="button" variant="outline" onClick={() => props.onClose()}>取消</Button>

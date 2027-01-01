@@ -1293,7 +1293,7 @@ async function completeInitBatch(batchId, operator, {
       })
       const diff = roundQty(after - before)
       if (diff !== netDelta) {
-        throw new AppError('期初容器变动与逐箱核实净额不符，已取消本次落账', 409, 'STOCK_INIT_BALANCE_MISMATCH')
+        throw new AppError('期初库存条码的数量变动与逐箱核实净额不符，已取消本次落账', 409, 'STOCK_INIT_BALANCE_MISMATCH')
       }
 
       if (updates.length) {

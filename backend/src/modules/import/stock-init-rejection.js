@@ -5,7 +5,7 @@ const AppError = require('../../utils/AppError')
 // 只有声明支持原键拒绝回查的客户端才能留下失败终态。既有调用仍按原约定整笔回滚。
 async function beginInitRejection(conn, version, state, batchId, itemId = null) {
   if (version == null) return null
-  if (version !== 1) throw new AppError('期初回执版本不支持，请更新客户端', 400, 'STOCK_INIT_RECEIPT_VERSION')
+  if (version !== 1) throw new AppError('不支持当前期初操作结果的版本，请更新客户端', 400, 'STOCK_INIT_RECEIPT_VERSION')
   const action = itemId == null ? 'stock_init.complete.' + batchId : 'stock_init.verify.' + itemId
   if (!state.enabled || state.replay || state.action !== action || !state.id || !state.userId) {
     throw new AppError('期初原操作身份无法确认，请核对后重试', 500)

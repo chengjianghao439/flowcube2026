@@ -1004,7 +1004,7 @@ async function adjustContainerStock(conn, {
   return { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted }
 }
 
-const specificMismatch = () => new AppError('扫码实扣与容器或整仓余量不一致，请核对后重试', 409, 'INVENTORY_MOVEMENT_MISMATCH')
+const specificMismatch = () => new AppError('扫码实扣数量与库存条码余量或整仓余量不一致，请核对后重试', 409, 'INVENTORY_MOVEMENT_MISMATCH')
 
 function specificDemand({ productId, productName = '该商品', allocations }) {
   if (!Array.isArray(allocations) || !allocations.length) {

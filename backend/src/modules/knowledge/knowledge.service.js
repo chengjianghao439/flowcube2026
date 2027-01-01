@@ -730,7 +730,7 @@ async function searchKnowledge({ query = '', categoryId = null, productId = null
   const scoreSql = scoreExprParts.length ? scoreExprParts.join(' + ') : '1'
   const [rows] = await pool.query(
     `SELECT c.id AS chunk_id, c.document_id, c.chunk_index, c.heading, c.content,
-            d.title, d.doc_type, d.scope_type, d.updated_at,
+            d.title, d.doc_type, d.scope_type, d.updated_at, d.version,
             (${scoreSql}) AS relevance
        FROM ai_kb_chunks c
        JOIN ai_kb_documents d ON d.id = c.document_id
@@ -773,6 +773,7 @@ async function searchKnowledge({ query = '', categoryId = null, productId = null
     hits.push({
       chunkId: Number(r.chunk_id),
       documentId: docId,
+      version: Number(r.version || 1),
       title: r.title,
       docType: r.doc_type,
       scopeType: r.scope_type,

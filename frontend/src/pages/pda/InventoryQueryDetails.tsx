@@ -98,7 +98,7 @@ export function InventoryQueryDetails<T>({ rows, containerPage, pagination, prod
                 <span role="status">翻页失败，仍显示第 {page} 页</span>
                 <Button type="button" size="pda" variant="outline" className="px-3" disabled={busy} onClick={() => go(state.page)}>重试翻页</Button>
               </div>
-            ) : state && <p role="status" className="text-center text-xs text-muted-foreground">正在读取第 {state.page} 页…</p>}
+            ) : state && <p role="status" className="text-center text-xs text-muted-foreground">正在加载第 {state.page} 页…</p>}
           </div>
           {page <= pages && children(containerPage ? rows : rows.slice((page - 1) * pageSize, page * pageSize))}
         </>

@@ -14,6 +14,12 @@ describe('完整图表分类标签', () => {
       expect(html).not.toContain('…')
     }
   })
+  it('少量分类按实际行数收起，多行长名称仍有足够空间', () => {
+    const pair = categoryChartHeight(['甲', '乙'])
+    expect(pair).toBeLessThan(200)
+    expect(categoryChartHeight(['甲', '乙', '丙', '丁'])).toBeGreaterThan(pair)
+    expect(categoryChartHeight(Array(10).fill('短名'))).toBeGreaterThanOrEqual(400)
+  })
   it('根据最长标签增加每行空间，避免多行标签互相重叠', () => {
     const names = ['短名', '仓库'.repeat(80)]
     const maxLines = Math.max(...names.map(n => splitChartLabel(n).length))

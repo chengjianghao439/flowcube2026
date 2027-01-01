@@ -266,7 +266,7 @@ it('切换服务器取消原口径读取并关闭旧窗口', async () => {
     return new Promise(() => {})
   })
   const form = await computeForm()
-  expect(form.getByText(/正在读取/)).toBeTruthy()
+  expect(form.getByText('正在加载本仓统计口径…')).toBeTruthy()
   try {
     await act(async () => { setApiClientBaseURL('http://127.0.0.1:12443/api') })
     expect(signal?.aborted).toBe(true)

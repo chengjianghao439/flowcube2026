@@ -185,7 +185,7 @@ test('校正成功响应缺少预占明细不能报成功，自动重读仅一�
   await settle()
   expect(write()).toHaveBeenCalledTimes(1)
   expect(read()).toHaveBeenCalledTimes(2)
-  expect(getByRole(host, 'alert').textContent).toContain('校正回执不完整')
+  expect(getByRole(host, 'alert').textContent).toContain('校正结果不完整')
   expect(notice.success).not.toHaveBeenCalled()
 })
 
