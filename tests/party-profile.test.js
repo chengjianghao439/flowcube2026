@@ -123,6 +123,12 @@ function deletionFixture(kind, { reference, pending = false, missing = false, fa
       events.push(locked ? 'lock' : 'read')
       return [missing ? [] : [{ id: 8 }]]
     }
+    if (kind === 'warehouses' && sql.startsWith('SELECT 1 FROM user_warehouse_scope s')) {
+      assert.ok(inTransaction && locked, '检查账号授权前须持有仓库主档锁')
+      assert.equal(sql.replace(/\s+/g, ' '), 'SELECT 1 FROM user_warehouse_scope s JOIN sys_users u ON u.id = s.user_id AND u.deleted_at IS NULL AND u.role_id <> 1 WHERE s.warehouse_id = ? LIMIT 1')
+      events.push('user_warehouse_scope')
+      return [reference === 'user_warehouse_scope' ? [{ found: 1 }] : []]
+    }
     const table = sql.match(/^SELECT 1 FROM (\w+) WHERE /)?.[1]
     if (table) {
       events.push(table)
@@ -166,6 +172,13 @@ for (const [kind, reference] of [
     assert.deepEqual(f.events.slice(-3), [reference, 'rollback', 'release'])
   })
 }
+test('仓库仍用于非管理员账号授权时禁止删除，仓库主档锁内复查后回滚释放', async () => {
+  const linked = deletionFixture('warehouses', { reference: 'user_warehouse_scope' })
+  await assert.rejects(linked.remove(), e => e.statusCode === 409 && e.code === 'WAREHOUSE_IN_USER_SCOPE')
+  assert.deepEqual(linked.events.slice(0, 2), ['begin', 'lock'])
+  assert.deepEqual(linked.events.slice(-3), ['user_warehouse_scope', 'rollback', 'release'])
+  assert.ok(!linked.events.includes('write'))
+})
 test('仅销售行引用的仓库也禁止删除，越仓调用仍受原仓范围限制', async () => {
   const linked = deletionFixture('warehouses', { reference: 'sale_order_items' })
   await assert.rejects(linked.remove(), e => e.statusCode === 409)
@@ -177,6 +190,7 @@ for (const kind of ['customers', 'suppliers', 'warehouses']) {
   test(kind + ' 未引用可软删，原行已删及写入失败时回滚释放', async () => {
     const unused = deletionFixture(kind)
     await unused.remove()
+    if (kind === 'warehouses') assert.equal(unused.events.at(-4), 'user_warehouse_scope')
     assert.deepEqual(unused.events.slice(0, 2), ['begin', 'lock'])
     assert.deepEqual(unused.events.slice(-3), ['write', 'commit', 'release'])
     const missing = deletionFixture(kind, { missing: true })

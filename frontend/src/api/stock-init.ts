@@ -102,10 +102,10 @@ export const getStockInitBatchApi = (id: number) =>
 export const cancelStockInitBatchApi = (id: number, expectedReviewVersion: string, config?: AxiosRequestConfig) =>
   client.post<null>(`/import/stock-batches/${id}/cancel`, { expectedReviewVersion }, { ...config, skipGlobalError: true, automaticReplay: false })
 
-function stockInitHeaders(requestKey: string) {
+function requireStockInitKey(requestKey: string) {
   const key = requestKey?.trim()
   if (!key || key.length > 128) throw new Error('期初请求键无效，请核对原操作')
-  return withRequestKeyHeaders(key, { 'X-Client': 'pda' })
+  return key
 }
 
 export const verifyStockInitItemApi = async (
@@ -133,7 +133,7 @@ export const verifyStockInitItemApi = async (
   }>(`/import/stock-batches/${batchId}/items/${itemId}/verify`, { ...body, receiptVersion: 1 }, {
     ...config,
     automaticReplay: false,
-    headers: stockInitHeaders(requestKey),
+    headers: withRequestKeyHeaders(requireStockInitKey(requestKey), { 'X-Client': 'pda' }),
     skipGlobalError: true,
   })
 
@@ -188,6 +188,6 @@ export const completeStockInitBatchApi = async (
       ...config,
       skipGlobalError: true,
       automaticReplay: false,
-      headers: stockInitHeaders(requestKey),
+      headers: withRequestKeyHeaders(requireStockInitKey(requestKey), { 'X-Client': 'pda' }),
     },
   )

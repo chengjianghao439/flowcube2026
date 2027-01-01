@@ -482,6 +482,23 @@ test('待上架保留条码、收货号和数量，来源采购号按相同范�
   assert.equal(reads, 2)
 })
 
+// Node 22.13 的 SQLite 没有 isTransaction。直接开始并结束探测事务，遗留事务会拒绝嵌套 BEGIN。
+function assertSnapshotClosed(db) {
+  db.exec('BEGIN; ROLLBACK')
+  if ('isTransaction' in db) assert.equal(db.isTransaction, false)
+}
+
+test('快照连接若带着未结束的事务释放，探测必须失败且不能替它回滚', () => {
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('BEGIN')
+    assert.throws(() => assertSnapshotClosed(db), /within a transaction/)
+    db.exec('ROLLBACK')
+    assertSnapshotClosed(db)
+  } finally { db.close() }
+})
+
 // C7 从 A 整箱调到 B，仍保留来源 IT-13。C8 是巧合同 ID 的手工记录。IT-11 虽在 B，采购单在 A。
 function inboundRelatedReader(t, { oversize = false } = {}) {
   const { DatabaseSync } = require('node:sqlite')
@@ -575,7 +592,7 @@ function inboundRelatedReader(t, { oversize = false } = {}) {
           return pool.query(sql, params)
         },
         async commit() { db.exec('COMMIT') }, async rollback() { db.exec('ROLLBACK') },
-        release() { assert.equal(db.isTransaction, false) },
+        release() { assertSnapshotClosed(db) },
       }
     },
   }

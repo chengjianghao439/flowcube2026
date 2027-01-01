@@ -154,6 +154,8 @@
 - `npm run test:prelaunch-runtime` 验证日志清理每轮的 SQL 数、时间、空批、短批和重入保护。`npm run smoke:retention-reprint-owned` 还验证扫码保留期。覆盖待拣到待出库、两个终态、任务缺失、作业持锁、清理前归属或时间变化及 1,501 条过期记录分批处理。
 - `npm run smoke:retention-reprint-owned` 按申请、逐箱核实、撤回三个步骤测试。要验证执行时的冲突，先满足前置条件，再制造目标冲突。调拨在途异常按调入仓登记、ERP 批准、PDA 核销复验。
 - `FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 在同一专属库串行保留前序作业。销售改单和拣货取消须按同仓待分格队列准备足量格位，不抢占前序任务的格位。分拣、复核、建箱失败要在对应步骤报告，建箱成功后才使用箱号。
+- `npm run test:contract-scanners` 逐项核对 PDA 请求头。期初核实和落账在各自请求处声明 PDA 标识，保留请求键校验和禁止自动重发。浏览器库存查询夹具分别返回库位、货架的业务错误码，成功容器必须带设备所在仓库编号。
+- `npm run test:party-profile` 在仓库锁内核对账号授权。仍有非管理员授权时应返回 409 并回滚，未引用的仓库可软删。`npm run test:security-scan-remediation` 在 Node 22.13 上用 SQLite 事务探测检查读取连接已释放事务，未提交或未回滚时必须报错。
 - `npm run smoke:qa-followup-browser` 和 `npm run smoke:login-supplier-browser` 使用真实浏览器与合成数据。拣货和分拣场景分别赋予合成账号对应的查看、执行和现场作业权限，库存查询及模板场景按各自权限验收。运行后确认命名会话已退出。
 
 ### 出库实扣、预占与容器锁序
