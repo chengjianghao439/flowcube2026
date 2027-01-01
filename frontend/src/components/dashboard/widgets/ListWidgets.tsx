@@ -1,18 +1,19 @@
 import { approvalSource, approvalNavigationPath, pendingApprovalRowKey, pendingApprovalProgress, pendingApprovalTime, pendingApprovalAmountLabel, pendingApprovalAmount } from '@/lib/approvalBusiness'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import {
   AlertTriangle, Truck, ScanLine, HandCoins, Wallet, ListTodo, Users, Building2, TriangleAlert, ChevronRight, ClipboardCheck,
 } from 'lucide-react'
 import { WidgetShell } from '../WidgetShell'
+import { canOpenWorkbenchPath } from '@/lib/workbench'
 import { money, EMPTY_HINT } from '../chartTheme'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { formatDisplayDate } from '@/lib/dateTime'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import type { AgingParty } from '@/api/payments'
 import {
-  useLowStock, useIncomingPurchases, usePdaPerformance, useAging,
+  useLowStock, useIncomingPurchases, useWarehouseOps, useAging,
   useRoleWorkbench, useSaleStats, usePurchaseStats, usePdaAnomaly,
   usePendingApprovalsBrief,
 } from '@/hooks/useDashboard'
@@ -88,9 +89,9 @@ export function BoardIncoming() {
   const addTab = useWorkspaceStore(s => s.addTab)
   const total = data ? data.dueToday.length + data.dueThisWeek.length + data.overdue.length : 0
   const cols = ([
-    { key: 'overdue' as const, label: '已逾期未到货', tone: 'text-destructive-ink' },
-    { key: 'dueToday' as const, label: '今日待到货', tone: 'text-warning-ink' },
-    { key: 'dueThisWeek' as const, label: '本周待到货', tone: 'text-foreground' },
+    { key: 'overdue' as const, label: '已过预计日期', tone: 'text-destructive-ink' },
+    { key: 'dueToday' as const, label: '预计今天到货', tone: 'text-warning-ink' },
+    { key: 'dueThisWeek' as const, label: '未来 7 天', tone: 'text-foreground' },
   ])
   function openPurchase(id: number, orderNo: string) {
     if (!canPurchase) return
@@ -99,9 +100,10 @@ export function BoardIncoming() {
   }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="到货看板" icon={Truck} tone="warning" scrollBody
-      action={data && data.overdue.length > 0 ? <SoftStatusLabel label={`${data.overdue.length} 逾期`} tone="danger" /> : undefined}>
+      action={data && data.overdue.length > 0 ? <SoftStatusLabel label={`${data.overdue.length} 单已过预计日期`} tone="danger" /> : undefined}>
       {total === 0 ? <p className={EMPTY_HINT}>近期无待到货采购单</p> : (
         <div className="dashboard-incoming-grid grid grid-cols-1 gap-4">
+          <p className="col-span-full text-xs text-muted-foreground">按预计到货日分组，包含草稿和已提交的未收清采购单。</p>
           {cols.map(col => (
             <div key={col.key}>
               <p className={`mb-2 text-xs font-medium ${col.tone}`}>{col.label}（{data?.[col.key].length ?? 0}）</p>
@@ -154,40 +156,35 @@ export function BoardIncoming() {
   )
 }
 
-// —— 今日 PDA 作业（report.view）——
+// 今日作业只取一次仓库运营汇总，人员明细由运营看板展示。
 export function ListPdaPerf() {
-  const { data, isLoading, error, refetch } = usePdaPerformance()
-  const ops = data?.operators ?? []
+  const { data, isLoading, error, refetch } = useWarehouseOps()
+  const navigate = useNavigate()
+  const addTab = useWorkspaceStore(s => s.addTab)
+  const rows = [
+    ['已出库任务', data?.summary.shippedToday],
+    ['扫码次数', data?.summary.scanCount],
+    ['扫码异常', data?.summary.errorCount],
+    ['当前拣货中任务', data?.summary.pickingNow],
+  ] as const
+  const path = '/reports/warehouse-ops'
   return (
-    <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="今日 PDA 作业" icon={ScanLine} tone="info" scrollBody>
-      <div className="grid grid-cols-2 divide-x divide-border border-b border-border pb-3">
-        <div className="min-w-0 px-2 py-2">
-          <p className="text-xs text-muted-foreground">今日扫码量</p>
-          <p className="mt-0.5 text-2xl font-semibold tabular-nums text-primary">{data?.today.scanCount ?? '—'}</p>
-        </div>
-        <div className="min-w-0 px-2 py-2">
-          <p className="text-xs text-muted-foreground">今日拣货量</p>
-          <p className="mt-0.5 text-2xl font-semibold tabular-nums text-foreground">{data ? data.today.pickQty.toFixed(0) : '—'}</p>
-        </div>
+    <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="今日仓库作业" icon={ScanLine} tone="info" scrollBody
+      action={<button type="button" className="text-sm text-primary hover:underline" onClick={() => {
+        if (addTab({ key: path, title: '仓库运营', path })) navigate(path)
+      }}>查看仓库运营</button>}>
+      <div className="grid grid-cols-2 gap-3">
+        {rows.map(([label, count]) => <div key={label}>
+          <p className="text-xs text-muted-foreground">{label}</p>
+          <strong className="text-xl tabular-nums">{count ?? '—'}</strong>
+        </div>)}
       </div>
-      {ops.length > 0 ? (
-        <div className="mt-3 space-y-1">
-          <p className="mb-1 text-xs font-medium text-muted-foreground">操作员排行</p>
-          {ops.slice(0, 5).map((op, i) => (
-            <div key={op.operatorId} className="flex items-center gap-3 rounded-lg px-2 py-1.5 transition-colors hover:bg-muted/40">
-              <span className={`w-4 text-center text-xs font-bold ${i === 0 ? 'text-warning-ink' : i === 1 ? 'text-muted-foreground' : i === 2 ? 'text-warning-ink' : 'text-muted-foreground'}`}>{i + 1}</span>
-              <p className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere] text-sm font-medium text-foreground">{op.operatorName}</p>
-              <span className="text-xs text-muted-foreground"><span className="font-semibold text-foreground">{op.scanCount}</span> 次 · <span className="font-semibold text-foreground">{op.pickQty.toFixed(0)}</span> 件</span>
-            </div>
-          ))}
-        </div>
-      ) : <p className="mt-4 text-center text-sm text-muted-foreground">今日暂无 PDA 扫码记录</p>}
     </WidgetShell>
   )
 }
 
 // —— 催收 / 催付 Top（payment.view）——
-function PartyTable({ parties, empty }: { parties: AgingParty[]; empty: string }) {
+export function PartyTable({ parties, empty }: { parties: AgingParty[]; empty: string }) {
   if (parties.length === 0) return <p className={EMPTY_HINT}>{empty}</p>
   return (
     <div className="divide-y divide-border">
@@ -214,15 +211,30 @@ export function ListCollectTop() {
 }
 export function ListPayTop() {
   const { data, isLoading, error, refetch } = useAging()
+  const navigate = useNavigate()
+  const addTab = useWorkspaceStore(s => s.addTab)
+  const path = '/payments/payable'
+  const payable = data?.payable
   return (
-    <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="催付 Top（应付敞口）" icon={Wallet} tone="warning" scrollBody>
-      <PartyTable parties={data?.payable.topParties ?? []} empty="暂无应付敞口" />
+    <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="应付跟进" icon={Wallet} tone="warning" scrollBody
+      action={<button type="button" className="text-sm text-primary hover:underline" onClick={() => {
+        if (addTab({ key: path, title: '供应商账款', path })) navigate(path)
+      }}>查看账款</button>}>
+      {payable && <div className="mb-3">
+        <p className="text-xs text-muted-foreground">未清应付 · {payable.totalCount} 笔</p>
+        <strong className="text-xl tabular-nums">{money(payable.total)}</strong>
+        <p className="mt-2 text-xs text-muted-foreground">按账龄逾期 {payable.overdueCount} 笔 · {money(payable.overdueAmount)}</p>
+        <p className="mt-1 text-xs text-muted-foreground">未填到期日的账款按创建日计算账龄。</p>
+      </div>}
+      {!!payable?.topParties?.length && <h3 className="border-t border-border pt-3 text-sm font-medium">主要供应商 · 按未清余额排序</h3>}
+      <PartyTable parties={payable?.topParties ?? []} empty="暂无应付明细" />
     </WidgetShell>
   )
 }
 
 // —— 角色工作台（report.view）——
 export function BoardWorkbench() {
+  const { can } = usePermission()
   const { data, isLoading, error, refetch } = useRoleWorkbench()
   const navigate = useNavigate()
   const addTab = useWorkspaceStore(s => s.addTab)
@@ -232,12 +244,12 @@ export function BoardWorkbench() {
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="待处理与关注" className={data && !error && !isLoading && cards.length === 0 ? 'dashboard-workbench-empty' : undefined} icon={ListTodo} tone="primary" scrollBody
       action={<div className="flex items-center gap-3">
         {data && data.summary.totalAlerts > 0 && <SoftStatusLabel label="有岗位关注事项" tone="warning" />}
-        <button type="button" className="text-sm text-primary hover:underline" onClick={() => go('/approvals/pending', '待我审批')}>进入审批中心</button>
+        {canOpenWorkbenchPath('/approvals/pending', can) && <button type="button" className="text-sm text-primary hover:underline" onClick={() => go('/approvals/pending', '待我审批')}>进入审批中心</button>}
       </div>}>
-      {cards.length === 0 ? <p className="text-sm text-muted-foreground">暂无待处理事项。</p> : (
+      {cards.length === 0 ? <p className="text-sm text-muted-foreground">当前没有需要跟进的仓库或销售事项。</p> : (
         <div className="grid gap-x-4 gap-y-1 grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))]">
           {cards.map(c => (
-            <button key={c.key} type="button" onClick={() => go(c.path, c.title)}
+            <button key={c.key} type="button" onClick={() => c.count > 1 ? go('/reports/role-workbench', '待办中心') : go(c.path, c.title)}
               className="flex w-full items-center gap-3 dashboard-row-action border-b border-border px-2 py-3 text-left">
               <SoftStatusLabel label={String(c.count)} tone={c.accent === 'rose' ? 'danger' : c.accent === 'amber' ? 'warning' : c.accent === 'emerald' ? 'success' : 'info'} />
               <div className="min-w-0 flex-1">
@@ -305,9 +317,10 @@ export function ListPendingApprovals() {
   const total = data?.pagination.total ?? 0
   function go(path: string, title: string) { addTab({ key: path, title, path }); navigate(path) }
   return (
-    <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="待我审批" icon={ClipboardCheck} tone="warning" scrollBody
+    <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="待我审批" icon={ClipboardCheck} tone={total ? 'warning' : 'primary'} scrollBody
+      className={!isLoading && !error && !total ? 'dashboard-workbench-empty' : undefined}
       action={total > 0 ? <SoftStatusLabel label={`${total} 件待办`} tone="warning" /> : undefined}>
-      {list.length === 0 ? <p className={EMPTY_HINT}>暂无待你审批的单据</p> : (
+      {list.length === 0 ? <p className="text-sm text-muted-foreground">暂无待你审批的单据</p> : (
         <div className="space-y-1">
           {list.slice(0, 5).map(item => (
             <button
@@ -334,6 +347,11 @@ export function ListPendingApprovals() {
             </button>
           ))}
         </div>
+      )}
+      {canOpenWorkbenchPath('/approvals/pending', can) && total > 5 && (
+        <Link to="/approvals/pending" className="dashboard-row-action mt-2 block w-full px-2 py-2 text-sm text-primary">
+          查看全部 {total} 件待办
+        </Link>
       )}
     </WidgetShell>
   )

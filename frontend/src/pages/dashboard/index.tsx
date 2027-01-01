@@ -9,6 +9,8 @@ import { EditModeBadge } from '@/components/shared/EditModeBadge'
 import { usePermission } from '@/hooks/usePermission'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { TabPathContext } from '@/components/layout/TabPathContext'
+import { useAuthStore } from '@/store/authStore'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { toast } from '@/lib/toast'
 import { cn } from '@/lib/utils'
 import {
@@ -16,7 +18,7 @@ import {
 } from '@/hooks/useDashboard'
 import {
   WIDGETS, WIDGET_MAP, CATEGORY_LABEL, CATEGORY_ORDER,
-  buildDefaultLayout, buildAllLayout, mergeLayout, type WidgetCategory,
+  buildDefaultLayout, buildAllLayout, mergeLayout, addWidget, inWidgetLibrary, type WidgetCategory,
 } from '@/components/dashboard/registry'
 import type { DashboardLayout, DashboardWidgetLayout } from '@/types/dashboard'
 import '@/components/dashboard/dashboard.css'
@@ -56,11 +58,13 @@ function ReadOnlyWidget({ widget, className }: { widget: DashboardWidgetLayout; 
 }
 
 export default function DashboardPage() {
-  const { can } = usePermission()
-  const { data: saved, isLoading } = useDashboardLayout()
+  const { can, roleId } = usePermission()
+  const roleCode = useAuthStore(s => s.user?.roleCode) ?? ''
+  const { data: saved, isLoading, error, refetch } = useDashboardLayout()
   const saveMut = useSaveDashboardLayout()
 
-  const merged = useMemo(() => mergeLayout(saved), [saved])
+  const recommended = buildDefaultLayout(roleCode, can, roleId)
+  const merged = mergeLayout(saved, recommended)
   const allLayout = useMemo(buildAllLayout, [])
 
   const [layoutMode, setLayoutMode] = useState<'view' | 'edit' | 'preview'>('view')
@@ -118,7 +122,7 @@ export default function DashboardPage() {
   // 渲染的可见小组件：显示 + 有权限
   const visible = layout.widgets.filter(w => WIDGET_MAP[w.id] && w.visible && allowed[w.id])
   // 组件库可添加：隐藏 + 有权限
-  const addable = layout.widgets.filter(w => WIDGET_MAP[w.id] && !w.visible && allowed[w.id])
+  const addable = layout.widgets.filter(w => inWidgetLibrary(w.id) && !w.visible && allowed[w.id])
 
   // ── 编辑操作 ──────────────────────────────────────────────────────────────
   function startEdit(layout = merged) {
@@ -137,7 +141,11 @@ export default function DashboardPage() {
     const original = new Map(merged.widgets.map(widget => [widget.id, widget]))
     startEdit({ widgets: allLayout.widgets.map(widget => allowed[widget.id] ? widget : original.get(widget.id) ?? widget) })
   }
-  function resetDefault() { setDraft(buildDefaultLayout()); toast.success('已载入推荐布局，保存后生效') }
+  function resetDefault() {
+    setDraft(recommended)
+    setLibOpen(false)
+    toast.success('已载入岗位推荐，保存后生效')
+  }
   async function save() {
     if (!draft || !hasChanges || saveMut.isPending) return
     try {
@@ -158,12 +166,7 @@ export default function DashboardPage() {
   const hide = (id: string) => patch(ws => ws.map(w => w.id === id ? { ...w, visible: false } : w))
   const resize = (id: string, delta: number) =>
     patch(ws => ws.map(w => w.id === id ? { ...w, w: Math.min(4, Math.max(1, w.w + delta)) } : w))
-  const add = (id: string) => patch(ws => {
-    const cur = ws.find(w => w.id === id)
-    const rest = ws.filter(w => w.id !== id)
-    rest.push({ id, visible: true, w: cur?.w ?? WIDGET_MAP[id]?.defaultW ?? 2 })
-    return rest
-  })
+  const add = (id: string) => patch(ws => addWidget(ws, id, allowed))
   const reorder = (from: string, overId: string) => {
     if (from === overId) return
     patch(ws => {
@@ -185,12 +188,17 @@ export default function DashboardPage() {
     reorder(current.id, target.id)
   }
 
+  if (error && !saved && !editing) {
+    return <QueryErrorState error={error} onRetry={() => void refetch()} />
+  }
+
   // ── 渲染 ──────────────────────────────────────────────────────────────────
   return (
     <div className="space-y-4">
       <PageHeader title="仪表盘"
         description={previewing ? '查看当前权限下的全部卡片。'
-          : editing ? '拖拽卡片或使用上移、下移按钮调整顺序，完成后保存。' : '查看待办、经营指标与个人工具。'}
+          : editing ? '可调整卡片顺序和宽度，或载入岗位推荐。保存后生效。'
+          : saved ? '自定义布局' : '按当前岗位和权限推荐'}
         status={previewing ? <EditModeBadge label="布局预览" /> : editing ? <EditModeBadge /> : undefined}
         actions={<div className="flex flex-wrap items-center gap-2">
           {previewing ? (
@@ -200,8 +208,8 @@ export default function DashboardPage() {
             </>
           ) : !editing ? (
             <>
-              <Button variant="outline" onClick={() => setLayoutMode('preview')}>预览全部卡片</Button>
-              <Button variant="outline" onClick={() => startEdit()}>编辑仪表盘</Button>
+              <Button variant="outline" disabled={isLoading} onClick={() => setLayoutMode('preview')}>预览全部卡片</Button>
+              <Button variant="outline" disabled={isLoading} onClick={() => startEdit()}>编辑仪表盘</Button>
             </>
           ) : (
             <>
@@ -209,7 +217,7 @@ export default function DashboardPage() {
                 组件库
                 {addable.length > 0 && <span className="ml-1 rounded-[6px] bg-accent px-1.5 text-xs text-accent-foreground tabular-nums">{addable.length}</span>}
               </Button>
-              <Button variant="outline" onClick={resetDefault}>
+              <Button variant="outline" title="按当前岗位和权限载入推荐布局" onClick={resetDefault}>
                 载入推荐
               </Button>
               <Button variant="outline" onClick={cancelEdit}>

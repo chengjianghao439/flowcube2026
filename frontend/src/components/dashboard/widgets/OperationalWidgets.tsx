@@ -23,7 +23,6 @@ import {
   useAging,
   usePendingApprovalsBrief,
   useCreditWarning,
-
 } from '@/hooks/useDashboard'
 import { usePermission } from '@/hooks/usePermission'
 import { useWorkspaceStore } from '@/store/workspaceStore'
@@ -31,6 +30,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { Button } from '@/components/ui/button'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { PartyTable } from './ListWidgets'
 import { WidgetShell } from '../WidgetShell'
 import { StatTile } from '../StatTile'
 import { money } from '../chartTheme'
@@ -96,7 +96,7 @@ export function BoardSalesActions() {
       label: '待处理采购',
       hint: '草稿与已提交的采购订单',
       count: data?.pendingPurchaseOrders,
-      path: '/purchase',
+      path: '/purchase?range=all',
       permission: PERMISSIONS.PURCHASE_ORDER_VIEW,
     },
   ].filter((row) => can(row.permission))
@@ -182,7 +182,7 @@ function CreditRisk({onOpen}:{onOpen:()=>void}) {
   const { data, error } = useCreditWarning()
   return (
     <RiskRow label="客户授信超限" count={data?.overCount} unit="家" icon={Gauge} error={!!error}
-      onClick={onOpen} hint="核对额度与当前使用情况" />
+      onClick={onOpen} hint={data?.highRiskCount ? `另有 ${data.highRiskCount} 家接近额度` : '核对额度与当前使用情况'} />
   )
 }
 function StockRisk({onOpen}:{onOpen:()=>void}) {
@@ -196,31 +196,30 @@ export function BoardBusinessRisk() {
   const [risk,setRisk]=useState<'stock'|'credit'|null>(null)
   const { can } = usePermission()
   const open = useOpenPage()
+  const canReplenish = can([PERMISSIONS.PROCUREMENT_PLAN_VIEW, PERMISSIONS.REPORT_VIEW])
   return (
     <WidgetShell title="需要关注" icon={ShieldAlert} scrollBody>
       {risk && <Suspense fallback={null}><RiskDetails key={risk} kind={risk} onClose={()=>setRisk(null)}/></Suspense>}
       {can(PERMISSIONS.PAYMENT_VIEW) && <ReceivableRisk />}
       {can(PERMISSIONS.SALE_CREDIT_VIEW) && <CreditRisk onOpen={()=>setRisk('credit')}/>}
       {can(PERMISSIONS.DASHBOARD_VIEW) && <StockRisk onOpen={()=>setRisk('stock')}/>}
-      <div className="px-2 pt-3">
-        <p className="mb-2 text-xs font-medium text-muted-foreground">快捷发起</p>
-        <div className="flex flex-wrap gap-2">
-          {can(PERMISSIONS.SALE_ORDER_CREATE) && (
-            <Button size="sm" onClick={() => open('/sale/new', '新建销售单')}>
-              <Plus className="h-3.5 w-3.5" />
-              新建销售单
-            </Button>
-          )}
-          {can(PERMISSIONS.PURCHASE_ORDER_CREATE) && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => open('/purchase/new', '新建采购单')}
-            >
-              新建采购单
-            </Button>
-          )}
-        </div>
+      <div className="flex flex-wrap gap-2 px-2 pt-2 empty:hidden">
+        {canReplenish && <Button size="sm" variant="outline" onClick={() => open('/procurement', '采购计划与补货')}>补货建议</Button>}
+        {can(PERMISSIONS.SALE_ORDER_CREATE) && (
+          <Button size="sm" onClick={() => open('/sale/new', '新建销售单')}>
+            <Plus className="h-3.5 w-3.5" />
+            新建销售单
+          </Button>
+        )}
+        {can(PERMISSIONS.PURCHASE_ORDER_CREATE) && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => open('/purchase/new', '新建采购单')}
+          >
+            新建采购单
+          </Button>
+        )}
       </div>
     </WidgetShell>
   )
@@ -239,7 +238,7 @@ export function ReceivableDueDistribution() {
   const total = buckets.reduce((n, b) => n + b.amount, 0)
   return (
     <WidgetShell
-      title="应收到期分布"
+      title="应收跟进"
       icon={CalendarClock}
       scrollBody
       action={
@@ -261,9 +260,8 @@ export function ReceivableDueDistribution() {
         </p>
       ) : (
         <>
-          <p className="text-xs text-muted-foreground">
-            按未收余额汇总，优先跟进逾期与临近到期账款。
-          </p>
+          <p className="text-xs text-muted-foreground">未清应收 · {data?.receivable.totalCount} 笔</p>
+          <strong className="text-xl tabular-nums">{money(data?.receivable.total)}</strong>
           <div
             className="my-4 flex h-2 overflow-hidden rounded bg-muted"
             aria-hidden
@@ -298,6 +296,13 @@ export function ReceivableDueDistribution() {
           <p className="mt-3 text-xs text-muted-foreground">
             今日到期不算逾期；未设置到期日的账款单独列示。
           </p>
+          {!!data?.receivable.topParties?.length && (
+            <details className="mt-3 border-t border-border pt-3">
+              <summary className="cursor-pointer text-sm font-medium">主要客户 · 按未清余额排序</summary>
+              <p className="mt-2 text-xs text-muted-foreground">以下按账龄统计，缺少到期日时按创建日计算。</p>
+              <PartyTable parties={data.receivable.topParties} empty="暂无应收明细" />
+            </details>
+          )}
           {total === 0 && (
             <SoftStatusLabel label="暂无未清应收" tone="success" />
           )}

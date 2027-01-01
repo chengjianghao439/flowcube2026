@@ -262,6 +262,8 @@ test('仪表盘待处理与关注沿用岗位动作，无已退役的履约摘�
     await settle()
     expect(host.textContent).toContain('打印失败待补打')
   })
+  expect(button('进入审批中心')).toBeUndefined()
+  await act(async () => useAuthStore.getState().updateUser({ permissions: [P.DASHBOARD_VIEW, P.REPORT_VIEW, P.INBOUND_ORDER_VIEW, P.PAYMENT_VIEW, P.APPROVAL_TASK_VIEW] }))
   expect(button('进入审批中心')).toBeTruthy()
   expect(host.textContent).not.toContain('履约事项')
   expect(retiredIssues).not.toHaveBeenCalled()

@@ -19,7 +19,10 @@ vi.mock('@/hooks/useDashboard', () => ({
   useLowStock: () => ({ data: [] }),
   useDashboardSummary: () => ({ data: { pendingPurchaseOrders: 3 }, isLoading: false }),
 }))
-vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: (permission: string) => state.permissions === null || state.permissions.has(permission) }) }))
+vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ roleId: state.permissions === null ? 1 : 5, can: (permission: string | readonly string[]) => {
+  const { permissions } = state
+  return permissions === null || (typeof permission === 'string' ? permissions.has(permission) : permission.some(p => permissions.has(p)))
+} }) }))
 vi.mock('@/components/dashboard/registry', async importOriginal => {
   const original = await importOriginal<typeof import('@/components/dashboard/registry')>()
   return { ...original, WIDGET_MAP: Object.fromEntries(Object.entries(original.WIDGET_MAP).map(([id, def]) => [id, { ...def, Component: () => <span>{def.title}</span> }])) }
@@ -65,6 +68,29 @@ test('保存的跨分区顺序及指标/业务卡交错顺序在展示页原样�
   await act(async () => root.render(<MemoryRouter initialEntries={['/dashboard']}><DashboardPage /></MemoryRouter>))
   expect(ids()).toEqual(order)
   expect(host.querySelector('[data-widget-id="system-version"]')?.className).toContain('lg:col-span-4')
+})
+
+test('已有旧卡仍可调整，组件库只提供合并版，取消不会覆盖之前的自定义或空布局', async () => {
+  state.permissions = new Set([PERMISSIONS.DASHBOARD_VIEW, PERMISSIONS.PAYMENT_VIEW])
+  state.saved = { widgets: [{ id: 'kpi-receivable', visible: true, w: 3 }] }
+  await drawDashboard()
+  await click('编辑仪表盘')
+  const library = [...host.querySelectorAll('button')].find(el => el.textContent?.includes('组件库'))!
+  await act(async () => library.click())
+  expect(host.textContent).not.toContain('电子木鱼')
+  expect(host.textContent).not.toContain('今日运势')
+  const combined = [...host.querySelectorAll('button')].find(el => el.textContent?.startsWith('应收跟进'))!
+  await act(async () => combined.click())
+  expect(ids()).toEqual(['chart-receivable-due'])
+  expect(host.querySelector('[data-widget-id]')?.className).toContain('lg:col-span-3')
+  await click('取消')
+  expect(ids()).toEqual(['kpi-receivable'])
+  await click('编辑仪表盘')
+  await click('载入推荐')
+  expect(ids()).toEqual(['chart-receivable-due', 'list-pay-top'])
+  await click('取消')
+  expect(ids()).toEqual(['kpi-receivable'])
+  expect(state.save).not.toHaveBeenCalled()
 })
 
 test('系统版本从末尾拖到开头，保存及重新挂载后均保持第一张', async () => {
