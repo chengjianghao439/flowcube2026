@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 /**
  * PDA 采购退货专用队列  /pda/purchase-return
@@ -51,6 +52,7 @@ export default function PdaPurchaseReturnPage() {
   } = useInfiniteQuery({
     queryKey: ['pda-purchase-return-queue', stage, trimmedKeyword],
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
       getPurchaseReturnQueueApi({

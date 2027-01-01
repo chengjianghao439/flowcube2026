@@ -6,6 +6,7 @@
  * 展示该商品在当前待拣池中涉及的全部订单明细，支持跨订单连续扫码拣货，
  * 推荐库位默认收起（点击再展开），扫码时按当前选中的订单行落账并自动顺延下一单。
  */
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -318,8 +319,7 @@ export default function PdaPickingSkuPage() {
     queryFn: () => getMySkuPickDetailApi(productId),
     enabled: productId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline && productId > 0 ? 5_000 : false,
   })
 

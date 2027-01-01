@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getPdaTodoCountsApi } from '@/api/pda'
@@ -21,6 +22,8 @@ export function usePdaTodoCounts(deviceBound = true, warehouseId?: number | null
     queryKey: ['pda-todo-counts', warehouseId],
     queryFn: getPdaTodoCountsApi,
     enabled: deviceBound,
+    refetchOnMount: 'always',
+    ...pdaWorkRead,
     refetchInterval: deviceBound && visible && isOnline ? 30_000 : false,
     // 未绑定不发请求；已绑定设备的真实网络/认证失败仍走原错误提示。
     retry: 1,

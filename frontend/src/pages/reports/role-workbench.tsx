@@ -1,3 +1,4 @@
+import { activeWorkRead } from '@/lib/workQueryOptions'
 import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { DailyWork } from '@/components/shared/DailyWork'
 import { useEffect, useRef, useState } from 'react'
@@ -191,6 +192,7 @@ export default function RoleWorkbenchPage() {
   const notifications = useQuery({
     queryKey: ['notifications'],
     queryFn: getNotificationsApi,
+    ...activeWorkRead,
     enabled: pollNotifications,
     refetchInterval: pollNotifications ? 60_000 : false,
   })
@@ -202,6 +204,7 @@ export default function RoleWorkbenchPage() {
       page: 1,
       pageSize: 100,
     }, signal),
+    ...activeWorkRead,
     enabled: isActiveTab,
     refetchInterval: isActiveTab ? 60_000 : false,
   })

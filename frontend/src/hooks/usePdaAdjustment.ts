@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { useQuery } from '@tanstack/react-query'
 import { useWarehouseHandoffQuery } from './useWarehouseHandoffQuery'
 import { useNetworkStatus } from './useNetworkStatus'
@@ -9,6 +10,7 @@ export function usePdaPendingAdjustmentRequests() {
   return useWarehouseHandoffQuery({
     queryKey: ['pda-adjustment-requests-pending'],
     queryFn: () => getPendingAdjustmentRequestsApi().then(r => r ?? []),
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 15_000 : false,
   })
 }
@@ -19,6 +21,7 @@ export function usePdaPendingAdjustments() {
   return useWarehouseHandoffQuery({
     queryKey: ['pda-adjustments-pending'],
     queryFn: () => getPendingAdjustmentsApi().then(r => r ?? []),
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 15_000 : false,
   })
 }
@@ -30,7 +33,6 @@ export function usePdaAdjustmentDetail(adjustmentId: number) {
     queryFn: () => getAdjustmentDetailApi(adjustmentId),
     enabled: adjustmentId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
   })
 }

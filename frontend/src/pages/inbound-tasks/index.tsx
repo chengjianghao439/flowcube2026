@@ -1,3 +1,4 @@
+import { activeWorkRead } from '@/lib/workQueryOptions'
 import { AppliedDateRange } from '@/components/shared/AppliedDateRange'
 import { isInboundDraftEditable } from './inboundDraftEditable'
 import { useContext } from 'react'
@@ -121,6 +122,8 @@ export default function InboundTasksPage() {
       startDate: effectiveStartDate || undefined,
       endDate: effectiveEndDate || undefined,
     }, { signal, skipGlobalError: true }),
+    ...activeWorkRead,
+    enabled: isActiveTab,
     refetchInterval: isActiveTab ? 20_000 : false,
   })
   const total = data?.pagination?.total ?? 0

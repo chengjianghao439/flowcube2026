@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
@@ -44,8 +45,7 @@ export default function PdaTransferOutPage() {
     queryFn: () => getTransferDetailApi(transferId),
     enabled: transferId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: query => isOnline && (query.state.data?.status === 2 || query.state.data?.status === 3) ? 15_000 : false,
   })
   currentOrderId.current = order?.id ?? null

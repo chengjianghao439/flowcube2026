@@ -4,6 +4,7 @@
  * ERP 发起「撤回收货」申请后，仓员在此按原收货单逐箱扫描核实全部容器
  * （区分展示未上架容器与已上架容器及原库位），全箱核实完成后才允许最终执行撤回冲回。
  */
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { progressPercent } from '@/lib/progressPercent'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -45,8 +46,7 @@ export default function PdaInboundVoidPage() {
     queryKey: ['pda-inbound-void-pending'],
     queryFn: getPendingInboundVoidTasksApi,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 15_000 : false,
   })
 

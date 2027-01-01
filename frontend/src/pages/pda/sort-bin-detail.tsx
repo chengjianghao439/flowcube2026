@@ -5,6 +5,8 @@
  * 从「分拣作业」点击分拣格进入：
  * 展示该分拣格的未取货明细、已拿货未放入分拣格的明细（含拣货人）以及已放入分拣格的明细。
  */
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { aggregateUnitTotals, formatUnitTotalsCompact, formatQtyWithUnit } from '@/lib/unitSummary'
 import { useState } from 'react'
 import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
@@ -45,21 +47,33 @@ export default function PdaSortBinDetailPage() {
   const canPack = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PACK)
   const { binId: rawBinId } = useParams<{ binId: string }>()
   const binId = Number(rawBinId) || 0
-  const [tab, setTab] = useState<SectionTab>('all')
+  const isOnline = useNetworkStatus() === 'online'
 
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-sorting-bin-detail', binId],
     queryFn: () => getSortingBinDetailApi(binId),
     enabled: binId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
+    refetchInterval: isOnline && binId > 0 ? 15_000 : false,
   })
 
   const bin = data?.bin
   const reviewCode = bin && needsBinCodeReview(bin.code)
-  const task = data?.task
-  const summary = data?.summary
+  // 读取失败时 TanStack Query 仍保留上次数据，旧任务不能继续提供跳转。
+  const task = isError ? undefined : data?.task
+  const summary = isError ? undefined : data?.summary
+  const [selection, setSelection] = useState({
+    binId, taskId: data?.task?.id, tab: 'all' as SectionTab, changed: false,
+  })
+  const currentId = data?.task?.id
+  if (selection.binId !== binId || (data && !isError && selection.taskId !== currentId)) {
+    setSelection({
+      binId, taskId: currentId, tab: 'all',
+      changed: selection.binId === binId && !!selection.taskId && !!currentId,
+    })
+  }
+  const { tab, changed } = selection
   const items = data?.orderItems ?? []
   const unpickedItems = items.filter(i => Number(i.unpickedQty || 0) > 0)
   const sortedRecords = data?.sortedRecords ?? []
@@ -80,7 +94,7 @@ export default function PdaSortBinDetailPage() {
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title={bin ? `分拣格 ${bin.code}` : '分拣格明细'}
-        subtitle={task ? task.customerName : (reviewCode ? '格号待核对' : bin ? '空闲' : undefined)}
+        subtitle={isError ? '进度待核对' : task ? task.customerName : reviewCode ? '格号待核对' : bin ? '空闲' : undefined}
         backLabel="← 分拣复核"
         onBack={() => navigate('/pda/sort')}
         progress={task && summary && units.size <= 1 && summary.totalRequired > 0 ? {
@@ -109,6 +123,11 @@ export default function PdaSortBinDetailPage() {
 
           {!isLoading && !isError && data && task && summary && (
             <>
+              {changed && (
+                <p role="status" className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning-ink">
+                  此分拣格已更换任务，请核对单号和实物。
+                </p>
+              )}
               {/* 订单与分拣格概况 */}
               <PdaCard className="space-y-3">
                 <div className="flex items-start justify-between gap-2">
@@ -159,7 +178,7 @@ export default function PdaSortBinDetailPage() {
               {/* 视图筛选 */}
               <PdaSegmentedControl
                 value={tab}
-                onChange={setTab}
+                onChange={next => setSelection({ ...selection, tab: next, changed: false })}
                 ariaLabel="分拣格明细分类"
                 options={[
                   { value: 'all', label: '全部' },

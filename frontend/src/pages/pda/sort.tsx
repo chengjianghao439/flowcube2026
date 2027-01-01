@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaOverviewText from '@/components/pda/PdaOverviewText'
 /**
@@ -148,8 +149,7 @@ export default function PdaSortPage() {
     queryFn: () => getSortingBinsApi().then(r => r ?? []),
     staleTime: 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: 'always',
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: sortAction.networkStatus === 'online' ? 15_000 : false,
   })
 
@@ -162,8 +162,7 @@ export default function PdaSortPage() {
     ),
     staleTime: 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: sortAction.networkStatus === 'online' ? 15_000 : false,
     retry: false,
   })

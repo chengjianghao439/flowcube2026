@@ -23,6 +23,8 @@ import {
 import { useAuthStore } from '@/store/authStore'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { stockcheckLabel } from './stockcheck-label'
+import { Button } from '@/components/ui/button'
+import { toast } from '@/lib/toast'
 import { usePdaTodoCounts } from '@/hooks/usePdaTodoCounts'
 import type { PdaPerm } from '@/hooks/usePdaRole'
 import type { PdaTodoCounts } from '@/api/pda'
@@ -257,8 +259,8 @@ export default function PdaWorkbench() {
   const deviceSession = getDeviceSession()
   const sessionReady = deviceBound && !!deviceSession?.warehouseId
   // 未绑定不查计数；禁用query仍可能保留缓存，展示也须使用同一绑定门。
-  const { data: counts } = usePdaTodoCounts(sessionReady, deviceSession?.warehouseId)
-  const todoCounts = sessionReady ? counts : undefined
+  const counts = usePdaTodoCounts(sessionReady, deviceSession?.warehouseId)
+  const todoCounts = sessionReady && !counts.isError ? counts.data : undefined
 
   const allowedOps = useMemo(() => ALL_OPS.filter(op => {
     if (!op.allowWithoutQualification && !hasWarehouseQualification) return false
@@ -417,8 +419,19 @@ export default function PdaWorkbench() {
             />
           ) : (
             <section aria-label="常用作业">
-              <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold text-foreground">常用作业</h2>
+                {counts.isError && !editingPinned && (
+                  <Button type="button" variant="link" aria-label="重试读取待办数量" loading={counts.isFetching}
+                    className="-my-2 h-11 px-1 text-sm text-warning-ink"
+                    onClick={async () => {
+                      const result = await counts.refetch()
+                      if (result.isSuccess) toast.success('待办数量已更新')
+                    }}>
+                    {!counts.isFetching && <RotateCw aria-hidden="true" />}
+                    {counts.isFetching ? '更新中…' : '重试待办数量'}
+                  </Button>
+                )}
                 <div className="flex shrink-0 items-center gap-1.5">
                   {editingPinned && customPinnedPaths !== null && (
                     <button

@@ -18,6 +18,11 @@ const RETRY_CONFIRM_DELAY_MS = 1_500 // 仓库 AP 切换单次丢包抗抖动：
 
 // 初始以 online 起步，首个订阅者挂载时立刻触发一次异步真实探测，避免长达 10s 的离线盲窗。
 let globalStatus: NetworkStatus = 'online'
+
+/** 浏览器 online 早于服务端恢复，查询事件要读取心跳的当前结论。 */
+export function isServerReachable() {
+  return globalStatus === 'online'
+}
 let consecutiveFailures = 0
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
 const listeners = new Set<(s: NetworkStatus) => void>()

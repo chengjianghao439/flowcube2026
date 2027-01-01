@@ -8,10 +8,11 @@ import PdaWorkbench from './index'
 const state = vi.hoisted(() => ({
   user: { id: 9, username: 'worker', realName: '小李', roleId: 37, roleName: '仓库作业员', permissions: ['pda.warehouse.execute', 'warehouse.task.pick'] },
   todoCounts: {} as Record<string, number>,
+  todoError: false, retryCounts: vi.fn(),
 }))
 
 vi.mock('@/store/authStore', () => ({ useAuthStore: (select: (value: { user: typeof state.user }) => unknown) => select(state) }))
-vi.mock('@/hooks/usePdaTodoCounts', () => ({ usePdaTodoCounts: () => ({ data: state.todoCounts }) }))
+vi.mock('@/hooks/usePdaTodoCounts', () => ({ usePdaTodoCounts: () => ({ data: state.todoCounts, isError: state.todoError, refetch: state.retryCounts }) }))
 vi.mock('@/hooks/usePdaSplitRecovery', () => ({ usePdaSplitRecovery: () => ({ records: [] }) }))
 vi.mock('@/lib/pdaSplitRecovery', () => ({ splitEndpoint: () => '/api' }))
 vi.mock('@/lib/pdaDeviceBinding', () => ({
@@ -28,6 +29,8 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   window.localStorage.clear()
   state.todoCounts = {}
+  state.todoError = false
+  state.retryCounts.mockReset()
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -215,5 +218,30 @@ test('库存专员的工作台只开放盘点审批入口，不能用现场作�
     state.user.permissions = ['stockcheck.view']
     await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
     expect(host.textContent).not.toContain('盘点审批')
+  } finally { state.user = prev }
+})
+
+test('工作台计数刷新失败不展示上次的待办数，仍可进入作业并单独重试', async () => {
+  const prev = state.user
+  state.user = { ...prev, roleId: 1 }
+  try {
+    state.todoCounts = { picking: 71 }
+    state.retryCounts.mockResolvedValue({ isSuccess: true })
+    const pinned = () => host.querySelector('section[aria-label="常用作业"]')!.textContent
+    const render = () => act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    await render()
+    expect(pinned()).toContain('71')
+    state.todoError = true
+    await render()
+    expect(pinned()).not.toContain('71')
+    expect(host.textContent).toContain('常用作业')
+    const retry = host.querySelector<HTMLButtonElement>('button[aria-label="重试读取待办数量"]')!
+    await act(async () => retry.click())
+    expect(state.retryCounts).toHaveBeenCalledTimes(1)
+    state.todoError = false
+    state.todoCounts = { picking: 25 }
+    await render()
+    expect(pinned()).toContain('25')
+    expect(host.querySelector('button[aria-label="重试读取待办数量"]')).toBeNull()
   } finally { state.user = prev }
 })

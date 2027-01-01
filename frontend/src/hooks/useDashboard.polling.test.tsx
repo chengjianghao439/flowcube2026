@@ -83,3 +83,30 @@ test('相同 key 的可见消费者共享请求，隐藏其中一个不影响另
     expect(client.getQueryCache().getAll()).toHaveLength(1)
   } finally { await act(async () => root.unmount()); client.clear() }
 })
+
+test('应用五分钟缓存下，切回当前工作区立即补读，后台页不跟随前台刷新', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 300_000 } } })
+  const root = createRoot(document.createElement('div'))
+  function Consumer() { useDashboardSummary(); usePdaPerformance(); useWarehouseOps(); return null }
+  const render = (active: boolean) => act(async () => root.render(<QueryClientProvider client={client}>
+    <MemoryRouter initialEntries={['/dashboard']}>
+      <SectionVisibilityContext.Provider value={active}><Consumer /></SectionVisibilityContext.Provider>
+    </MemoryRouter>
+  </QueryClientProvider>))
+  const times = (n: number) => {
+    for (const request of [getDashboardSummaryApi, getPdaPerformanceApi, getWarehouseOpsApi]) {
+      expect(request).toHaveBeenCalledTimes(n)
+    }
+  }
+  try {
+    await render(true)
+    times(1)
+    await render(false)
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange', { bubbles: true })) })
+    times(1)
+    await render(true)
+    times(2)
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange', { bubbles: true })) })
+    times(3)
+  } finally { await act(async () => root.unmount()); client.clear() }
+})

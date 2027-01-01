@@ -51,8 +51,8 @@ afterEach(async () => {
   useAuthStore.setState({ user: null })
 })
 
-async function mount() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+async function mount(staleTime = 0) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0, staleTime } } })
   await act(async () => {
     root.render(<QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={['/pda/picking']}>
@@ -113,6 +113,7 @@ test('商品列表自动过滤已全部拣齐的商品，不再在底部堆积',
 test('订单列表的数量保留两位以内有效小数，待拣货与拣货中区分文案且可进入拣货', async () => {
   await mount()
   await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
+  await vi.waitFor(() => expect(host.textContent).toContain('SO001'))
   expect(host.textContent).toContain('1.25 / 3.5')
   const startBtns = [...host.querySelectorAll('button')].filter(button => button.textContent?.includes('开始拣货'))
   const continueBtns = [...host.querySelectorAll('button')].filter(button => button.textContent?.includes('继续拣货'))
@@ -132,6 +133,7 @@ test('复核员查看待拣订单不会启动拣货，即便缓存仍带有拣�
   expect(host.textContent).not.toContain('按商品拣货')
   expect(host.querySelector('button[aria-label="查看 P1001 拣货进度"]')?.textContent).toContain('查看进度')
   await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
+  await vi.waitFor(() => expect(host.textContent).toContain('SO001'))
   expect(host.textContent).not.toContain('开始拣货')
   const view = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('SO001') && b.textContent.includes('查看进度'))
   await act(async () => { view!.click() })
@@ -162,8 +164,33 @@ test('订单列表启动待分配任务失败时在页面显示具体原因', as
   api.start.mockRejectedValue(new Error('任务状态已变化，请刷新后重试'))
   await mount()
   await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
+  await vi.waitFor(() => expect(host.textContent).toContain('SO001'))
   const firstStartBtn = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('开始拣货'))!
   await act(async () => { firstStartBtn.click(); await new Promise(resolve => setTimeout(resolve, 10)) })
   expect(api.start).toHaveBeenCalledWith(1)
   expect(host.textContent).toContain('任务状态已变化，请刷新后重试')
+})
+
+test('商品和订单切换时立即核对进度，隐藏视图的慢请求不遮挡商品', async () => {
+  let finishOrderRead!: (rows: ReturnType<typeof task>[]) => void
+  api.tasks.mockReturnValueOnce(new Promise(resolve => { finishOrderRead = resolve }))
+  await mount(300_000)
+  expect(api.tasks).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('P1001')
+  const switchTo = async (text: string) => {
+    const button = [...host.querySelectorAll('button')].find(b => b.textContent === text)!
+    await act(async () => button.click())
+    await act(async () => { await new Promise(r => setTimeout(r, 15)) })
+  }
+  await switchTo('订单列表')
+  await act(async () => { finishOrderRead([task(1, 2, 'SO101')]) })
+  await vi.waitFor(() => expect(host.textContent).toContain('SO101'))
+  api.skus.mockResolvedValue([sku({ totalPicked: 18.5 })])
+  await switchTo('商品列表')
+  expect(host.textContent).toContain('还需拣 2 个')
+  api.tasks.mockResolvedValue([task(2, 2, 'SO202')])
+  await switchTo('订单列表')
+  expect(host.textContent).toContain('SO202')
+  expect(host.textContent).not.toContain('SO101')
+  expect(api.start).not.toHaveBeenCalled()
 })

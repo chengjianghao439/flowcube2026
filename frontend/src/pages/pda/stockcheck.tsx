@@ -1,3 +1,4 @@
+import { pdaWorkRead } from '@/hooks/usePdaWorkResume'
 import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 /**
@@ -134,6 +135,7 @@ function CheckList({ scope }: { scope: string }) {
     queryKey: ['pda-stockcheck-pending', scope],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
+    ...pdaWorkRead,
     queryFn: () => getPendingScanChecksApi().then(r => r ?? []),
     refetchInterval: isOnline ? 15_000 : false,
   })
@@ -181,8 +183,7 @@ function CheckWork({ checkId, scope }: { checkId: number; scope: string }) {
     queryKey: ['pda-stockcheck', checkId, scope],
     queryFn: () => getScanCheckItemsApi(checkId),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...pdaWorkRead,
     refetchInterval: isOnline ? 15_000 : false,
   })
 
