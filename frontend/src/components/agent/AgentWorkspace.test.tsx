@@ -293,7 +293,7 @@ describe('AgentWorkspace v2', () => {
     }
   })
 
-  it.each([false, true])('明细只在存在横向溢出时提示并可键盘聚焦，紧凑模式 %s', compact => {
+  it.each([false, true])('确认卡明细横向溢出时仅为读屏提供说明，仍可键盘滚动，紧凑模式 %s', compact => {
     let width = 660
     const observers = new Set<() => void>()
     vi.stubGlobal('ResizeObserver', class {
@@ -318,19 +318,27 @@ describe('AgentWorkspace v2', () => {
       expect(container.textContent).not.toContain('左右滚动')
       expect(container.querySelector('table')?.parentElement?.hasAttribute('tabindex')).toBe(false)
       resize(352)
-      expect(container.textContent).toContain('左右滚动')
+      expect(container.textContent).not.toContain('左右滚动查看完整明细')
       const region = container.querySelector<HTMLElement>('[role="region"][aria-label="确认卡明细"]')!
+      const description = document.getElementById(region.getAttribute('aria-describedby')!)
+      expect(description?.classList.contains('sr-only')).toBe(true)
+      expect(description?.textContent).toContain('左右方向键')
+      expect(region.classList.contains('overflow-x-auto')).toBe(true)
       expect(region.tabIndex).toBe(0)
       expect(region.textContent).toContain('逐件装袋')
       expect(region.hasAttribute('data-scroll-right')).toBe(true)
       region.focus()
       expect(document.activeElement).toBe(region)
-      region.scrollLeft = 244
+      region.dispatchEvent(new KeyboardEvent('keydown', { key: 'End' }))
+      expect(region.scrollLeft).toBe(244)
       region.dispatchEvent(new Event('scroll'))
       expect(region.hasAttribute('data-scroll-left')).toBe(true)
       expect(region.hasAttribute('data-scroll-right')).toBe(false)
+      region.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home' }))
+      expect(region.scrollLeft).toBe(0)
       resize(640)
       expect(container.textContent).not.toContain('左右滚动')
+      expect(region.hasAttribute('aria-describedby')).toBe(false)
       expect(region.hasAttribute('tabindex')).toBe(false)
       act(() => root.render(null))
       expect(observers.size).toBe(0)

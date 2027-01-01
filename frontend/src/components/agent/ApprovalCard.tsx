@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { useAuthStore } from '@/store/authStore'
 import { useCompanyStore } from '@/store/companyStore'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { TableScrollDescription } from '@/components/shared/TableScrollDescription'
 import { useTableScroll } from '@/components/shared/useTableScroll'
 import type { StatusTone } from '@/lib/statusTone'
 import { toast } from '@/lib/toast'
@@ -58,7 +59,7 @@ function PreviewTable({ children }: { children: ReactNode }) {
   const hintId = useId()
   return (
     <div>
-      {scrollable && <p id={hintId} className="mb-1 text-xs text-muted-foreground">左右滚动查看完整明细</p>}
+      {scrollable && <TableScrollDescription id={hintId} />}
       <div className="fc-table-edges relative min-w-0 max-w-full">
         <div
           ref={scrollRef}
