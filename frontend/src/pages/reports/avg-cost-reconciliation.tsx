@@ -1,3 +1,4 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 import { qty } from '@/lib/format'
 import { ProductIdentitySummary } from '@/components/shared/ProductIdentitySummary'
 import { money } from '@/lib/format'
@@ -71,7 +72,7 @@ export default function AvgCostReconciliationPage() {
       <PageHeader
         title="成本对账"
         description={(data && data.driftedCount > 0) || (data?.truncated && typeof data.matchedRows === 'number' && data.matchedRows > data.totalRows) ? <>
-          {data && data.driftedCount > 0 && <span role="alert" className="text-destructive-ink tabular-nums">检测到 {data.driftedCount} 项账面差异，总价值差 {money(data.totalDiffValue)}。请点击「刷新」重新比对，或联系管理员执行校正。 </span>}
+          {data && data.driftedCount > 0 && <span role="alert" className="text-destructive-ink tabular-nums">检测到 {data.driftedCount} 项账面差异，总价值差 {money(data.totalDiffValue)}。请点击「立即刷新」重新比对，或联系管理员执行校正。 </span>}
           {data?.truncated && typeof data.matchedRows === 'number' && data.matchedRows > data.totalRows && <span className="tabular-nums">当前显示 {data.totalRows} / {data.matchedRows} 行，价值差合计为已显示范围。</span>}
         </> : '对比实际库存与账面数量的差异，发现差异后可执行校正。'}
         actions={
@@ -87,7 +88,7 @@ export default function AvgCostReconciliationPage() {
                 {resyncMut.isPending ? '校正中…' : '校正账面'}
               </Button>
             )}
-            <Button variant="outline" disabled={isFetching} onClick={() => refetch()}>{isFetching ? '刷新中…' : '刷新'}</Button>
+            <ReportRefresh busy={isFetching} onRefresh={() => void refetch()} />
           </div>
         }
       />

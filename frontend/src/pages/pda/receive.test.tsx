@@ -394,3 +394,22 @@ test.each([false, true])('批量与逐箱数量按小数开关选择键盘，回
   expect(document.activeElement).toBe(field('箱 2 数量'))
   expect(api.receive).not.toHaveBeenCalled()
 })
+
+test('多商品默认先看逐箱输入，切换列表不丢草稿，上架与刷新分行', async () => {
+  await mountPage({ ...TASK, putawaySummary: { waitingContainers: 1, storedContainers: 0 } })
+  const swap = buttonByText('换商品')
+  expect(swap.getAttribute('aria-expanded')).toBe('false')
+  expect(host.querySelector('input[aria-label="快捷批量箱数"]')).toBeNull()
+  expect(buttonByText('去上架').closest('header')).toBeNull()
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
+  await act(async () => setInputValue(input, '2'))
+  await act(async () => swap.click())
+  expect(swap.getAttribute('aria-expanded')).toBe('true')
+  await act(async () => buttonByText('P111135').click())
+  expect(input.value).toBe('2')
+  await act(async () => swap.click())
+  await act(async () => buttonByText('P111128').click())
+  expect(swap.getAttribute('aria-expanded')).toBe('false')
+  expect(host.textContent).toContain('P111128')
+  expect(api.receive).not.toHaveBeenCalled()
+})

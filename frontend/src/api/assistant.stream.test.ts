@@ -71,6 +71,28 @@ describe('assistant API F07 & F14', () => {
     vi.unstubAllEnvs()
   })
 
+  it('模型偏好按服务器、账套和用户隔离，发起和续聊取当前选择', async () => {
+    const { assistantModelKey, streamAgentTurn } = await import('./assistant')
+    const data = new Map<string,string>()
+    vi.stubGlobal('localStorage', { getItem: (key:string) => data.get(key) ?? null })
+    data.set(assistantModelKey()!, 'test-flash')
+    requestSpy.mockResolvedValue({ data: { success:true, data:{ session:{id:'example'} } } })
+    const run = async (sessionId?:string) => {
+      await streamAgentTurn({message:'测试',sessionId})
+      return requestSpy.mock.calls.at(-1)?.[0].data.modelId
+    }
+    expect(await run()).toBe('test-flash')
+    expect(await run('example')).toBe('test-flash')
+    activeUserId = 11
+    expect(await run()).toBeUndefined()
+    activeUserId = 10
+    activeCompanyId = 4
+    expect(await run()).toBeUndefined()
+    activeCompanyId = 2
+    activeBaseURL = 'https://other.example.test/api'
+    expect(await run()).toBeUndefined()
+  })
+
   it('流式续聊携带当前 X-Company-Id，且 401 时回退至 /assistant/sessions/:id/turns（经 client 自动续期）', async () => {
     vi.stubEnv('MODE', 'production')
     const fetchMock = vi.fn().mockResolvedValue({

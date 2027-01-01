@@ -7,7 +7,7 @@
  *  - pending：黄色横幅「结果待确认」
  */
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useMatch, useNavigate } from 'react-router-dom'
 import { ChevronRight } from 'lucide-react'
 import { recheckNetworkStatus, useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useOfflineQueue } from '@/hooks/useOfflineQueue'
@@ -17,6 +17,7 @@ import { useOwnedPdaKitQueries } from '@/hooks/useOwnedPdaKitQueries'
 
 export default function PdaNetworkBar() {
   const navigate = useNavigate()
+  const onPendingPage = useMatch('/pda/pending-requests')
   const status = useNetworkStatus()
   const { pendingCount, storageError } = useOfflineQueue()
   const splitRecovery = usePdaSplitRecovery({ active: false })
@@ -52,7 +53,7 @@ export default function PdaNetworkBar() {
           type="button"
           onClick={() => void handleRecheck()}
           disabled={rechecking}
-          className="min-h-11 shrink-0 rounded-xl border border-destructive-ink/30 bg-background/80 px-3 text-xs font-medium text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          className="min-h-11 shrink-0 rounded-md border border-destructive-ink/30 bg-background/80 px-3 text-xs font-medium text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
         >
           {rechecking ? '检测中…' : '重试连接'}
         </button>
@@ -60,6 +61,7 @@ export default function PdaNetworkBar() {
     )
   }
 
+  if (onPendingPage) return null // 本页已按来源显示记录和读取失败，离线重试仍由上方处理。
   if (totalPending > 0 || incomplete) {
     return (
       <button

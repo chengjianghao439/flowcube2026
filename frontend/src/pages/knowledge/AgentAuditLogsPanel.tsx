@@ -169,7 +169,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                 type="button"
                 aria-pressed={active}
                 onClick={() => setToolFilter(active ? '' : t.toolName)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   active
                     ? 'bg-primary text-primary-foreground border-primary'
                     : 'bg-card hover:bg-muted/60 text-foreground border-border'

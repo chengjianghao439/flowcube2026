@@ -1,3 +1,4 @@
+import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { progressPercent } from '@/lib/progressPercent'
 import { useState, useCallback, useLayoutEffect, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
@@ -14,7 +15,7 @@ import {
 } from 'lucide-react'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaCard, { PdaDocumentSummary } from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -530,10 +531,10 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
       <PdaFlash flash={flash} />
 
       <div className="flex-1 overflow-y-auto px-4 py-3.5 max-w-md mx-auto w-full space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+        <PdaDocumentSummary>
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {task.warehouseName && (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
+              <span className="rounded-label bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
                 {task.warehouseName}
               </span>
             )}
@@ -546,7 +547,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               ? `已检 ${formatQty(taskTotals.checked)} / ${formatQty(taskTotals.received)}`
               : `已收 ${formatQty(taskTotals.received)} / ${formatQty(taskTotals.expected)}`}
           </span>
-        </div>
+        </PdaDocumentSummary>
         {labelNotice}
         {notices}
 
@@ -556,8 +557,8 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
             {canExecuteReturn && (
               <p className="text-xs text-muted-foreground">
                 {taskPhase === 'check'
-                  ? '点选或扫码选择待质检商品，按合格品分箱录入并打印最终上架标签。'
-                  : '点选或扫码选择商品登记实收数量。收完后在「退货质检」环节分箱打标。'}
+                  ? '点选或扫码选择待质检商品，合格品分箱打标。'
+                  : '点选或扫码登记实收，质检时分箱打标。'}
               </p>
             )}
             {productList.map(p => {
@@ -571,26 +572,20 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                 <PdaCard
                   key={p.productId}
                   className="w-full"
-                  active={!done}
+                  padding="sm"
                   done={done}
                   onClick={locked || done ? undefined : () => selectProduct(p.productId)}
                 >
                   <div className="flex items-start justify-between gap-2.5">
                     <div className="flex min-w-0 flex-1 items-start gap-2 text-left">
-                      <span className="mt-0.5 shrink-0" aria-hidden="true">
-                        {done ? (
-                          <CheckCircle2 className="h-4 w-4 text-success-ink" />
-                        ) : (
-                          <span className="mt-1 block h-2.5 w-2.5 rounded-full bg-primary" />
-                        )}
-                      </span>
+                      {done && <CheckCircle2 aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-success-ink" />}
                       <div className="min-w-0 flex-1">
                         <PdaProductIdentity code={p.productCode} name={p.productName} view="overview" />
                       </div>
                     </div>
                     <div className="shrink-0 text-right tabular-nums">
                       <span
-                        className={`inline-block rounded-md px-2 py-0.5 text-xs font-semibold ${
+                        className={`inline-block rounded-label px-2 py-0.5 text-xs font-semibold ${
                           done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-info-ink'
                         }`}
                       >
@@ -603,7 +598,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                       </p>
                     </div>
                   </div>
-                  {!done && (
+                  {!done && doneTotal > 0 && (
                     <div className="mt-2.5 h-1.5 bg-muted rounded-full overflow-hidden">
                       <div
                         className={`h-full rounded-full transition-all motion-reduce:transition-none ${pct >= 100 ? 'bg-success' : 'bg-primary'}`}
@@ -656,7 +651,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                     type="button"
                     disabled={locked}
                     onClick={() => { setDuplicateArmed(null); setReceiveQtyStr(String(remainingReceive)) }}
-                    className="inline-flex min-h-11 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex min-h-11 items-center rounded-md border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     全部实收（{formatQty(remainingReceive)}）
                   </button>
@@ -729,7 +724,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                     type="button"
                     disabled={locked}
                     onClick={() => setAllRejectConfirmOpen(true)}
-                    className="inline-flex min-h-11 items-center rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 text-xs font-medium text-destructive-ink transition-colors motion-reduce:transition-none hover:bg-destructive/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex min-h-11 items-center rounded-md border border-destructive/30 bg-destructive/5 px-2.5 text-xs font-medium text-destructive-ink transition-colors motion-reduce:transition-none hover:bg-destructive/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     全部不合格（{formatQty(remainingCheck)}）
                   </button>
@@ -765,7 +760,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                       type="button"
                       disabled={locked}
                       onClick={() => { setDuplicateArmed(null); setBoxes([String(availableForPass)]) }}
-                      className="inline-flex min-h-11 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="inline-flex min-h-11 items-center rounded-md border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       一箱装完（{formatQty(availableForPass)}）
                     </button>
@@ -776,7 +771,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                       aria-expanded={batchOpen}
                       disabled={locked}
                       onClick={() => setBatchOpen(o => !o)}
-                      className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      className={`inline-flex min-h-11 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                         batchOpen
                           ? 'border-primary/30 bg-primary/5 text-info-ink'
                           : 'border-border bg-muted/40 text-muted-foreground hover:text-foreground'
@@ -878,7 +873,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                   <div data-pda-quantity-group className="space-y-2">
                     {boxes.map((value, index) => (
                       <div key={index} className="flex items-center gap-2">
-                        <span className="flex min-h-11 w-12 shrink-0 items-center justify-center rounded-xl bg-muted/50 text-xs font-medium tabular-nums text-muted-foreground">
+                        <span className="flex min-h-11 w-12 shrink-0 items-center justify-center rounded-md bg-muted/50 text-xs font-medium tabular-nums text-muted-foreground">
                           箱 {index + 1}
                         </span>
                         <div className="relative min-w-0 flex-1">
@@ -910,7 +905,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                             aria-label={`删除箱 ${index + 1}`}
                             onClick={() => { setDuplicateArmed(null); setBoxes(boxes.filter((_, j) => j !== index)) }}
                             disabled={locked}
-                            className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-destructive/10 hover:text-destructive-ink active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-destructive/10 hover:text-destructive-ink active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             <Trash2 className="h-4 w-4" aria-hidden="true" />
                           </button>
@@ -924,7 +919,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                     aria-label="增加一箱"
                     onClick={() => { setDuplicateArmed(null); setBoxes([...boxes, '']) }}
                     disabled={locked}
-                    className="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>增加一箱</span>
@@ -1093,9 +1088,7 @@ function ReturnLabelReceiptView({
           {putawayContainers.length > 0 ? '本次质检上架标签' : '本单待打印上架标签'}
         </p>
         {(putawayContainers.length > 0 || mergedJobIds.length > 0) && (
-          <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-info-ink">
-            {putawayContainers.length || mergedJobIds.length} 张
-          </span>
+          <PdaQuantityBadge tone="info">{putawayContainers.length || mergedJobIds.length} 张</PdaQuantityBadge>
         )}
       </div>
       {(putawayContainers.length > 0 || mergedJobIds.length > 0) && (

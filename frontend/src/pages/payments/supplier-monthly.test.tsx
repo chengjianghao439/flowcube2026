@@ -77,6 +77,12 @@ test('默认供应商往来显示未出对账单的月结采购欠款，和现�
   await render()
   await vi.waitFor(() => expect(section('月结欠款')?.textContent).toContain('PO-MONTHLY-NO-STATEMENT'))
   expect(host.querySelector('h1')?.textContent).toBe('现结供应商账款')
+  const monthly = section('月结欠款')!
+  expect(section('现结账款')!.compareDocumentPosition(monthly) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  const details = monthly.querySelector('details')!
+  expect(details.open).toBe(false)
+  details.querySelector('summary')!.click()
+  expect(details.open).toBe(true)
   expect(section('月结欠款')?.textContent).toContain('月结未结清金额')
   expect(section('月结欠款')?.textContent).toContain('33.13')
   expect(section('月结欠款')?.textContent).toContain('含未生成对账单')

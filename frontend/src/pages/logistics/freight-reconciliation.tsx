@@ -133,6 +133,9 @@ export default function FreightReconciliationPage() {
           <Button variant="outline" disabled={!ready || !carrierList.length} onClick={() => { setBillForm({ carrierId: carrierId || '', trackingNo: '', actualFreight: '', billPeriod: period || currentPeriod() }); setBillDialog(true) }}>
             录入账单
           </Button>
+          {(!carrierId || !period) && <span className="self-center text-xs text-muted-foreground">
+            请在查询中选择{!carrierId && !period ? '承运商和账期' : !carrierId ? '承运商' : '账期'}
+          </span>}
           <Button
             loading={generateMut.isPending}
             disabled={!canGenerate || generateMut.isPending}
@@ -185,7 +188,7 @@ export default function FreightReconciliationPage() {
 
       <section aria-label="月结汇总单（应付）">
         <SectionCard title="月结汇总单（应付）" noPadding>
-          {settlementsQuery.isError || settlementsQuery.isPaused ? <QueryErrorState error={settlementsQuery.error} onRetry={settlementsQuery.refetch} title={settlementsQuery.isPaused ? '正在等待网络连接' : '加载失败'} /> : <DataTable fluid virtualized columnStorageKey="freight-settlements" scrollLabel="运费汇总表格" columns={settlementColumns} data={settlements?.list ?? []} loading={settlementsLoading} isFetching={settlementsQuery.isFetching} rowKey="id" emptyText="暂无汇总单（选承运商 + 账期后「生成应付」）" />}
+          {settlementsQuery.isError || settlementsQuery.isPaused ? <QueryErrorState error={settlementsQuery.error} onRetry={settlementsQuery.refetch} title={settlementsQuery.isPaused ? '正在等待网络连接' : '加载失败'} /> : <DataTable fluid virtualized columnStorageKey="freight-settlements" scrollLabel="运费汇总表格" columns={settlementColumns} data={settlements?.list ?? []} loading={settlementsLoading} isFetching={settlementsQuery.isFetching} rowKey="id" emptyText="暂无月结汇总单" />}
           {settlementsQuery.isSuccess && !settlementsQuery.isPaused && settlements && (
             <div className="border-t border-border px-4"><ListSummary total={settlements.pagination.total} unit="单" /></div>
           )}

@@ -1,8 +1,10 @@
+import { InlineHelp } from '@/components/shared/CompactDisclosure'
+import { ImportFilePicker, ImportSteps } from '@/components/shared/ImportSteps'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { usePartyLedger } from '@/hooks/usePartyLedger'
-import { useState, useRef } from 'react'
+import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Input } from '@/components/ui/input'
 import { FormField } from '@/components/shared/FormField'
@@ -48,7 +50,6 @@ export default function SuppliersPage() {
   const [importOpen, setImportOpen] = useState(false)
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState<{ success: number; errors: string[] } | null>(null)
-  const fileRef = useRef<HTMLInputElement>(null)
 
   // 供应商批量导入：模板列 = 编码/名称/联系人/电话/结算方式(现结或1/月结或2)/账期/提前期/地址
   // 后端逐行返回回执；编码、结算方式等与 suppliers.service.create 口径一致。
@@ -119,7 +120,7 @@ export default function SuppliersPage() {
           ...(can(PERMISSIONS.SUPPLIER_DELETE) ? [{ label: '删除', destructive: true, separatorBefore: true, onClick: () => helpers.openDelete(row) }] : []),
         ]
         const [primary, ...items] = actions
-        return primary ? <TableActionsMenu primaryLabel={primary.label} primaryVariant={primary.destructive ? 'destructive' : 'outline'} onPrimaryClick={primary.onClick} items={items} /> : null
+        return primary ? <TableActionsMenu menuHeading={row.code || row.name} primaryLabel={primary.label} primaryVariant={primary.destructive ? 'destructive' : 'outline'} onPrimaryClick={primary.onClick} items={items} /> : null
       }}
       queryKey={['suppliers', { page, pageSize: 20, keyword }]}
       listQuery={() => getSuppliersApi({ page, pageSize: 20, keyword })}
@@ -151,18 +152,14 @@ export default function SuppliersPage() {
                 <h3 className="text-sm font-medium">批量导入供应商</h3>
                 <Button type="button" variant="ghost" size="sm" onClick={() => setImportOpen(false)}>收起</Button>
               </div>
-              <p className="text-sm text-muted-foreground">
-                请先下载模板，按格式填写后上传。列：供应商编码（可空，留空自动生成）、供应商名称*、联系人、电话、结算方式（现结或 1、月结或 2；留空默认月结）、账期（天，仅月结有效）、采购提前期（天）、地址。名称最多 100 字、联系人 50 字、电话 30 字、地址 200 字。电话支持数字、空格、+、(、)、-。格式无效、超限、名称或编码重复的行会跳过并显示行号和原因，不会截短资料。
+              <p className="text-sm leading-6 text-muted-foreground">供应商名称必填，编码留空自动生成，结算方式留空默认月结。
+                <InlineHelp label="查看字段格式与长度限制">
+                  账期与采购提前期以天计，账期仅月结有效。结算方式填现结或 1、月结或 2。名称最多 100 字、联系人 50 字、电话 30 字、地址 200 字。电话支持数字、空格、+、(、)、-。格式无效、超限、名称或编码重复的行会跳过并显示行号和原因，不会截短资料。
+                </InlineHelp>
               </p>
-              <div className="flex gap-2">
+              <ImportSteps compact template={
                 <Button variant="outline" size="sm" onClick={() => downloadExport('/import/suppliers/template').catch(e => toast.error((e as Error).message))}>下载导入模板</Button>
-                <div className="flex items-center gap-2">
-                  <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={handleImportFile} />
-                  <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()} disabled={importing}>
-                    {importing ? '导入中…' : '选择文件并上传'}
-                  </Button>
-                </div>
-              </div>
+              } upload={<ImportFilePicker compact busy={importing} onSelect={handleImportFile} />} />
               {importResult && (
                 <div className="rounded-lg border p-3 text-sm space-y-1">
                   <p className="text-success-ink font-medium">导入成功：{importResult.success} 条</p>

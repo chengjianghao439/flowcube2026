@@ -29,6 +29,11 @@ const createSchema = z.object({
 
 router.get('/', requirePermission(PERMISSIONS.ROLE_VIEW), ctrl.list)
 
+router.post('/assistant-preview', requirePermission(PERMISSIONS.ROLE_VIEW), validateBody(z.object({
+  permissions: z.array(z.string().min(1).max(96)).max(512),
+  isSuper: z.boolean().default(false),
+}).strict()), ctrl.assistantPreview)
+
 router.get('/:roleId/permissions', requirePermission(PERMISSIONS.ROLE_VIEW), vParams(idSchema), ctrl.permissions)
 
 // 复制角色（含权限）——仅超管（同 updatePermissions 的提权链防护）

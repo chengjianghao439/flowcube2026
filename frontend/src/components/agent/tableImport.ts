@@ -10,12 +10,15 @@ const MAX_COLS = 16
 const MAX_CELL_CHARS = 80
 const MAX_TOTAL_CHARS = 5800
 
+const rowNumbers = new WeakMap<string[], number>()
+const mergedSheets = new WeakSet<string[][]>()
+const sourceWidths = new WeakMap<string[], number>()
 function cleanCell(raw: unknown): string {
   return String(raw ?? '')
     .replace(/\r?\n/g, ' ')
     .replace(/\|/g, '｜')
     .trim()
-    .slice(0, MAX_CELL_CHARS)
+    .replace(/</g, '＜').replace(/>/g, '＞')
 }
 
 export function decodeSpreadsheetText(buffer: ArrayBuffer): string {
@@ -41,6 +44,7 @@ export function parseCsvToRows(input: string): string[][] {
   const rows: string[][] = []
   let row: string[] = []
   let cell = ''
+  let lineNumber = 1
   let inQuotes = false
 
   for (let i = 0; i < text.length; i++) {
@@ -64,6 +68,7 @@ export function parseCsvToRows(input: string): string[][] {
     } else if (ch === '\r' || ch === '\n') {
       if (ch === '\r' && text[i + 1] === '\n') i += 1
       row.push(cleanCell(cell))
+      rowNumbers.set(row, lineNumber++)
       if (row.some(c => c !== '')) rows.push(row)
       row = []
       cell = ''
@@ -73,6 +78,7 @@ export function parseCsvToRows(input: string): string[][] {
   }
   if (cell !== '' || row.length > 0) {
     row.push(cleanCell(cell))
+    rowNumbers.set(row, lineNumber)
     if (row.some(c => c !== '')) rows.push(row)
   }
   return rows
@@ -81,9 +87,10 @@ export function parseCsvToRows(input: string): string[][] {
 export function parseTsvToRows(input: string): string[][] {
   const lines = input.replace(/^\uFEFF/, '').split(/\r?\n/)
   const rows: string[][] = []
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue
     const cols = line.split('\t').map(cleanCell)
+    rowNumbers.set(cols, index + 1)
     if (cols.some(c => c !== '')) rows.push(cols)
   }
   return rows
@@ -102,8 +109,10 @@ export function parseHtmlTableToRows(html: string): string[][] {
   const table = doc.querySelector('table')
   if (!table) return []
   const rows: string[][] = []
-  table.querySelectorAll('tr').forEach(tr => {
+  if (table.querySelector('[colspan]:not([colspan="1"]),[rowspan]:not([rowspan="1"])')) mergedSheets.add(rows)
+  table.querySelectorAll('tr').forEach((tr, line) => {
     const cols: string[] = []
+    rowNumbers.set(cols, line + 1)
     tr.querySelectorAll('th, td').forEach(td => {
       cols.push(cleanCell(td.textContent || ''))
     })
@@ -264,15 +273,17 @@ function extractTextExcludingPhonetic(container: Element): string {
   return parts.join('')
 }
 
-function resolveFirstSheetBytes(entries: Map<string, Uint8Array>, parser: DOMParser, decoder: TextDecoder): Uint8Array | undefined {
-  // 1. 优先按 workbook.xml + workbook.xml.rels 定位首张工作表（兼容非 sheet1.xml 命名）
+function resolveSheetBytes(entries: Map<string, Uint8Array>, parser: DOMParser, decoder: TextDecoder, sheetIndex: number, names: string[]): Uint8Array | undefined {
+  // 1. 优先按 workbook.xml + workbook.xml.rels 定位选中的工作表（兼容非 sheet1.xml 命名）
   const wbBytes = entries.get('xl/workbook.xml')
   const relsBytes = entries.get('xl/_rels/workbook.xml.rels')
   if (wbBytes && relsBytes) {
     try {
       const wbDoc = parser.parseFromString(decoder.decode(wbBytes), 'application/xml')
       const relsDoc = parser.parseFromString(decoder.decode(relsBytes), 'application/xml')
-      const firstSheet = getElementsByLocalName(wbDoc, 'sheet')[0]
+      const sheets = getElementsByLocalName(wbDoc, 'sheet')
+      names.push(...sheets.map((el, i) => el.getAttribute('name') || '工作表 ' + (i + 1)))
+      const firstSheet = sheets[sheetIndex]
       const rId = firstSheet?.getAttribute('r:id')
         || firstSheet?.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id')
         || ''
@@ -291,6 +302,7 @@ function resolveFirstSheetBytes(entries: Map<string, Uint8Array>, parser: DOMPar
     }
   }
 
+  if (names.length || sheetIndex > 0) return undefined
   // 2. 回退到 xl/worksheets/sheet1.xml 或按编号排序的第一个工作表
   const sheet1 = entries.get('xl/worksheets/sheet1.xml')
   if (sheet1) return sheet1
@@ -300,7 +312,7 @@ function resolveFirstSheetBytes(entries: Map<string, Uint8Array>, parser: DOMPar
   return sheetEntries[0]?.[1]
 }
 
-export async function parseXlsxBufferToRows(buffer: ArrayBuffer): Promise<string[][]> {
+export async function parseXlsxBufferToRows(buffer: ArrayBuffer, sheetIndex = 0, names: string[] = []): Promise<string[][]> {
   const entries = await readZipEntries(buffer)
   const decoder = new TextDecoder('utf-8')
   const parser = new DOMParser()
@@ -314,7 +326,7 @@ export async function parseXlsxBufferToRows(buffer: ArrayBuffer): Promise<string
     }
   }
 
-  const sheetBytes = resolveFirstSheetBytes(entries, parser, decoder)
+  const sheetBytes = resolveSheetBytes(entries, parser, decoder, sheetIndex, names)
   if (!sheetBytes) {
     throw new Error('未在 .xlsx 文件中找到工作表内容')
   }
@@ -325,14 +337,19 @@ export async function parseXlsxBufferToRows(buffer: ArrayBuffer): Promise<string
   }
 
   const rows: string[][] = []
+  if (getElementsByLocalName(sheetDoc, 'mergeCell').length) mergedSheets.add(rows)
   const sheetData = getElementsByLocalName(sheetDoc, 'sheetData')[0]
   const rowEls = sheetData ? getElementsByLocalName(sheetData, 'row') : getElementsByLocalName(sheetDoc, 'row')
   for (const rowEl of rowEls) {
     const cols: string[] = []
+    rowNumbers.set(cols, Number(rowEl.getAttribute('r')) || rows.length + 1)
     for (const cellEl of getElementsByLocalName(rowEl, 'c')) {
       const ref = cellEl.getAttribute('r') || ''
       const colIdx = ref ? colRefToIndex(ref) : cols.length
-      if (colIdx >= MAX_COLS) continue
+      if (colIdx >= MAX_COLS) {
+        if (cellEl.textContent?.trim()) sourceWidths.set(cols, Math.max(sourceWidths.get(cols) || 0, colIdx + 1))
+        continue
+      }
       const type = cellEl.getAttribute('t') || ''
       let val = ''
       if (type === 's') {
@@ -348,12 +365,12 @@ export async function parseXlsxBufferToRows(buffer: ArrayBuffer): Promise<string
       while (cols.length <= colIdx) cols.push('')
       cols[colIdx] = cleanCell(val)
     }
-    if (cols.some(c => c !== '')) rows.push(cols)
+    if (sourceWidths.has(cols) || cols.some(c => c !== '')) rows.push(cols)
   }
   return rows
 }
 
-export async function parseSpreadsheetFile(file: File): Promise<string[][]> {
+export async function parseSpreadsheetFile(file: File, sheetIndex = 0, names: string[] = []): Promise<string[][]> {
   const lower = file.name.toLowerCase()
   if (lower.endsWith('.csv')) {
     return parseCsvToRows(decodeSpreadsheetText(await file.arrayBuffer()))
@@ -363,7 +380,7 @@ export async function parseSpreadsheetFile(file: File): Promise<string[][]> {
     return txt.includes('\t') ? parseTsvToRows(txt) : parseCsvToRows(txt)
   }
   if (lower.endsWith('.xlsx')) {
-    return parseXlsxBufferToRows(await file.arrayBuffer())
+    return parseXlsxBufferToRows(await file.arrayBuffer(), sheetIndex, names)
   }
   throw new Error('仅支持 .xlsx、.csv、.tsv 文件（旧版 .xls 请先在 Excel 中另存为 .xlsx 或直接复制单元格粘贴）')
 }
@@ -374,16 +391,18 @@ export function formatImportedTableBlock(
   maxRows = MAX_ROWS,
   maxCols = MAX_COLS,
   maxTotalChars = MAX_TOTAL_CHARS,
-): { blockText: string; rowCount: number; colCount: number; truncated: boolean } {
-  const validRows = rawRows.filter(r => r.some(c => c.trim() !== ''))
+) {
+  const validRows = rawRows.filter(r => sourceWidths.has(r) || r.some(c => c.trim() !== ''))
   if (!validRows.length) {
     throw new Error('未识别到有效表格数据')
   }
 
-  let truncated = validRows.length > maxRows
+  const sourceCols = validRows.reduce((n, r) => Math.max(n, r.length, sourceWidths.get(r) || 0), 0)
+  const longCell = validRows.some(r => r.some(c => c.length > MAX_CELL_CHARS))
+  let truncated = validRows.length > maxRows || sourceCols > maxCols || longCell
   const limited = validRows.slice(0, maxRows)
-  const colCount = Math.min(maxCols, Math.max(...limited.map(r => r.length), 1))
-  const pad = (r: string[]) => Array.from({ length: colCount }, (_, i) => cleanCell(r[i] ?? ''))
+  const colCount = Math.min(maxCols, Math.max(1, sourceCols))
+  const pad = (r: string[]) => Array.from({ length: colCount }, (_, i) => cleanCell(r[i] ?? '').slice(0, MAX_CELL_CHARS))
 
   const header = pad(limited[0])
   const body = limited.slice(1).map(pad)
@@ -403,14 +422,40 @@ export function formatImportedTableBlock(
     usedChars += line.length + 1
     includedBodyRows += 1
   }
-  if (truncated) {
-    mdLines.push(`\n（原表共 ${validRows.length} 行，按单次消息长度上限已截取前 ${includedBodyRows + 1} 行）`)
+  const issues: string[] = []
+  if (mergedSheets.has(rawRows)) issues.push('存在合并单元格，请拆开并逐行补全')
+  if (truncated) issues.push('读取不完整' + (longCell ? '，单元格超过 80 字' : '') + (sourceCols > maxCols ? '，超出 ' + maxCols + ' 列' : ''))
+  if (!body.length) issues.push('缺少商品明细')
+  if (validRows.length > 31) issues.push('共 ' + (validRows.length - 1) + ' 行明细，每张单最多 30 行，请核对拆分')
+  const labels = header.map(s => s.replace(/\s/g, ''))
+  const codes = labels.findIndex(s => /^(商品编码|编码|货号|SKU|商品编号|产品编码)$/i.test(s))
+  const product = codes >= 0 ? codes : labels.findIndex(s => /^(商品名称|产品名称|商品|品名|名称)$/.test(s))
+  const qty = labels.findIndex(s => /^(采购|销售|订货|订单|需求)?数(量)?$/.test(s))
+  const unit = labels.findIndex(s => /^(计量|采购|销售)?单位$/.test(s))
+  if (product < 0) issues.push('未识别商品列')
+  if (qty < 0) issues.push('未识别数量列')
+  if (unit < 0) issues.push('缺少单位，请核对计量方式')
+  if (labels.some((s, i) => s && labels.indexOf(s) !== i)
+    || labels.filter(s => /^(采购|销售|订货|订单|需求)?数(量)?$/.test(s)).length > 1) issues.push('重复列名或多列数量')
+  const ids = new Set<string>()
+  const sourceRow = (i: number) => rowNumbers.get(validRows[i]) || i + 1
+  const totals = new Map<string, number>()
+  for (const [i, r] of body.entries()) {
+    if (product < 0 || qty < 0 || unit < 0) break
+    const key = JSON.stringify(r)
+    if (ids.has(key)) issues.push('第 ' + sourceRow(i + 1) + ' 行与上方明细重复')
+    ids.add(key)
+    if (!r[product] || !r[unit] || !/^\d+(?:\.\d{1,2})?$/.test(r[qty]) || !(Number(r[qty]) > 0)) issues.push('第 ' + sourceRow(i + 1) + ' 行商品、数量或单位待核对')
+    else totals.set(r[unit], (totals.get(r[unit]) || 0) + Math.round(Number(r[qty]) * 100))
   }
-
-  const safeName = sourceName.replace(/["<>]/g, '')
+  const mapping = ['商品', '数量', '单位'].map((k, i) => k + ' → ' + (header[[product, qty, unit][i]] || '未识别')).join(' · ')
+  const preview = body.slice(0, includedBodyRows).map((r,i) => [sourceRow(i + 1), r[product] || '—', r[qty] || '—', r[unit] || '—'])
+  const total = [...totals].map(([unit, qty]) => qty / 100 + ' ' + unit).join('、')
+  if (truncated) mdLines.push('（内容不完整，仅用于本地预览）')
+  const safeName = sourceName.slice(0, 160).replace(/["<>]/g, '')
   const blockText = `<untrusted_data source="uploaded_table" name="${safeName}">\n${mdLines.join('\n')}\n</untrusted_data>`
   return {
-    blockText,
+    blockText, issues, preview, mapping, sourceCols, total, pendingRows: validRows.length - includedBodyRows - 1, readRows: includedBodyRows + 1,
     rowCount: validRows.length,
     colCount,
     truncated,

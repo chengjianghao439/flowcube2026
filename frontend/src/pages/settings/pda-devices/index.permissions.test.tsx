@@ -54,7 +54,7 @@ test.each([false, true])('设备列表保留查看能力，写入口仅设备管
     expect(host.textContent).not.toContain('立即退出登录')
     expect(page.getByRole('columnheader', { name: /有效登录凭证/ })).toBeTruthy()
     if (canManage) {
-      await act(async () => user.click(page.getByRole('button', { name: '更多操作' })))
+      await act(async () => user.click(page.getByRole('button', { name: '更多操作 PDA-FIXTURE' })))
       expect(within(document.body).getByRole('menuitem', { name: '停用' })).toBeTruthy()
       expect(within(document.body).queryByRole('menuitem', { name: '删除' })).toBeNull()
       await act(async () => user.click(within(document.body).getByRole('menuitem', { name: '重置密钥' })))
@@ -69,7 +69,7 @@ test.each([false, true])('设备列表保留查看能力，写入口仅设备管
       expect(edit.querySelector('.fc-form-dialog-body')?.nextElementSibling?.classList.contains('fc-dialog-footer')).toBe(true)
       await act(async () => useAuthStore.getState().updateUser({ permissions: [P.PDA_DEVICE_VIEW] }))
       expect(within(document.body).queryByRole('dialog', { name: /编辑设备/ })).toBeNull()
-      expect(page.queryByRole('button', { name: '更多操作' })).toBeNull()
+      expect(page.queryByRole('button', { name: /^更多操作/ })).toBeNull()
     }
     expect(api.create).not.toHaveBeenCalled()
     expect(api.update).not.toHaveBeenCalled()

@@ -204,7 +204,7 @@ export default function PdaRackBindingPage() {
             disabled={busy}
             onClick={() => { void refreshTarget() }}
             aria-label="刷新当前货架绑定"
-            className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-xl text-muted-foreground hover:text-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md text-muted-foreground hover:text-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <RefreshCw className={`h-4 w-4 ${busy ? 'animate-spin' : ''}`} aria-hidden="true" />
           </button>
@@ -218,7 +218,7 @@ export default function PdaRackBindingPage() {
           <PdaEmptyCard
             icon={<Link2 className="h-12 w-12 text-muted-foreground" />}
             title="先扫描货架码或库位码"
-            description="扫货架条码（H…）绑定到整组货架；扫库位条码（R…）或输入编码可细化到具体库位。之后连续扫商品条码或库存箱码即可完成绑定。"
+            description="货架码 H 绑定整组货架。库位码 R 或手输编码仅绑定该库位。"
           />
         ) : (
           <>
@@ -245,7 +245,7 @@ export default function PdaRackBindingPage() {
                   type="button"
                   disabled={busy}
                   onClick={() => setTarget(null)}
-                  className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   切换位置
                 </button>
@@ -268,7 +268,7 @@ export default function PdaRackBindingPage() {
                     role="switch"
                     aria-checked={setNewAsPrimary}
                     onClick={() => setSetNewAsPrimary(v => !v)}
-                    className={`min-h-11 shrink-0 rounded-xl border px-3 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    className={`min-h-11 shrink-0 rounded-md border px-3 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                       setNewAsPrimary
                         ? 'border-primary bg-primary text-primary-foreground'
                         : 'border-border bg-muted/50 text-muted-foreground'
@@ -307,15 +307,15 @@ export default function PdaRackBindingPage() {
                           />
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                             {b.isPrimary ? (
-                              <span className="inline-flex items-center gap-0.5 rounded-md bg-primary/10 px-1.5 py-0.5 font-semibold text-primary">
+                              <span className="inline-flex items-center gap-0.5 rounded-label bg-primary/10 px-1.5 py-0.5 font-semibold text-primary">
                                 <Star className="h-3 w-3" aria-hidden="true" />
                                 主位
                               </span>
                             ) : (
-                              <span className="rounded-md bg-muted px-1.5 py-0.5 text-muted-foreground">备选</span>
+                              <span className="rounded-label bg-muted px-1.5 py-0.5 text-muted-foreground">备选</span>
                             )}
                             {!target.location && (
-                              <span className="rounded-md bg-muted/60 px-1.5 py-0.5 font-mono text-foreground">
+                              <span className="rounded-label bg-muted/60 px-1.5 py-0.5 font-mono text-foreground">
                                 {b.locationCode ? `库位 ${b.locationCode}` : '整架通用'}
                               </span>
                             )}
@@ -330,7 +330,7 @@ export default function PdaRackBindingPage() {
                                 type="button"
                                 disabled={actionId != null}
                                 onClick={() => { void handleSetPrimary(b) }}
-                                className="inline-flex min-h-11 items-center rounded-xl border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                className="inline-flex min-h-11 items-center rounded-md border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               >
                                 设为主位
                               </button>
@@ -340,7 +340,7 @@ export default function PdaRackBindingPage() {
                               disabled={actionId != null}
                               aria-label={`解除 ${b.productName || b.productCode} 绑定`}
                               onClick={() => setPendingUnbind(b)}
-                              className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-xl border border-destructive/30 bg-destructive/10 text-destructive-ink disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md border border-destructive/30 bg-destructive/10 text-destructive-ink disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             >
                               <Trash2 className="h-4 w-4" aria-hidden="true" />
                             </button>
@@ -360,7 +360,7 @@ export default function PdaRackBindingPage() {
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {inheritedRackBindings.map(b => (
-                    <span key={b.id} className="rounded-lg border border-border bg-muted/40 px-2 py-1 text-xs text-foreground">
+                    <span key={b.id} className="rounded-label border border-border bg-muted/40 px-2 py-1 text-xs text-foreground">
                       {b.productCode} {b.productName}
                     </span>
                   ))}

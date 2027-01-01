@@ -39,7 +39,7 @@ export function StatTile({
         </span>
       </div>
       <div className="mt-auto flex min-h-5 items-end justify-between gap-2 pt-2">
-        <p className="text-xs leading-5 text-muted-foreground">{error ? '请重试获取最新数据' : hint || '—'}</p>
+        {(!!error || !!hint) && <p className="text-xs leading-5 text-muted-foreground">{error ? '请重试获取最新数据' : hint}</p>}
         {error && onRetry ? <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={onRetry}>重试</Button> : null}
         {trendValue ? (
           <span

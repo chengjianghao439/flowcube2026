@@ -32,7 +32,24 @@ export interface AgentTableColumn {
   align?: 'left' | 'right' | 'center'
 }
 
+export interface StockSnapshot {
+  productName: string
+  productCode?: string
+  warehouseId?: number | null
+  unit: string
+  asOf: string
+  allowDecimalQty: boolean
+  available: number
+  expectedQty: number
+  atp: number
+}
+
 export type AgentUiBlock =
+  | {
+      type: 'product_choices'
+      items: { code: string; name: string; spec: string; color: string; unit: string }[]
+      truncated: boolean
+    }
   | {
       type: 'data_table'
       title?: string
@@ -41,6 +58,7 @@ export type AgentUiBlock =
       total?: number
       truncated?: boolean
       asOf?: string
+      stock?: StockSnapshot
     }
   | {
       type: 'kpi_cards'
@@ -56,7 +74,7 @@ export type AgentUiBlock =
     }
   | {
       type: 'citations'
-      items: { docId?: number | null; title: string; categoryPath?: string; snippet: string }[]
+      items: { docId?: number | null; version?: number; title: string; categoryPath?: string; snippet: string }[]
     }
   | {
       type: 'alerts'
@@ -68,6 +86,7 @@ export interface AgentProposalPreview {
   actionLabel?: string
   issueToPda?: boolean
   similarInBatch?: boolean
+  replacementFor?: { id: string; revision: number }
   summaryFields?: { label: string; value: string; emphasis?: boolean }[]
   table?: {
     columns: AgentTableColumn[]
@@ -104,6 +123,7 @@ export interface AgentProposal {
   status: AgentProposalStatus
   revision: number
   preview: AgentProposalPreview
+  purchasePriceReview?: 'available' | 'denied'
   redacted?: boolean
   expiresAt: string
   result?: Record<string, unknown> | null
@@ -184,6 +204,8 @@ export interface AgentAuditSummary {
 }
 
 export interface AgentCapabilityItem {
+  actions?: string[]
+  actionCount?: number
   name: string
   label: string
   domain: string
@@ -194,6 +216,7 @@ export interface AgentCapabilityItem {
 }
 
 export interface AgentCapabilitiesResponse {
+  purchasePrice?: boolean
   allowedCount: number
   totalCount: number
   items: AgentCapabilityItem[]

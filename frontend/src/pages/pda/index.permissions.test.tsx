@@ -186,13 +186,16 @@ test('查验员工作台的常用和分类入口都标明查看进度，实际�
     for (const title of ['收货进度', '上架进度', '拣货进度', '分拣复核进度', '装箱进度', '出库进度']) {
       expect(pinned.textContent).toContain(title)
     }
+    const folders = Array.from(host.querySelectorAll<HTMLButtonElement>('button[aria-expanded="false"]'))
+    const inbound = folders.find(item => item.textContent?.includes('入库作业'))!
+    expect(inbound.textContent).not.toMatch(/收货进度|上架进度|销退进度|撤回进度/)
+    await act(async () => { for (const button of folders) button.click() })
+    expect(inbound.getAttribute('aria-expanded')).toBe('true')
+    const actions = inbound.nextElementSibling!.querySelectorAll('button')
+    expect(Array.from(actions, item => item.querySelector('p')?.textContent)).toEqual(['收货进度', '上架进度', '销退进度', '撤回进度'])
     for (const title of ['撤回进度', '退回进度', '改单进度', '盘点进度', '期初进度', '调拨进度', '销退进度', '采退进度']) {
       expect(host.textContent).toContain(title)
     }
-    const inbound = Array.from(host.querySelectorAll('button[aria-expanded="false"]')).find(item => item.textContent?.includes('入库作业'))!
-    const preview = inbound.querySelector('p')!
-    expect(Array.from(preview.children, entry => entry.textContent)).toEqual(['收货进度', '上架进度', '销退进度', '撤回进度'])
-    expect(preview.classList.contains('flex-wrap')).toBe(true)
     expect(host.textContent).not.toMatch(/扫码上架|出库确认|扫码盘点|期初核实/)
     state.user = { ...prev, permissions: [...permissions, 'inbound.putaway.execute', 'stockcheck.approve'] }
     await render()

@@ -1,6 +1,6 @@
+import { InlineHelp } from '@/components/shared/CompactDisclosure'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { ReportMeter } from '@/components/shared/ReportMeter'
-import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { CHART_TONES } from '@/components/dashboard/chartTheme'
 import { amount } from '@/lib/format'
@@ -186,7 +186,7 @@ export default function AbcClassPage() {
         description={tab === 'rules' ? rulesEditing && canEditRules
           ? (warehouseId > 0 ? '编辑本仓覆盖规则（不填则继承全局默认）。' : '编辑全局默认规则（适用于未单独设置的所有仓库）。')
           : (warehouseId > 0 ? '查看本仓覆盖规则。' : canEditRules ? '查看全局默认规则；点「编辑规则」后可修改。' : '全局默认只读；仅不限仓管理账号可修改。')
-          : '各仓按所选金额从高到低排列，累计占比不超过 80% 为 A，超过 80% 且不超过 95% 为 B，其余为 C。单一商品占比 100% 时归 C 档。'}
+          : <>按仓库和金额分档。<InlineHelp label="分档规则">各仓按所选金额从高到低排列，累计占比不超过 80% 为 A，超过 80% 且不超过 95% 为 B，其余为 C。单一商品占比 100% 时归 C 档。</InlineHelp></>}
         actions={<Button variant="outline" onClick={() => downloadExport('/export/abc', {
           ...(warehouseId > 0 ? { warehouseId: String(warehouseId) } : {}),
         }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>}
@@ -219,7 +219,7 @@ export default function AbcClassPage() {
             </Button>
           </FilterCard>
           {warehouseId <= 0 && warehouses.isLoading && <p role="status" className="text-sm text-muted-foreground">正在加载仓库选项…</p>}
-          {warehouseId <= 0 && warehouses.data && <EmptyState variant="empty-folder" title="先选择仓库" description="商品分档按仓划分，选择仓库后查看该仓结果。" className="rounded-lg border border-border bg-card" />}
+          {warehouseId <= 0 && warehouses.data && <p className="text-sm text-muted-foreground">先选择仓库</p>}
           {warehouseId > 0 && (abcQ.isError
             ? <div role="alert"><QueryErrorState title="商品分档结果加载失败" error={abcQ.error} onRetry={() => void abcQ.refetch()} compact /></div>
             : <DataTable columns={abcColumns} data={abcQ.data ?? []} loading={abcQ.isLoading} isFetching={abcQ.isFetching} />)}

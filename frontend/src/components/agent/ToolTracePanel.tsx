@@ -11,17 +11,16 @@ interface ToolTracePanelProps {
 
 export default function ToolTracePanel({
   traces = [],
-  reasoning = null,
   stepStatus = null,
   defaultOpen = false,
 }: ToolTracePanelProps) {
   const [open, setOpen] = useState(defaultOpen)
-  const hasContent = traces.length > 0 || Boolean(reasoning?.trim()) || Boolean(stepStatus)
+  const hasContent = traces.length > 0 || Boolean(stepStatus)
   if (!hasContent) return null
 
   const running = traces.some(t => t.status === 'running') || Boolean(stepStatus)
   const summaryLabel = stepStatus
-    || (traces.length > 0 ? `已调用 ${traces.length} 次业务工具核查` : '查看推理过程')
+    || (traces.length > 0 ? `已调用 ${traces.length} 次业务工具核查` : '查看业务核查记录')
 
   return (
     <div className="mb-2 rounded-lg border border-border bg-muted/35 text-xs overflow-hidden">
@@ -45,11 +44,6 @@ export default function ToolTracePanel({
 
       {open && (
         <div className="px-2.5 pb-2.5 pt-1.5 border-t border-border/70 space-y-1.5">
-          {reasoning && reasoning.trim() && (
-            <div className="text-xs text-muted-foreground whitespace-pre-wrap leading-relaxed bg-card rounded p-2 border border-border/60 max-h-40 overflow-y-auto">
-              {reasoning.trim()}
-            </div>
-          )}
           {traces.map((t, idx) => (
             <div key={`${t.toolCallId}-${idx}`} className="flex items-center justify-between gap-2 text-xs py-0.5">
               <span className="inline-flex items-center gap-1.5 min-w-0">

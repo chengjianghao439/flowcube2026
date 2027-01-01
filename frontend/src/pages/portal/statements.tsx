@@ -61,7 +61,7 @@ export default function PortalStatementsPage() {
       <PageHeader
         title="客户对账单查询"
         description="按客户查看各期对账单与结算情况。"
-        actions={<Button variant="outline" onClick={() => { setDraftCustomer(customer); setQueryOpen(true) }}>查询</Button>}
+        actions={<Button variant={customer ? 'outline' : 'ghost'} onClick={() => { setDraftCustomer(customer); setQueryOpen(true) }}>查询</Button>}
       />
 
       <QueryChips chips={customer ? [{ key: 'customer', text: `客户：${customer.name}`, onClear: () => setCustomer(null) }] : []}
@@ -100,7 +100,7 @@ export default function PortalStatementsPage() {
         <EmptyState
           icon={<FileText className="h-8 w-8" aria-hidden="true" />}
           title="先选择一位客户"
-          description="选择客户后即可查看每期对账单的汇总金额、已结算与未结算余额。"
+          description="直接选客户查看各期余额，或通过“查询”先核对筛选条件。"
           action={
             <Button type="button" onClick={() => { setDirectPick(true); setFinderOpen(true) }}>
               选择客户

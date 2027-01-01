@@ -5,7 +5,7 @@ interface OrderStatusFilterProps {
   value: string
   options: readonly { value: string; label: string; count?: number | string }[]
   onChange: (value: string) => void
-  /** 一级页面默认用销售订单同款下划线；双层页面的二级状态筛选用紧凑分段胶囊。 */
+  /** 一级页面默认用销售订单同款下划线；双层页面的二级状态筛选用紧凑分段控件。 */
   variant?: 'underline' | 'segmented'
 }
 
@@ -25,7 +25,7 @@ export function OrderStatusFilter({ label, value, options, onChange, variant = '
     {options.map(option => <ToggleGroupItem key={option.value} value={itemValue(option.value)}
       onClick={() => { if (value === option.value) onChange(option.value) }}
       className={isSegmented
-        ? 'fc-segmented-option h-auto rounded-[7px] border border-transparent shadow-none'
+        ? 'fc-segmented-option h-auto rounded-(--radius-segment) border border-transparent shadow-none'
         : 'min-h-10 border-b-2 border-transparent px-3 text-sm text-muted-foreground shadow-none hover:text-foreground data-[state=on]:border-primary data-[state=on]:bg-transparent data-[state=on]:font-semibold data-[state=on]:text-foreground data-[state=on]:shadow-none'}>
       {option.label}{option.count != null && <span className="ml-1.5 text-xs tabular-nums">{option.count}</span>}
     </ToggleGroupItem>)}

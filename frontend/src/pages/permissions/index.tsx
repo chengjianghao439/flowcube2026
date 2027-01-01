@@ -20,7 +20,10 @@ import {
   type Role,
 } from '@/hooks/usePermissions'
 import { PERMISSIONS, PERMISSION_GROUPS } from '@/lib/permission-codes'
-import { resolveXiaomanCapabilities } from '@/lib/xiaomanPermissions'
+import { useQuery } from '@tanstack/react-query'
+import { payloadClient } from '@/api/client'
+import { coverage, permissionHint } from '@/components/agent/capabilities'
+import type { AgentCapabilitiesResponse } from '@/components/agent/types'
 import { allowsWarehouseDuty, REVIEWER_ROLE } from '@/lib/warehouseDuties'
 import { visibleRoles } from '@/lib/visibleRoles'
 
@@ -250,10 +253,22 @@ export default function PermissionsPage() {
       setSelectedRole(roleList[0].id)
     }
   }, [roleList, selectedRole])
-  const xiaomanPreview = useMemo(
-    () => resolveXiaomanCapabilities(perms, { isSuperAdmin: currentRole?.code === 'admin' }),
-    [perms, currentRole?.code],
-  )
+  const permissions = [...perms].sort()
+  const isSuper = currentRole?.code === 'admin'
+  const preview = useQuery({
+    queryKey: ['role-assistant-preview', isSuper, permissions],
+    enabled: !!ready,
+    queryFn: ({ signal }) => payloadClient.post<AgentCapabilitiesResponse>('/roles/assistant-preview', { permissions, isSuper }, { signal }),
+    staleTime: 30_000,
+    retry: false,
+  })
+  const xiaomanPreview = {
+    entryEnabled: isSuper || perms.has(PERMISSIONS.ASSISTANT_USE),
+    items: (preview.data?.items || []).map(item => ({
+      id: item.name, label: item.label + (coverage(item).startsWith('部分') ? ' · ' + coverage(item) : ''),
+      enabled: item.allowed, description: permissionHint(item),
+    })),
+  }
   const enabledXiaomanCount = xiaomanPreview.items.filter(item => item.enabled).length
 
   return (
@@ -387,26 +402,29 @@ export default function PermissionsPage() {
               </div>
 
               {/* 小满能力实时联动预览：修改上方/下方任意权限时即时同步，无第二套权限表 */}
-              <div className="rounded-lg border border-primary/25 bg-primary/[0.03] p-4" data-testid="xiaoman-permission-preview">
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <details className="group rounded-lg border border-primary/25 bg-primary/[0.03] px-4 py-2.5" data-testid="xiaoman-permission-preview">
+                <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <img src={xiaomanLogo} alt="" aria-hidden="true" className="h-5 w-5 shrink-0 object-contain" />
                     <h3 className="text-sm font-semibold text-foreground">小满能力联动预览</h3>
                     <SoftStatusLabel
                       tone={xiaomanPreview.entryEnabled ? 'success' : 'draft'}
-                      label={xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
+                      label={preview.isError ? '预览加载失败' : !preview.data ? '正在核对动作权限' : xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
                     />
                   </div>
-                  <span className="text-xs text-foreground/80">
-                    小满自动跟随本页业务权限与账号仓库范围生效，无需单独维护第二套权限
-                  </span>
-                </div>
+                  <span className="text-xs text-primary group-open:hidden">查看详情</span>
+                  <span className="hidden text-xs text-primary group-open:inline">收起</span>
+                </summary>
+                <p className="my-2 text-xs text-foreground/80">
+                    小满按本页权限与账号仓库范围生效。{preview.data && (preview.data.purchasePrice ? '进价仅限明确询问指定商品或主动查看采购卡。' : '当前无进价查看权。')}
+                    {preview.isError && <button type="button" onClick={() => void preview.refetch()}>重新核对</button>}
+                </p>
                 <div className="flex flex-wrap gap-1.5">
                   {xiaomanPreview.items.map(item => (
                     <span
                       key={item.id}
-                      title={item.enabled ? item.description : `需勾选：${item.missingLabels.join('、')}`}
-                      className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                      title={item.description}
+                      className={`inline-flex items-center gap-1 rounded-label border px-2.5 py-1 text-xs transition-colors ${
                         item.enabled
                           ? 'border-success/30 bg-success/10 font-medium text-success-ink'
                           : 'border-border/70 bg-background/60 text-muted-foreground'
@@ -417,7 +435,7 @@ export default function PermissionsPage() {
                     </span>
                   ))}
                 </div>
-              </div>
+              </details>
 
               {filteredGroups.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-border bg-card">
@@ -437,7 +455,7 @@ export default function PermissionsPage() {
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <h3 className="text-sm font-medium text-foreground">{group.group}</h3>
-                        <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
+                        <span className="rounded-label bg-muted px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
                           {grantedCount}/{editableItems.length}
                         </span>
                       </div>

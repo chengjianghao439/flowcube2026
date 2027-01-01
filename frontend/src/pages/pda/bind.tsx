@@ -94,7 +94,7 @@ function CameraOverlay({ onCancel, scanning }: { onCancel: () => void; scanning:
         <button
           type="button"
           onClick={onCancel}
-          className="pointer-events-auto mt-4 min-h-11 rounded-xl bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="pointer-events-auto mt-4 min-h-11 rounded-md bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           取消
         </button>
@@ -115,6 +115,7 @@ export default function PdaBindPage() {
   const credential = getDeviceCredential()
   const session = getDeviceSession()
   const choice = getPendingWarehouseChoice()
+  const [changingDevice, setChangingDevice] = useState(false)
   const [binding, setBinding] = useState(false)
   const [unbindConfirmOpen, setUnbindConfirmOpen] = useState(false)
 
@@ -142,6 +143,7 @@ export default function PdaBindPage() {
       if (generation !== getDeviceBindingGeneration()) return false
       const created = await ensureDeviceSession()
       const currentCredential = getDeviceCredential()
+      setChangingDevice(false)
       if (!created && getPendingWarehouseChoice()) {
         if (!persisted) warn('设备信息仅临时保存，重启后可能需要重新扫码')
         return true
@@ -209,6 +211,7 @@ export default function PdaBindPage() {
   }
 
   async function handleUnbind() {
+    setChangingDevice(false)
     await clearDeviceBinding()
     warn('已解除绑定，这台机器需要重新扫码才能继续作业')
   }
@@ -262,7 +265,11 @@ export default function PdaBindPage() {
                   {binding ? '获取中…' : '重新获取设备票据'}
                 </Button>
               )}
-              <Button type="button" size="lg" variant="outline" className="px-3 w-full text-destructive-ink" onClick={() => setUnbindConfirmOpen(true)} disabled={binding}>解除绑定</Button>
+              <Button type="button" size="pda" variant="outline" className="w-full" aria-expanded={changingDevice}
+                onClick={() => setChangingDevice(open => !open)} disabled={binding}>
+                {changingDevice ? '取消更换' : '更换绑定'}
+              </Button>
+              <Button type="button" size="pda" variant="ghost" className="w-full text-destructive-ink" onClick={() => setUnbindConfirmOpen(true)} disabled={binding}>解除绑定</Button>
             </div>
           </PdaCard>
         ) : (
@@ -275,23 +282,25 @@ export default function PdaBindPage() {
         )}
       </div>
 
-      <PdaBottomBar>
-        {Capacitor.isNativePlatform() && (
-          <Button
-            type="button"
-            variant="outline"
-            size="pda"
-            onClick={() => void handleCameraScan()}
-            disabled={scanning || binding}
-            className="w-full gap-2"
-            aria-label="相机扫码"
-          >
-            <Camera className="h-4 w-4" aria-hidden="true" />
-            <span>{scanning ? '正在打开相机识别…' : '使用相机扫描绑定二维码'}</span>
-          </Button>
-        )}
-        <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" sensitiveManualEntry busy={binding} disabled={binding} />
-      </PdaBottomBar>
+      {(!credential || changingDevice || binding) && (
+        <PdaBottomBar>
+          {Capacitor.isNativePlatform() && (
+            <Button
+              type="button"
+              variant="outline"
+              size="pda"
+              onClick={() => void handleCameraScan()}
+              disabled={scanning || binding}
+              className="w-full gap-2"
+              aria-label="相机扫码"
+            >
+              <Camera className="h-4 w-4" aria-hidden="true" />
+              <span>{scanning ? '正在打开相机识别…' : '使用相机扫描绑定二维码'}</span>
+            </Button>
+          )}
+          <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" sensitiveManualEntry busy={binding} disabled={binding} />
+        </PdaBottomBar>
+      )}
 
       {unbindConfirmOpen && (
         <PdaDialog

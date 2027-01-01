@@ -71,13 +71,23 @@ async function runFixture(script, scenario = 'success') {
       res.setHeader('Content-Type', 'application/json')
       return res.end(JSON.stringify({ data: { list: [{ sourcePath: '/purchase/1', receiptPath: '/inbound-tasks/1' }] } }))
     }
-    if (req.url.startsWith('/seen?')) { seen.push(new URL(req.url, 'http://fixture').searchParams.get('path')); return res.end('ok') }
+    if (req.url.startsWith('/seen?')) {
+      const route = new URL(req.url, 'http://fixture').searchParams.get('path')
+      if (scenario === 'rejected-visit' && route === '/inbound-tasks') {
+        res.writeHead(503)
+        return res.end('unavailable')
+      }
+      seen.push(route)
+      return res.end('ok')
+    }
     res.setHeader('Content-Type', 'text/html; charset=utf-8')
     res.end(`<!doctype html><body><script>
       const descriptions=${JSON.stringify(descriptions)};
       const titles=${JSON.stringify(titles)}, scenario=${JSON.stringify(scenario)}, redirects=${JSON.stringify(redirects)};
       const pda=location.hash.startsWith('#/pda');
-      function render(){
+      let generation=0;
+      async function render(){
+        const current=++generation;
         const auth=JSON.parse(sessionStorage.getItem('flowcube-auth-v3')||'null');
         const original=location.hash.slice(1), route=original.split(/[?#]/)[0];
         if(!auth){ document.body.innerText='登录'; return }
@@ -87,6 +97,13 @@ async function runFixture(script, scenario = 'success') {
         if(redirects[route]){location.hash=redirects[route]+original.slice(route.length);return}
         if(scenario==='blocked-reconciliation'&&route==='/purchase/1'){location.hash='/403';return}
         if((route==='/picking-waves'||route==='/inbound-tasks/new')&&auth.state.user.username==='fixture-limited'&&scenario!=='broken-permission'){location.hash='/403';return}
+        // 页面一旦可见，验收脚本就可能切换标签或关闭浏览器。先等回环服务确认记录，
+        // 让未完成的导航不能复用旧标题，也不让迟到的回执覆盖新页面。
+        document.body.innerText='夹具访问未注册';
+        const recorded=await fetch('/seen?path='+encodeURIComponent(route),{cache:'no-store'})
+          .then(response=>response.ok,()=>false);
+        if(current!==generation||location.hash.slice(1)!==original)return;
+        if(!recorded){document.body.innerText='渲染错误：夹具访问记录失败';return}
         if(descriptions[route]){
           document.body.replaceChildren();
           const heading=document.createElement('h1');
@@ -97,7 +114,6 @@ async function runFixture(script, scenario = 'success') {
         }else{
           document.body.innerText=(scenario==='broken-pda'&&route==='/pda/split')?'错误的 PDA 页面':(scenario==='render-error'&&route==='/purchase/1')?'渲染错误':titles[route]||'夹具页面';
         }
-        fetch('/seen?path='+encodeURIComponent(route));
       }
       window.addEventListener('hashchange',render);render();
     </script>`)
@@ -127,6 +143,12 @@ test('真实浏览器完成 ERP、四个 PDA 页面、受限权限和授权对�
   assert.equal(r.status, 0, r.output)
   for (const route of Object.keys(titles)) assert.ok(r.seen.includes(route), `漏验收 ${route}`)
   t.diagnostic(`fixture elapsed ${r.elapsed} ms; distinct routes ${new Set(r.seen).size}`)
+})
+test('夹具拒绝末页访问记录时，页面验收不能提前成功', { timeout: 95000 }, async () => {
+  const r = await runFixture('smoke-pages.node.js', 'rejected-visit')
+  assert.equal(r.status, 1, r.output)
+  assert.match(r.output, /等待超时.*受限账号可访问 \/inbound-tasks/)
+  assert.ok(!r.seen.includes('/inbound-tasks'))
 })
 for (const scenario of ['broken-pda', 'broken-permission', 'render-error', 'wrong-finance-component', 'limited-login-403']) {
   test(`真实浏览器发现 ${scenario} 时必须失败并退出`, { timeout: 95000 }, async () => {

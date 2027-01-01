@@ -1,3 +1,4 @@
+import { DocumentNumberLink } from '@/components/shared/DocumentNumberLink'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
 import { RETURN_STATUS_OPTIONS } from './constants'
 import { useWorkspaceSearchParams, useWorkspacePath } from '@/hooks/useWorkspaceSearchParams'
@@ -290,9 +291,11 @@ export default function ReturnsPage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const columns: TableColumn<RowType>[] = [
-    { key: 'returnNo', title: '退货单号', width: 156, minWidth: 148 },
+    { key: 'returnNo', title: '退货单号', width: 156, minWidth: 148, render: (_, row) => (
+      <DocumentNumberLink value={row.returnNo} onOpen={() => goToDetail(row)} />
+    ) },
     { key: partyKey, title: partyLabel, width: 140 },
-    { key: 'warehouseName', title: '仓库', width: 140 },
+    { key: 'warehouseName', title: '仓库', width: 124 },
     { key: 'totalAmount', title: '金额', width: 140, align: 'right', render: (v, row) => {
       const isSourceReturn = type === 'sale' && (row as SaleReturn).commercialModel === 'kit-v1'
       const meaning = row.status === 3 ? '本单实际净冲减' : row.status === 4 ? '已取消退货单原金额' : '预计最多冲减；合格入仓完成后确定实际净额'
@@ -306,7 +309,7 @@ export default function ReturnsPage() {
     { key: 'operatorName', title: '经办人', width: 112, minWidth: 112 },
     { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, render: v => <span className="tabular-nums text-muted-foreground">{formatDisplayDateTime(String(v))}</span> },
     {
-      key: 'remark', title: '备注', expandableText: true, width: 200,
+      key: 'remark', title: '备注', expandableText: true, width: 172,
       render: (v) => v
         ? <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground" title={String(v)}>{String(v)}</span>
         : <span className="text-muted-foreground">—</span>
@@ -314,7 +317,7 @@ export default function ReturnsPage() {
     { key: 'id', title: '操作', width: 140, render: (_, row) => {
       const r = row as RowType
       return (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={r.returnNo}
           primaryLabel="详情"
           primaryVariant="outline"
           onPrimaryClick={() => goToDetail(r)}
@@ -326,7 +329,7 @@ export default function ReturnsPage() {
             }] : []),
             ...(canPrint ? [{ label: '打印', afterMenuClose: true, onClick: () => setPrintTarget(r) }] : []),
             ...((r.status === 1 || r.status === 2) && can(PERMISSIONS.RETURN_ORDER_CANCEL) ? [{
-              label: pendingId === r.id ? '处理中…' : '取消',
+              label: pendingId === r.id ? '处理中…' : '取消退货单',
               afterMenuClose: true,
               onClick: () => openConfirm(
                 '取消退货单',

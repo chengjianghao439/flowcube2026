@@ -6,6 +6,7 @@ export function createReturnsWriteTools() {
   return [
     {
       name: 'returns.sale_create_draft',
+      effect: { verb: '新建', object: '销售退货单草稿' },
       label: '新建销售退货单草稿',
       domain: 'returns',
       tier: 'extended',

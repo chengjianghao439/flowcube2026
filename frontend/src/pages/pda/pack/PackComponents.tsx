@@ -1,3 +1,4 @@
+import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
@@ -44,10 +45,7 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
           {!isLoading && !isError && tasks.length > 0 && (
-            <div className="flex items-center justify-between px-0.5">
-              <p className="text-xs font-semibold text-muted-foreground">待打包订单</p>
-              <span className="text-xs tabular-nums text-muted-foreground">{tasks.length} 单</span>
-            </div>
+            <PdaTaskCount label="待打包订单" total={tasks.length} unit="单" />
           )}
           {isLoading && <PdaListSkeleton />}
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
@@ -73,14 +71,13 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
                   <PdaTaskListCard
                     key={task.id}
                     prefixBadge={task.sortingBinCode ? (
-                      <span className="rounded-md bg-success/15 px-2 py-0.5 font-mono text-xs font-bold text-success-ink">
+                      <span className="rounded-label bg-success/15 px-2 py-0.5 font-mono text-xs font-bold text-success-ink">
                         {task.sortingBinCode}
                       </span>
                     ) : undefined}
                     code={task.taskNo}
                     badges={
                       <>
-                        <SoftStatusLabel label="待打包" tone="active" className="shrink-0" />
                         {task.priority === 1 && (
                           <SoftStatusLabel label="加急" tone={WT_PRIORITY_TONE[task.priority] ?? 'danger'} className="shrink-0" />
                         )}
@@ -141,7 +138,7 @@ export function BoxItemRows({
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs font-bold tabular-nums text-primary">
+            <span className="rounded-label bg-primary/10 px-2 py-0.5 text-xs font-bold tabular-nums text-primary">
               {formatQty(item.qty)} {item.unit}
             </span>
             {canEdit && (
@@ -189,13 +186,14 @@ export function PackedInBoxCard({
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-semibold text-foreground">已装明细</span>
               <span className="font-mono text-xs font-bold text-primary [overflow-wrap:anywhere]">
                 第 {boxIndex} 箱 · {pkg.barcode}
               </span>
             </div>
             <p className="text-xs tabular-nums text-muted-foreground">
-              已装 {pkg.items.length} 条 · 共 {formatQty(totalQty)}
+              {pkg.items.length > 0
+                ? `已装 ${pkg.items.length} 条 · 共 ${formatQty(totalQty)}`
+                : canEdit ? '待扫码装入' : '本箱暂无商品'}
             </p>
           </div>
         </div>
@@ -212,15 +210,17 @@ export function PackedInBoxCard({
           </Button>
         )}
       </div>
-      <div className="px-3.5 py-3">
-        <BoxItemRows
-          items={pkg.items}
-          emptyText={canEdit ? '扫描下方条码装入本箱' : '本箱暂无商品'}
-          canEdit={canEdit}
-          removingItemId={removingItemId}
-          onRemoveItem={onRemoveItem}
-        />
-      </div>
+      {pkg.items.length > 0 && (
+        <div className="px-3.5 py-3">
+          <BoxItemRows
+            items={pkg.items}
+            emptyText={canEdit ? '扫描下方条码装入本箱' : '本箱暂无商品'}
+            canEdit={canEdit}
+            removingItemId={removingItemId}
+            onRemoveItem={onRemoveItem}
+          />
+        </div>
+      )}
     </section>
   )
 }
@@ -236,12 +236,8 @@ export function PackSkuProgressCard({
   return (
     <section aria-label="待装商品进度" className="overflow-hidden rounded-2xl border border-border bg-card">
       <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2.5">
-        <span className="text-xs font-semibold text-foreground">未装明细（待装商品进度）</span>
-        <span className={`rounded-md px-2 py-0.5 text-xs font-semibold tabular-nums ${
-          unpackedRows.length > 0 ? 'bg-warning/10 text-warning-ink' : 'bg-success/10 text-success-ink'
-        }`}>
-          {unpackedRows.length > 0 ? `还剩 ${unpackedRows.length} 种` : '已全部装入'}
-        </span>
+        <span className="text-xs font-semibold text-foreground">未装明细</span>
+        {unpackedRows.length === 0 && <span className="text-xs text-success-ink">已全部装入</span>}
       </div>
       <div className="px-3.5 py-3">
         {unpackedRows.length === 0 ? (
@@ -258,7 +254,7 @@ export function PackSkuProgressCard({
                     已装 {formatQty(row.packedQty)} / 共需 {formatQty(row.targetQty)} {row.unit}
                   </p>
                 </div>
-                <span className="shrink-0 rounded-md bg-warning/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
+                <span className="shrink-0 rounded-label bg-warning/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
                   待装 {formatQty(row.remainingQty)} {row.unit}
                 </span>
               </div>
@@ -373,7 +369,7 @@ export function DoneBoxDetail({
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex min-h-9 items-center gap-1 rounded-xl px-2 text-xs font-semibold text-primary transition-colors motion-reduce:transition-none hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 text-xs font-semibold text-primary transition-colors motion-reduce:transition-none hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           返回箱列表

@@ -101,7 +101,7 @@ export default function ApprovalPendingPage() {
       title: '操作',
       width: 110,
       render: (_, row) => (
-        <div className="space-y-1"><TableActionsMenu primaryVariant="outline" primaryLabel="去审批"
+        <div className="space-y-1"><TableActionsMenu menuHeading={row.no || `#${row.bizId}`} primaryVariant="outline" primaryLabel="去审批"
           primaryDisabled={isFetching || isError || !approvalSource(row.bizType, row.bizId, can).path}
           onPrimaryClick={() => openSource(row)} items={[]} />
         {approvalSource(row.bizType, row.bizId, can).reason && <p className="text-xs text-muted-foreground">{approvalSource(row.bizType, row.bizId, can).reason}</p>}

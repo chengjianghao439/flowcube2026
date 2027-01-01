@@ -165,3 +165,38 @@ describe('tableImport', () => {
     ])
   })
 })
+
+it('08 识别丢列、重复、长单元格及拆单，显示原行号和分单位合计', () => {
+  const rows = [['商品', '单位', ...Array(14).fill(''), '数量'], ['滑轨', '副', ...Array(14).fill(''), '3']]
+  const result = formatImportedTableBlock('宽表', rows)
+  expect(result).toMatchObject({ sourceCols: 17, colCount: 16, truncated: true })
+  expect(result.issues).toContain('未识别数量列')
+  const valid = parseCsvToRows('商品,单位,数量\n\n滑轨,副,1.25\n铰链,个,2')
+  const block = formatImportedTableBlock('明细', valid)
+  expect(block.issues).toEqual([])
+  expect(block.preview[0][0]).toBe(3)
+  expect(block.total).toBe('1.25 副、2 个')
+  expect(formatImportedTableBlock('重复', [...valid,valid[1]]).issues.join()).toContain('重复')
+  expect(formatImportedTableBlock('长文本', [...valid,['A'.repeat(81),'副','2']]).truncated).toBe(true)
+  expect(formatImportedTableBlock('拆单', [...valid,...Array(29).fill(valid[1])]).issues.join()).toContain('拆分')
+})
+
+it('08 多张工作表按关系选取，合并单元格、61 行截断和原行号可追溯', async () => {
+  const workbook = '<workbook xmlns:r="urn:test"><sheets><sheet name="首页" r:id="r1"/><sheet name="采购" r:id="r2"/></sheets></workbook>'
+  const rels = '<Relationships><Relationship Id="r1" Target="worksheets/a.xml"/><Relationship Id="r2" Target="worksheets/b.xml"/></Relationships>'
+  const sheet = '<worksheet><sheetData><row r="1"><c r="A1"><v>商品</v></c><c r="B1"><v>单位</v></c><c r="C1"><v>数量</v></c></row>' +
+    '<row r="8"><c r="A8"><v>轨道</v></c><c r="B8"><v>副</v></c><c r="C8"><v>3</v></c></row></sheetData><mergeCells><mergeCell ref="A8:A9"/></mergeCells></worksheet>'
+  const buf = buildMinimalZip([
+    {name:'xl/workbook.xml',content:workbook}, {name:'xl/_rels/workbook.xml.rels',content:rels},
+    {name:'xl/worksheets/a.xml',content:'<worksheet/>'}, {name:'xl/worksheets/b.xml',content:sheet},
+  ])
+  const names: string[] = []
+  const data = await parseXlsxBufferToRows(buf,1,names)
+  expect(names).toEqual(['首页','采购'])
+  const report = formatImportedTableBlock('表格',data)
+  expect(report.issues.join()).toContain('合并单元格')
+  expect(report.preview[0][0]).toBe(8)
+  const large = formatImportedTableBlock('清单',[data[0], ...Array.from({length:60},(_,i) => ['商品'+i,'副','3'])])
+  expect(large.truncated).toBe(true)
+  expect(large.readRows + large.pendingRows).toBe(61)
+})

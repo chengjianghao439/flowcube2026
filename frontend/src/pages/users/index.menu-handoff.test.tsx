@@ -41,8 +41,8 @@ test.each([
 ])('$action 从真实行菜单交接后弹窗可访问，取消后回原行并能继续搜索', async ({ action, title }) => {
   await act(async () => root.render(<QueryClientProvider client={query}><UsersPage /></QueryClientProvider>)); await settle()
   const user = userEvent.setup()
-  await act(async () => user.click(getByRole(host, 'button', { name: '更多操作' }))); await settle()
-  const source = host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!
+  await act(async () => user.click(getByRole(host, 'button', { name: '更多操作 SYNTHETIC42' }))); await settle()
+  const source = host.querySelector<HTMLButtonElement>('[aria-label="更多操作 SYNTHETIC42"]')!
   await act(async () => user.click(getByRole(document.body, 'menuitem', { name: action }))); await settle()
   const dialog = getByRole(document.body, 'dialog', { name: title })
   expect(document.querySelector('[role="menu"][data-state="open"]')).toBeNull()

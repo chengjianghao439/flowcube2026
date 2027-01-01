@@ -55,14 +55,14 @@ import { getStockImportStatusApi, importStockApi, stockImportRequestKey, type Im
 import { StockInitApprovalDialog } from './components/StockInitApprovalDialog'
 
 const inventoryColumns: (TableColumn<object> & { headerTitle?: string })[] = [
-  { key: 'productName', title: '商品', width: 330 },
+  { key: 'productName', title: '商品', width: 290 },
   { key: 'warehouseName', title: '仓库', width: 136 },
   { key: 'onHand', title: '在库数量', width: 94, align: 'right' },
   { key: 'reserved', title: '已预占', width: 88, align: 'right' },
   { key: 'available', title: '可用库存', headerTitle: '可用库存 = 在库 − 已预占', width: 94, align: 'right' },
   { key: 'inTransitQty', title: '在途', headerTitle: '含已确认采购在途与调拨在途', width: 84, align: 'right' },
   { key: 'unit', title: '单位', width: 60 },
-  { key: 'categoryPath', title: '分类路径', width: 132 },
+  { key: 'categoryPath', title: '分类路径', width: 116 },
   { key: 'updatedAt', title: '最近更新', width: 148 },
   { key: 'actions', title: '操作', width: 112 },
 ]

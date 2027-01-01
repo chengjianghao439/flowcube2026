@@ -382,7 +382,7 @@ export default function PdaSortPage() {
       {canSortWrite && (
         <PdaFlowSteps
           steps={[
-            { id: 'scan-product', label: '扫描商品条码' },
+            { id: 'scan-product', label: '扫货品码' },
             { id: 'confirm-bin', label: '扫描分拣格条码' },
           ]}
           currentId={step}
@@ -524,18 +524,24 @@ export default function PdaSortPage() {
                   <span className="text-xs tabular-nums text-muted-foreground">可分配 {freeBins.length}</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums">
-                  <span className="inline-flex items-center gap-1 text-success-ink">
-                    <span className="h-2 w-2 rounded-full bg-success" aria-hidden="true" />
-                    已拣齐 {doneBinsCount}
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-warning-ink">
-                    <span className="h-2 w-2 rounded-full bg-warning" aria-hidden="true" />
-                    拣货中 {partialBinsCount}
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-destructive-ink">
-                    <span className="h-2 w-2 rounded-full bg-destructive" aria-hidden="true" />
-                    未开始 {notStartedBinsCount}
-                  </span>
+                  {doneBinsCount > 0 && (
+                    <span className="inline-flex items-center gap-1 text-success-ink">
+                      <span className="h-2 w-2 rounded-full bg-success" aria-hidden="true" />
+                      已拣齐 {doneBinsCount}
+                    </span>
+                  )}
+                  {partialBinsCount > 0 && (
+                    <span className="inline-flex items-center gap-1 text-warning-ink">
+                      <span className="h-2 w-2 rounded-full bg-warning" aria-hidden="true" />
+                      拣货中 {partialBinsCount}
+                    </span>
+                  )}
+                  {notStartedBinsCount > 0 && (
+                    <span className="inline-flex items-center gap-1 text-destructive-ink">
+                      <span className="h-2 w-2 rounded-full bg-destructive" aria-hidden="true" />
+                      未开始 {notStartedBinsCount}
+                    </span>
+                  )}
                 </div>
               </div>
               {reviewCount > 0 && (

@@ -299,30 +299,25 @@ export default function BarcodePrintQueryPage() {
       {
         key: 'bizNo',
         title: bizTitle,
-        width: 152,
+        width: 132,
         render: (_, row) => row.bizNo ? <span className="text-doc-code block whitespace-normal [overflow-wrap:anywhere]" title={row.bizNo}>{row.bizNo}</span> : <span className="text-muted-foreground">—</span>,
       },
       {
         key: 'warehouseName',
-        title: '仓库',
-        width: 124,
-        render: (_, row) => <span className="whitespace-normal [overflow-wrap:anywhere]" title={row.warehouseName ?? undefined}>{row.warehouseName ?? '—'}</span>,
-      },
-      {
-        key: 'locationCode',
-        title: '位置',
-        width: 124,
+        title: '仓库 / 位置',
+        width: 115,
         render: (_, row) => {
           const loc = row.locationCode || row.extraInfo
-          return loc
-            ? <span className="whitespace-normal [overflow-wrap:anywhere]" title={loc}>{loc}</span>
-            : <span className="text-muted-foreground">—</span>
+          return <div className="whitespace-normal [overflow-wrap:anywhere]">
+            {row.warehouseName ?? '—'}
+            {loc && <div className="text-xs text-muted-foreground">{loc}</div>}
+          </div>
         },
       },
       {
         key: 'barcodeStatusKey',
         title: '业务状态',
-        width: 116,
+        width: 98,
         render: (_, row) => (
           <div className="space-y-1">
             {barcodeStatusBadge(row)}
@@ -349,7 +344,7 @@ export default function BarcodePrintQueryPage() {
       {
         key: 'printer',
         title: '打印机',
-        width: 124,
+        width: 98,
         render: (_, row) => {
           const job = row.latestJob
           const label = job?.printerName ?? job?.printerCode
@@ -361,7 +356,7 @@ export default function BarcodePrintQueryPage() {
       {
         key: 'printHistory',
         title: '打印记录',
-        width: 108,
+        width: 92,
         render: (_, row) => {
           const job = row.latestJob
           return job ? (
@@ -382,18 +377,18 @@ export default function BarcodePrintQueryPage() {
       {
         key: 'createdAt',
         title: '最近变化',
-        width: 154,
+        width: 115,
         render: (_, row) => <span className="whitespace-nowrap tabular-nums">{formatDisplayDateTime(row.latestJob?.updatedAt || row.createdAt)}</span>,
       },
       {
         key: 'action',
         title: '操作',
-        width: 155,
+        width: 136,
         render: (_, row) => {
           const isReprinting = reprinting && reprintingRequest?.row.recordId === row.recordId
           const intent = storedIntents.find(info => info.resource === `barcode:${row.category}:${row.recordId}`) ?? null
           return (
-            <TableActionsMenu
+            <TableActionsMenu menuHeading={row.barcode}
               onUnavailableFocus={focusQuery}
               primaryLabel={isReprinting ? '处理中…' : intent ? '核对原补打' : row.canRecover ? '恢复标签' : row.latestJob?.statusKey === 'awaiting_print' ? '立即打印' : '重新打印'}
               primaryVariant="outline"

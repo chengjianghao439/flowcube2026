@@ -11,6 +11,7 @@
 const AppError = require('../../utils/AppError')
 const { safeJsonParse } = require('../../utils/safeJsonParse')
 const { redactSensitiveText } = require('./memory-feedback.service')
+const { sharedText, sharedStructure } = require('./shared-text')
 const { extractStructuredHints } = require('./order-habit-rules')
 
 const VALID_ENTITY_TYPES = new Set(['customer', 'supplier', 'product'])
@@ -76,10 +77,10 @@ function formatNoteRow(row) {
     entityId: Number(row.entity_id),
     entityName: row.entity_name || '',
     category: row.category,
-    content: row.content,
-    structuredValue: typeof row.structured_value_json === 'object'
+    content: sharedText(row.content),
+    structuredValue: sharedStructure(typeof row.structured_value_json === 'object'
       ? row.structured_value_json
-      : safeJsonParse(row.structured_value_json, 'ai_entity_notes'),
+      : safeJsonParse(row.structured_value_json, 'ai_entity_notes'), row.content),
     source: row.source,
     isActive: Number(row.is_active) === 1,
     createdBy: Number(row.created_by),

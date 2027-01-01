@@ -60,9 +60,10 @@ async function runGui(c, { adjustmentId, handoffSaleId, barcode } = {}) {
     await cli('open', origin + '/#/sale?keyword=' + encodeURIComponent(c.guiSaleNo))
     await cli('wait', '--fn', '[...document.querySelectorAll("tr")].some(node => node.getClientRects().length > 0 && node.innerText.includes(' + JSON.stringify(c.guiSaleNo) + '))')
     await snapshot('sale-list-ready')
-    const menuIndex = await evaluate('(() => { const row = [...document.querySelectorAll("tr")].find(node => node.getClientRects().length > 0 && node.innerText.includes(' + JSON.stringify(c.guiSaleNo) + ')); const button = row?.querySelector("button[aria-label=\\"更多操作\\"]"); return [...document.querySelectorAll("button[aria-label=\\"更多操作\\"]")].indexOf(button) })()')
-    assert.ok(menuIndex >= 0, '真实销售行必须有原更多操作控件')
-    await cli('find', 'nth', String(menuIndex), 'button[aria-label="更多操作"]', 'click')
+    const menuLabel = '更多操作 ' + c.guiSaleNo
+    const inSaleRow = await evaluate('(() => { const row = [...document.querySelectorAll("tr")].find(node => node.getClientRects().length > 0 && node.innerText.includes(' + JSON.stringify(c.guiSaleNo) + ')); return !!row && [...row.querySelectorAll("button")].some(button => button.getAttribute("aria-label") === ' + JSON.stringify(menuLabel) + ') })()')
+    assert.ok(inSaleRow, '真实销售行必须有包含本单号的更多操作控件')
+    await cli('find', 'role', 'button', 'click', '--name', menuLabel, '--exact')
     await cli('find', 'role', 'menuitem', 'click', '--name', '取消订单', '--exact')
     await cli('wait', '--text', '取消原因（选填）')
     await snapshot('sale-cancel-menu-dialog')

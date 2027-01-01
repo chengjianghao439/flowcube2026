@@ -164,7 +164,7 @@ test('a failed continuation rejects all partial rows and provides retry', async 
 })
 test('cached 403 hides old rows, row actions and the old success count', async () => {
   respond = url => batch(url, 1); await mount(); await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
-  await click('更多操作')
+  await click('更多操作 TR-SYN-1')
   await wait(() => expect(document.querySelector('[role="menuitem"]')).not.toBeNull())
   await refreshFailure()
   expect(transferQuery()?.state.data).toBeTruthy()
@@ -220,11 +220,11 @@ test('5000 rows mount a bounded window and the last row stays reachable across d
 }, 20000)
 test('an offscreen cancellation keeps its source row and returns focus after the real modal closes', async () => {
   respond = url => batch(url, 5000); await mount(); await wait(() => expect(transferQuery()?.state.status).toBe('success'))
-  const firstTrigger = host.querySelector<HTMLButtonElement>('button[aria-label="更多操作"]')!
+  const firstTrigger = host.querySelector<HTMLButtonElement>('button[aria-label="更多操作 TR-SYN-1"]')!
   await act(async () => { firstTrigger.focus(); firstTrigger.click() })
   await wait(() => expect(button('取消')).toBeTruthy())
   // The first open lazily installs the actual DropdownMenuTrigger.
-  const source = host.querySelector<HTMLButtonElement>('button[aria-label="更多操作"]')!
+  const source = host.querySelector<HTMLButtonElement>('button[aria-label="更多操作 TR-SYN-1"]')!
   await click('取消')
   await wait(() => expect(button('确认取消')).toBeTruthy())
   const scroll = host.querySelector<HTMLElement>('[data-workspace-scroll]')!
@@ -258,7 +258,7 @@ test('detail navigation and workspace return retain the applied query and no new
 })
 test('an already opened row cancellation cannot invoke its old write callback after 403', async () => {
   respond = url => batch(url, 1); await mount(); await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
-  await click('更多操作'); await wait(() => expect(button('取消')).toBeTruthy()); await click('取消')
+  await click('更多操作 TR-SYN-1'); await wait(() => expect(button('取消')).toBeTruthy()); await click('取消')
   await wait(() => expect(button('确认取消')).toBeTruthy())
   // Keep the original handler closure as a delayed callback from the row that
   // opened this confirmation. Merely disabling a new render is insufficient.
@@ -271,7 +271,7 @@ test('an already opened row cancellation cannot invoke its old write callback af
 test('a failed list read hides in-transit write controls and retains the unsaved reason for retry', async () => {
   respond = url => batch(url, 1, 3); await mount('/transfer?range=all&status=3')
   await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
-  await click('更多操作'); await wait(() => expect(button('短发结案')).toBeTruthy()); await click('短发结案')
+  await click('更多操作 TR-SYN-1'); await wait(() => expect(button('短发结案')).toBeTruthy()); await click('短发结案')
   await wait(() => expect(document.querySelector('textarea')).not.toBeNull())
   await change(document.querySelector('textarea')!, '尚未提交的合成原因')
   await refreshFailure()
@@ -283,7 +283,7 @@ test('a failed list read hides in-transit write controls and retains the unsaved
 
 test.each(['missing', 'different-row', 'ineligible'] as const)('a cancel confirmation cannot reopen or send its captured callback when recovery is %s', async recovery => {
   respond = url => batch(url, 1); await mount(); await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
-  await click('更多操作'); await wait(() => expect(button('取消')).toBeTruthy()); await click('取消')
+  await click('更多操作 TR-SYN-1'); await wait(() => expect(button('取消')).toBeTruthy()); await click('取消')
   await wait(() => expect(button('确认取消')).toBeTruthy())
   const oldConfirm = dialogCallbacks.confirm.at(-1)!
   await refreshFailure()
@@ -296,7 +296,7 @@ test.each(['missing', 'different-row', 'ineligible'] as const)('a cancel confirm
 test.each(['missing', 'different-row', 'ineligible'] as const)('an in-transit reason remains local while recovery is %s and the old callback cannot send', async recovery => {
   respond = url => batch(url, 1, 3); await mount('/transfer?range=all&status=3')
   await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
-  await click('更多操作'); await wait(() => expect(button('短发结案')).toBeTruthy()); await click('短发结案')
+  await click('更多操作 TR-SYN-1'); await wait(() => expect(button('短发结案')).toBeTruthy()); await click('短发结案')
   await wait(() => expect(document.querySelector('textarea')).not.toBeNull())
   await change(document.querySelector('textarea')!, '未保存原因在恢复期间保留')
   const oldForceClose = dialogCallbacks.forceClose.at(-1)!
@@ -330,7 +330,7 @@ test.each([
   respond = url => batch(url, 1, status); await mount(`/transfer?range=all&status=${status}`)
   await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
   allowedWrite = `/api/transfer/1/${endpoint}`
-  await click('更多操作'); await wait(() => expect(button(action)).toBeTruthy()); await click(action)
+  await click('更多操作 TR-SYN-1'); await wait(() => expect(button(action)).toBeTruthy()); await click(action)
   if (endpoint === 'cancel') { await wait(() => expect(button('确认取消')).toBeTruthy()); await click('确认取消') }
   if (endpoint === 'force-close') {
     await wait(() => expect(document.querySelector('textarea')).not.toBeNull())

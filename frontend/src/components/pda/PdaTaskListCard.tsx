@@ -32,6 +32,7 @@ export interface PdaTaskListCardProps {
   notice?: ReactNode
   /** 底部左侧补充（如「3 种商品」） */
   footerLeft?: ReactNode
+  footerReference?: string | null
   /** 底部右侧时间（内部统一格式化，不加多余前缀） */
   time?: string | null
   /** 底部可选次要操作（如收货中「边收边上架 →」） */
@@ -72,6 +73,7 @@ export default function PdaTaskListCard({
   progress,
   notice,
   footerLeft,
+  footerReference,
   time,
   secondaryAction,
   onClick,
@@ -79,7 +81,7 @@ export default function PdaTaskListCard({
 }: PdaTaskListCardProps) {
   const trimmedRemark = remark?.trim() || ''
   const timeText = time ? formatDisplayDateTime(time) : ''
-  const hasFooter = Boolean(footerLeft || timeText)
+  const hasFooter = Boolean(footerLeft || footerReference || timeText)
   const trailingClass = TRAILING_TONE_CLASS[progress?.trailingTone ?? 'primary']
 
   const body = (
@@ -141,7 +143,10 @@ export default function PdaTaskListCard({
 
       {hasFooter && (
         <div className="flex items-center justify-between gap-2 pt-0.5 text-xs text-muted-foreground tabular-nums">
-          <span className="min-w-0 [overflow-wrap:anywhere]">{footerLeft ?? ''}</span>
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 [overflow-wrap:anywhere]">
+            {footerLeft && <span>{footerLeft}</span>}
+            {footerReference && <span className="max-w-full font-mono">{footerReference}</span>}
+          </span>
           {timeText && <span className="shrink-0">{timeText}</span>}
         </div>
       )}
@@ -172,7 +177,7 @@ export default function PdaTaskListCard({
             type="button"
             disabled={secondaryAction.disabled || disabled}
             onClick={secondaryAction.onClick}
-            className="flex min-h-9 w-full items-center justify-center text-xs font-semibold text-primary transition-opacity hover:opacity-80 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-h-11 w-full items-center justify-center text-xs font-semibold text-primary transition-opacity hover:opacity-80 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {secondaryAction.label}
           </button>

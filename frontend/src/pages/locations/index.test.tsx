@@ -64,3 +64,13 @@ test('历史手写编码分段不全时保持原编码，补齐分段后正常�
   for (const [key, value] of Object.entries({ aisle: '1', rack: '2', level: '3', position: '4' })) await edit(key, value)
   expect(code()).toBe('A01-02-0304')
 })
+
+test('必填分段与缺项提示同步，自动编码不要求用户填写', async () => {
+  await open()
+  for (const [key, value] of Object.entries({ zone: 'A', aisle: '1', rack: '2', level: '3' })) await edit(key, value)
+  expect(host.querySelector('#location-position')?.getAttribute('aria-required')).toBe('true')
+  expect(host.querySelector('#location-code')?.hasAttribute('aria-required')).toBe(false)
+  expect(host.querySelector('[role="status"]')?.textContent).toContain('选择仓库并填写「位」')
+  await edit('position', '4')
+  expect(host.querySelector('[role="status"]')?.textContent).toBe('还需选择仓库。')
+})

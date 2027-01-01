@@ -24,7 +24,6 @@ import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome, type PdaScanResolution } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaManualPrintButton from '@/components/pda/PdaManualPrintButton'
-import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import PdaDoneView from '@/components/pda/PdaDoneView'
 import PdaLocationSuggestions from '@/components/pda/PdaLocationSuggestions'
@@ -108,6 +107,7 @@ function OrderPickRow({
   onSelect: () => void
 }) {
   const done = line.remaining <= 0
+  const context = [line.saleOrderNo && line.taskNo, line.customerName, line.warehouseName].filter(Boolean).join(' · ')
   return (
     <button
       type="button"
@@ -121,7 +121,7 @@ function OrderPickRow({
             : 'bg-card hover:bg-muted/30 active:bg-muted/50'
       }`}
     >
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-3 max-[359px]:flex-col max-[359px]:items-stretch max-[359px]:gap-1.5">
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <span className="mt-1 shrink-0" aria-hidden="true">
             {done ? (
@@ -142,15 +142,13 @@ function OrderPickRow({
               {line.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
               {line.shortagePending && <SoftStatusLabel label="已报缺" tone="warning" />}
             </div>
-            <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-              {[line.taskNo, line.customerName, line.warehouseName].filter(Boolean).join(' · ')}
-            </p>
+            {context && <p className="text-xs text-muted-foreground text-pretty [overflow-wrap:anywhere]">{context}</p>}
           </div>
         </div>
 
-        <div className="shrink-0 text-right tabular-nums">
+        <div className="shrink-0 text-right tabular-nums max-[359px]:flex max-[359px]:flex-wrap max-[359px]:items-center max-[359px]:justify-between max-[359px]:gap-x-2">
           <span
-            className={`inline-block rounded-md px-2 py-0.5 text-xs font-semibold ${
+            className={`inline-block rounded-label px-2 py-0.5 text-xs font-semibold ${
               done
                 ? 'bg-success/15 text-success-ink'
                 : active
@@ -866,7 +864,7 @@ export default function PdaPickingSkuPage() {
       <PdaFlash flash={shortage.flash} />
 
       <div role="region" aria-label="取货信息和待拣订单" className="min-h-0 flex-1 overflow-y-auto scroll-py-2">
-        <div className="mx-auto max-w-md px-4 py-3.5 space-y-3.5">
+        <div className="mx-auto max-w-md px-4 py-3 space-y-3">
           {recoveryNotice}
           {shortageNotice}
           {pendingPrintJobIds.length > 0 ? (
@@ -928,23 +926,25 @@ export default function PdaPickingSkuPage() {
 
           {!isLoading && !isError && detail && (
             <>
-              {/* 商品摘要与折叠推荐库位（默认关闭） */}
-              <PdaCard className="space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <PdaProductIdentity code={detail.productCode} name={detail.productName} view="detail" />
-                    {(detail.articleNumber || detail.spec || detail.color) && (
-                      <p className="mt-1 text-xs text-muted-foreground whitespace-normal [overflow-wrap:anywhere]">
-                        {[detail.articleNumber, detail.spec, detail.color].filter(Boolean).join(' / ')}
-                      </p>
+              <PdaCard padding="sm" className="space-y-2">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="min-w-0 flex-auto text-xs text-muted-foreground [overflow-wrap:anywhere] empty:hidden">
+                    {[detail.articleNumber, detail.spec, detail.color].filter(Boolean).join(' / ')}
+                  </span>
+                  <div className="flex flex-auto flex-wrap items-center justify-between gap-x-2">
+                    <span className="font-semibold tabular-nums text-info-ink [overflow-wrap:anywhere]">
+                      还需拣 {formatQty(detail.totalRemaining)} {detail.unit}
+                    </span>
+                    {canPick && activeLine && (
+                      <PdaShortageButton
+                        disabled={busy || shortage.blocked}
+                        onClick={() => {
+                          setShortageDraft({ productId, line: activeLine })
+                          setShortageReason('missing')
+                          setShortageRemark('')
+                        }}
+                      />
                     )}
-                  </div>
-                  <div className="shrink-0 rounded-xl bg-primary/10 px-2.5 py-1.5 text-right tabular-nums">
-                    <p className="text-xs font-medium text-info-ink">还需拣</p>
-                    <p className="text-xl font-black leading-tight text-info-ink">
-                      {formatQty(detail.totalRemaining)}
-                      <span className="ml-0.5 text-xs font-semibold">{detail.unit}</span>
-                    </p>
                   </div>
                 </div>
 
@@ -972,20 +972,7 @@ export default function PdaPickingSkuPage() {
                 )}
 
                 {activeLine && (
-                  <div className="space-y-2 border-t border-border/60 pt-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-muted-foreground">取货信息</span>
-                      {canPick && (
-                        <PdaShortageButton
-                          disabled={busy || shortage.blocked}
-                          onClick={() => {
-                            setShortageDraft({ productId, line: activeLine })
-                            setShortageReason('missing')
-                            setShortageRemark('')
-                          }}
-                        />
-                      )}
-                    </div>
+                  <div className="border-t border-border/60 pt-2">
                     <PdaLocationSuggestions
                       locationSummaries={activeLine.locationSummaries}
                       suggestions={activeLine.suggestions}
@@ -1052,12 +1039,14 @@ export default function PdaPickingSkuPage() {
           {rescan.notice}
           {activeLine && detail && (
             <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-              <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+              <span className="flex min-w-0 flex-wrap items-center gap-x-1 text-muted-foreground [overflow-wrap:anywhere]">
                 {activeLine.priority === 1 && (
-                  <span className="mr-1 inline-block rounded bg-destructive/15 px-1.5 py-0.5 font-semibold text-destructive-ink">加急</span>
+                  <span className="inline-block rounded-label bg-destructive/15 px-1.5 py-0.5 font-semibold text-destructive-ink">加急</span>
                 )}
-                {hasActiveHeldCompleted ? '下一待拣：' : '当前扫入：'}<strong className="font-semibold text-foreground">{activeLine.saleOrderNo || activeLine.taskNo}</strong>
-                {activeLine.customerName ? ` · ${activeLine.customerName}` : ''}
+                <span>
+                  {hasActiveHeldCompleted ? '下一待拣：' : '当前扫入：'}<strong className="font-semibold text-foreground">{activeLine.saleOrderNo || activeLine.taskNo}</strong>
+                </span>
+                {activeLine.customerName && <span className="text-pretty">{activeLine.customerName}</span>}
               </span>
               <span className="shrink-0 font-semibold text-primary">
                 余 {formatQty(activeLine.remaining)} {detail.unit}

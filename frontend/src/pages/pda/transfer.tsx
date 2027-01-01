@@ -65,7 +65,7 @@ function TransferCard({ order, phase, canExecute, onTap }: {
         trailingTone: remainingIn > 0 ? 'primary' : 'success',
         pct: pctIn,
       }}
-      footerLeft={lineCount > 0 ? `${lineCount} 种商品 · 计划 ${formatQty(planned)}` : undefined}
+      footerLeft={lineCount > 0 ? `${lineCount} 种商品${phase === 'in' && planned !== deducted ? ` · 计划 ${formatQty(planned)}` : ''}` : undefined}
       time={order.submittedAt || order.createdAt}
       onClick={onTap}
     />

@@ -75,7 +75,7 @@ export function StockcheckSurplusDialog({
             <select
               id="pda-surplus-item"
               disabled={disabled}
-              className="h-11 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
+              className="h-11 w-full rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
               value={value.itemId ?? ''}
               onChange={e => onChange({ itemId: Number(e.target.value) || null })}
             >

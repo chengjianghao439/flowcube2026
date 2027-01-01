@@ -8,6 +8,7 @@
  * 3. 移后复核：搬到位后再把商品条码和全部库存条码复扫一遍，扫齐后自动批量提交移库。
  *    仅调整库位，不改变库存数量；权限由 INVENTORY_CONTAINER_MOVE 与后端仓库范围守卫。
  */
+import { PdaQuantityBadge } from '@/components/pda/PdaQuantityBadge'
 import { progressPercent } from '@/lib/progressPercent'
 import { ArrowRight, CircleCheck, MapPin, Package, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -531,7 +532,7 @@ export default function PdaMovePage() {
   }, [afterProductVerified, afterVerifiedIds, busy, containers, err, ok, product, readProduct, submitBatchMove, targetLocation, warn])
 
   const beforeScannerPlaceholder = !product
-    ? '先扫商品条码，再扫库存条码（I…/B…）'
+    ? '扫商品码或库存码（I…/B…）'
     : !beforeProductVerified
       ? '请补扫商品条码，或继续扫库存条码'
       : containers.length === 0
@@ -544,9 +545,7 @@ export default function PdaMovePage() {
         title="库内移库"
         onBack={handleBackNavigation}
         right={containers.length > 0 ? (
-          <span className="rounded-full bg-primary/10 px-2.5 py-1 text-xs font-semibold tabular-nums text-primary">
-            {containers.length} 箱
-          </span>
+          <PdaQuantityBadge tone="info">{containers.length} 箱</PdaQuantityBadge>
         ) : undefined}
       />
       <PdaFlash flash={flash} />
@@ -578,8 +577,8 @@ export default function PdaMovePage() {
             {!product && containers.length === 0 ? (
               <PdaEmptyCard
                 icon={<MapPin className="h-12 w-12 text-muted-foreground" />}
-                title="移前核验：扫商品码与库存条码"
-                description="① 移前先扫商品条码，再扫齐本次要移的所有库存条码（I… / B…）；② 扫描目标库位；③ 搬到位后再把商品条码和全部库存条码复扫一遍，扫齐自动完成移库。"
+                title="先扫商品条码"
+                description="扫齐库存条码后扫目标库位。搬到位后须复扫商品码和全部库存条码，扫齐自动完成。"
               />
             ) : (
               <>
@@ -653,13 +652,13 @@ export default function PdaMovePage() {
                         >
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground tabular-nums">
+                              <span className="rounded-label bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground tabular-nums">
                                 #{idx + 1}
                               </span>
                               <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
                                 {box.barcode}
                               </span>
-                              <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                              <span className="rounded-label bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
                                 {box.containerKind === 'plastic_box' ? '散件盒' : '整件'}
                               </span>
                             </div>
@@ -677,7 +676,7 @@ export default function PdaMovePage() {
                               aria-label={`移除 ${box.barcode}`}
                               disabled={busy}
                               onClick={() => setContainers(prev => prev.filter(x => x.containerId !== box.containerId))}
-                              className="flex min-h-9 min-w-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive-ink disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              className="flex min-h-9 min-w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive-ink disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             >
                               <Trash2 className="h-4 w-4" aria-hidden="true" />
                             </button>
@@ -767,7 +766,7 @@ export default function PdaMovePage() {
                     setAfterVerifiedIds(new Set())
                     setCommitError(null)
                   }}
-                  className="min-h-9 rounded-lg border border-border px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground disabled:opacity-40"
+                  className="min-h-9 rounded-md border border-border px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground disabled:opacity-40"
                 >
                   更换库位
                 </button>
@@ -829,7 +828,7 @@ export default function PdaMovePage() {
                           <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
                             {box.barcode}
                           </span>
-                          <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                          <span className="rounded-label bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
                             {box.containerKind === 'plastic_box' ? '散件盒' : '整件'}
                           </span>
                         </div>

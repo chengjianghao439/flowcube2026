@@ -107,7 +107,7 @@ export function renderPackPreconditionView({
       <PdaTaskState
         notice={recoveryNotice}
         title="当前任务不能打包"
-        description={`任务 ${taskDetail.taskNo} 当前状态为「${taskDetail.statusName}」。打包页只允许处理「待打包」任务，请选择其他待打包任务。`}
+        description={`任务 ${taskDetail.taskNo} 当前为「${taskDetail.statusName}」，请选择待打包任务。`}
         actionText="选择其他任务"
         onAction={onGoSelectTask}
         secondaryText="返回工作台"

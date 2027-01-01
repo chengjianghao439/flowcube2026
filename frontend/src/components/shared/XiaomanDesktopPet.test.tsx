@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   streamRejectProposal: vi.fn(),
   recoverProposalApi: vi.fn(),
   getAssistantSessionDetailApi: vi.fn(),
+  getAssistantCapabilitiesApi: async () => ({ items: [] }),
 }))
 
 vi.mock('@/api/assistant', () => api)
@@ -49,7 +50,25 @@ describe('小满随行窗口操作状态', () => {
   afterEach(async () => {
     await act(async () => { root.unmount() })
     container.remove()
-    useXiaomanPetStore.setState({ panelOpen: false, alerts: [], activeSourceKey: null, partyId: null, orderType: null, dismissedBySource: {} })
+    useXiaomanPetStore.setState({ panelOpen: false, inspection: null, alerts: [], activeSourceKey: null, partyId: null, orderType: null, dismissedBySource: {} })
+  })
+
+  it('14 未保存单据只引用选中行，切换单据清空选择', async () => {
+    const lines = [1,2].map(id => ({line:id, productId:id, productName:'合成' + id, quantity:2, unit:'件'}))
+    const show = (id: number) => useXiaomanPetStore.getState().setSourceAlerts({
+      sourceKey:'demo' + id, orderType:'sale', partyId:id, alerts:[],
+      inspection:{ status:'checked', warehouseId:id, lines, retry:vi.fn() },
+    })
+    await act(async () => show(3))
+    await act(async () => { document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[1].click() })
+    expect(document.body.textContent).toContain('已选 1/2 行')
+    api.streamAgentTurn.mockResolvedValueOnce({session:{id:'test'}, proposals:[]})
+    await act(async () => { button('看看今天有哪些待办和异常').click() })
+    const context = api.streamAgentTurn.mock.calls[0][0].activeContext
+    expect(context.unsavedLines).toEqual([lines[1]])
+    expect(context.warehouseId).toBe(3)
+    await act(async () => show(4))
+    expect(document.body.textContent).toContain('已选 0/2 行')
   })
 
   it('巡检只提醒，备注输入不失焦，主动打开仍能查看和忽略提醒', async () => {
@@ -120,7 +139,8 @@ describe('小满随行窗口操作状态', () => {
   })
 
 
-  it.each(['', '继续输入的新文案'])('明确未受理时删除临时气泡并保留输入，期间新输入为 %s', async next => {
+  it.each(['SESSION_BUSY', 'MODEL_UNAVAILABLE', 'MODEL_CATALOG_UNAVAILABLE'].flatMap(code =>
+    ['', '继续输入的新文案'].map(next => ({ code, next }))))('明确未受理 $code 时删除临时气泡并保留输入，期间新输入为 $next', async ({code, next}) => {
     const input = document.querySelector<HTMLInputElement>('input[aria-label="向小满输入消息"]')!
     const enter = (value: string) => act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
@@ -133,7 +153,7 @@ describe('小满随行窗口操作状态', () => {
     await act(async () => { button('发送消息').click() })
     expect(document.body.textContent).toContain(originalText.trim())
     if (next) await enter(next)
-    await act(async () => { reject(Object.assign(new Error('上一轮仍在处理'), { code: 'SESSION_BUSY', status: 409 })) })
+    await act(async () => { reject(Object.assign(new Error('上一轮仍在处理'), { code, status: 409 })) })
     expect(document.body.textContent).not.toContain(originalText.trim())
     expect(input.value).toBe(next || originalText)
     expect(document.querySelector('[role="alert"]')?.textContent).toContain('上一轮仍在处理')
@@ -182,6 +202,8 @@ describe('小满随行窗口操作状态', () => {
     api.streamBatchApproveProposals.mockResolvedValueOnce({ results: [] })
     await act(async () => { button('看看今天有哪些待办和异常').click() })
     expect(document.body.textContent).toContain('相同')
+    expect(button('分别确认 2 项').disabled).toBe(true)
+    await act(async () => { document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click() })
     await act(async () => { button('分别确认 2 项').click() })
     expect(api.streamBatchApproveProposals.mock.calls[0][0]).toEqual([
       { proposalId: 'card-1', revision: 1 }, { proposalId: 'card-2', revision: 1, acknowledgeRepeat: true },
@@ -191,14 +213,16 @@ describe('小满随行窗口操作状态', () => {
   it('批量中断后仅刷新状态，已撤权卡不入批，结果未知只允许回查', async () => {
     const issue = { ...followUp, toolName: 'stockcheck.create_draft', preview: { ...followUp.preview, issueToPda: true } }
     api.streamAgentTurn.mockResolvedValueOnce({
-      session: { id: 'session-1' }, proposals: [original, issue, { ...original, id: 'card-3', redacted: true }],
+      session: { id: 'session-1' }, proposals: [original, { ...followUp, id: "sale-2" }, issue, { ...original, id: 'card-3', redacted: true }],
     })
     api.streamBatchApproveProposals.mockRejectedValueOnce(new Error('模拟断线'))
     api.getAssistantSessionDetailApi.mockResolvedValueOnce({
       session: { id: 'session-1' }, proposals: [{ ...original, status: 'result_unknown' }, issue],
     })
     await act(async () => { button('看看今天有哪些待办和异常').click() })
-    await act(async () => { button('确认 2 项，含 1 项盘点下发').click() })
+    expect(document.body.textContent).not.toContain('含 1 项盘点下发')
+    await act(async () => { button('批量确认（2 项）').click() })
+    expect(api.streamBatchApproveProposals.mock.calls[0][0].map((item: { proposalId: string }) => item.proposalId)).toEqual(['card-1', 'sale-2'])
     expect(api.streamBatchApproveProposals.mock.calls[0][0]).toHaveLength(2)
     expect(api.getAssistantSessionDetailApi).toHaveBeenCalledTimes(1)
     expect(document.body.textContent).toContain('核对原执行结果')

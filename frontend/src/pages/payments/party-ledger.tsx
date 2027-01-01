@@ -150,7 +150,7 @@ export default function PartyLedgerPage() {
           {data.unassignedCount > 0 && <p className="text-warning-ink tabular-nums" role="status">系统另有 {data.unassignedCount} 条{type === 2 ? '应收' : '应付'}记录尚无明确单位归属，未分配到本明细，请在原账款中核查。</p>}
         </div>
       </>}
-      <DataTable fluid columnStorageKey="party-ledger" scrollLabel="往来明细表格" virtualized columns={columns} data={data?.list ?? []} loading={query.isPending} isFetching={query.isFetching} retainFocusedRow={!!source} emptyText="所选期间暂无往来记录，可切换全部日期查看。" />
+      <DataTable fluid columnStorageKey="party-ledger" scrollLabel="往来明细表格" virtualized columns={columns} data={data?.list ?? []} loading={query.isPending} isFetching={query.isFetching} retainFocusedRow={!!source} emptyText={range.startDate || range.endDate ? '所选期间暂无往来记录，可切换全部日期查看。' : '暂无往来记录。'} />
       {data && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><ListSummary total={data.list.length} unit="笔" />现结与月结合并展示</div>}
     </>}
     {source && active && <SourceDetails row={source} type={type} onClose={() => setSource(null)} />}

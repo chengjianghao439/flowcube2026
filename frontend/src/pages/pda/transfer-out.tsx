@@ -13,7 +13,7 @@ import { getTransferDetailApi, scanOutTransferApi, type TransferScanResult } fro
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaCard, { PdaDocumentSummary } from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
@@ -196,9 +196,9 @@ export default function PdaTransferOutPage() {
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+          <PdaDocumentSummary>
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+              <span className="rounded-label bg-primary/10 px-2 py-0.5 font-semibold text-primary">
                 调出 {order.fromWarehouseName}
               </span>
               <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -207,7 +207,7 @@ export default function PdaTransferOutPage() {
             <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
               已出 {formatQty(totalDeducted)} / {formatQty(totalPlanned)}
             </span>
-          </div>
+          </PdaDocumentSummary>
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
@@ -236,11 +236,11 @@ export default function PdaTransferOutPage() {
             const remaining = Math.max(0, roundQuantity(planned - deducted))
             const itemDone = planned > 0 && remaining <= 0
             return (
-              <PdaCard key={item.id} done={itemDone}>
+              <PdaCard key={item.id} done={itemDone} padding="sm">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
-                    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
                       <span>计划 {formatQty(planned)}</span>
                       <span className={deducted > 0 ? 'font-medium text-success-ink' : ''}>
                         已出库 {formatQty(deducted)}

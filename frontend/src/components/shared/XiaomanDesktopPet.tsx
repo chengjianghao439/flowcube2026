@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  getAssistantCapabilitiesApi,
   getAssistantSessionDetailApi,
   recoverProposalApi,
   streamAgentTurn,
@@ -21,8 +22,11 @@ import {
 import MessageText from '@/components/agent/MessageText'
 import ToolTracePanel from '@/components/agent/ToolTracePanel'
 import ApprovalCard from '@/components/agent/ApprovalCard'
-import { batchApprovalItems, batchApprovalLabel, batchApprovalNote, canBatchApprove } from '@/components/agent/proposalActions'
+import { starterGoals } from '@/components/agent/capabilities'
+import BatchApproval from '@/components/agent/BatchApproval'
+import { batchApprovalItems, canBatchApprove } from '@/components/agent/proposalActions'
 import AgentBlocks from '@/components/agent/AgentBlocks'
+import TaskProgress from '@/components/agent/TaskProgress'
 import type { AgentProposal, AgentToolTrace, AgentTurnResult, AgentUiBlock } from '@/components/agent/types'
 import xiaomanLogo from '@/assets/brand/xiaoman-logo.svg'
 import { usePermission } from '@/hooks/usePermission'
@@ -60,6 +64,7 @@ interface PetMessage {
   content: string
   reasoning?: string
   traces?: AgentToolTrace[]
+  taskState?: unknown
   uiBlocks?: AgentUiBlock[]
 }
 
@@ -137,7 +142,7 @@ export function XiaomanDesktopPet() {
   const navigate = useNavigate()
   const openWorkspaceTab = useWorkspaceStore(s => s.addTab)
   const companyId = useCompanyStore(s => s.companyId)
-  const sessionGeneration = useAuthStore(s => s.sessionGeneration)
+  const sessionGeneration = useAuthStore(s => JSON.stringify([s.sessionGeneration, s.user?.roleId, s.user?.permissions]))
   const activeUserId = useAuthStore(s => s.user?.id ?? null)
 
   const hasAssistantPerm = can(PERMISSIONS.ASSISTANT_USE)
@@ -147,9 +152,22 @@ export function XiaomanDesktopPet() {
   const alertCountId = useId()
   const orderType = useXiaomanPetStore(s => s.orderType)
   const partyId = useXiaomanPetStore(s => s.partyId)
+  const inspection = useXiaomanPetStore(s => s.inspection)
+  const [selection, setSelection] = useState<{ lines: typeof inspection; indexes: number[] }>()
+  const selected = inspection && inspection === selection?.lines ? selection.indexes : []
   const alerts = useXiaomanPetStore(s => s.alerts)
   const dismissedBySource = useXiaomanPetStore(s => s.dismissedBySource)
   const panelOpen = useXiaomanPetStore(s => s.panelOpen)
+  const [tasks, setTasks] = useState<ReturnType<typeof starterGoals>>([])
+  useEffect(() => {
+    if (!panelOpen || !hasAssistantPerm) return
+    const controller = new AbortController()
+    setTasks([])
+    void getAssistantCapabilitiesApi(controller.signal).then(caps => {
+      if (!controller.signal.aborted) setTasks(starterGoals(caps))
+    }).catch(() => {})
+    return () => controller.abort()
+  }, [hasAssistantPerm, panelOpen, activeUserId, sessionGeneration, companyId])
   const petEnabled = useXiaomanPetStore(s => s.petEnabled)
   const positionResetSeq = useXiaomanPetStore(s => s.positionResetSeq)
   const setPanelOpen = useXiaomanPetStore(s => s.setPanelOpen)
@@ -220,7 +238,9 @@ export function XiaomanDesktopPet() {
     setStreamTraces([])
     setError(null)
     setProposals([])
+    setSelection(undefined)
     if (authChanged) {
+      setInput('')
       setSessionId(null)
       setMessages([])
     }
@@ -322,13 +342,17 @@ export function XiaomanDesktopPet() {
     openRoute('/assistant')
   }, [openRoute, sessionId, setPendingSessionId])
 
-  const buildPageContext = useCallback(() => ({
+  const buildPageContext = () => ({
     route: location.pathname,
     ...(orderType ? { orderType } : {}),
     ...(partyId ? { partyId } : {}),
-  }), [location.pathname, orderType, partyId])
+    ...(inspection && {
+      warehouseId: inspection.warehouseId,
+      ...(selected.length && { unsavedLines: inspection.lines.filter(row => selected.includes(row.line)) }),
+    }),
+  })
 
-  const sendMessage = useCallback(async (rawText?: string) => {
+  const sendMessage = async (rawText?: string) => {
     const text = (rawText ?? input).trim()
     if (!text || busy) return
     const epoch = contextEpochRef.current
@@ -386,13 +410,15 @@ export function XiaomanDesktopPet() {
           role: 'assistant',
           content: res.message!.content,
           traces: finalTraces,
+          taskState: res.message?.metadata?.taskState,
           uiBlocks: res.uiBlocks?.length ? res.uiBlocks : finalBlocks,
         }])
       }
     } catch (err) {
       if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
         // 只有明确未受理才撤回临时气泡。断线时可能已入库，不替员工重发。
-        if (err instanceof Error && 'code' in err && err.code === 'SESSION_BUSY') {
+        if (err instanceof Error && 'code' in err &&
+            ['SESSION_BUSY', 'MODEL_UNAVAILABLE', 'MODEL_CATALOG_UNAVAILABLE', 'MODEL_NOT_CONFIGURED'].includes(String(err.code))) {
           setMessages(prev => prev.filter(item => item !== userMsg))
           if (rawText === undefined) setInput(current => current || input)
         }
@@ -407,7 +433,7 @@ export function XiaomanDesktopPet() {
       }
       if (abortRef.current === ctrl) abortRef.current = null
     }
-  }, [buildPageContext, busy, input, sessionId, upsertProposal])
+  }
 
   const applyContinuation = useCallback((continued?: AgentTurnResult | null) => {
     if (!continued) return
@@ -416,6 +442,7 @@ export function XiaomanDesktopPet() {
     if (message?.content) {
       setMessages(prev => [...prev, {
         id: String(message.id || `a-${Date.now()}`), role: 'assistant', content: message.content, uiBlocks: continued.uiBlocks,
+        taskState: message.metadata?.taskState,
       }])
     }
   }, [upsertProposal])
@@ -454,7 +481,7 @@ export function XiaomanDesktopPet() {
         ? await recoverProposalApi(prop.id, ctrl.signal)
         : action === 'approve'
           ? await streamApproveProposal(prop.id, { revision: prop.revision, resume: true }, callbacks, ctrl.signal)
-          : await streamRejectProposal(prop.id, { resume: true }, callbacks, ctrl.signal)
+          : await streamRejectProposal(prop.id, { resume: true, revision: prop.revision }, callbacks, ctrl.signal)
       if (contextEpochRef.current !== epoch) return
       if (res.proposal) upsertProposal(res.proposal)
       invalidateXiaomanErpQueries()
@@ -692,12 +719,12 @@ export function XiaomanDesktopPet() {
               <div className="text-center py-6 space-y-2">
                 <p className="text-xs text-muted-foreground">我会结合你当前打开的页面帮你查证或准备业务单据。</p>
                 <div className="flex flex-wrap justify-center gap-1.5 pt-1">
-                  {['看看今天有哪些待办和异常', '查哪些商品急需补货'].map(q => (
+                  {['看看今天有哪些待办和异常', ...tasks.slice(0, 2).map(t => t.prompt)].map(q => (
                     <button
                       key={q}
                       type="button"
                       onClick={() => void sendMessage(q)}
-                      className="px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-xs text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="px-2.5 py-1 rounded-lg border border-border bg-card hover:bg-accent text-xs text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {q}
                     </button>
@@ -724,9 +751,13 @@ export function XiaomanDesktopPet() {
                       className="mt-0.5 size-6 shrink-0 rounded-full bg-card ring-1 ring-border"
                     />
                     <div className="min-w-0 max-w-[86%] rounded-2xl rounded-tl-sm bg-card border border-border px-3 py-2 text-[13px] shadow-xs [&_.xiaoman-markdown_p]:text-[13px] [&_.xiaoman-markdown_li]:text-[13px]">
-                      <ToolTracePanel traces={m.traces} />
+                      <TaskProgress state={m.taskState} proposals={proposals} traces={m.traces} />
                       <MessageText text={m.content} onNavigate={openRoute} />
-                      <AgentBlocks blocks={m.uiBlocks} onNavigate={openRoute} />
+                      <AgentBlocks blocks={m.uiBlocks} onNavigate={openRoute}
+                        onDraft={busy || input || selected.length ? undefined : text => {
+                          setInput(text)
+                          inputElRef.current?.focus()
+                        }} />
                     </div>
                   </>
                 )}
@@ -737,6 +768,7 @@ export function XiaomanDesktopPet() {
               <ApprovalCard
                 key={p.id}
                 proposal={p}
+                original={proposals.find(o => o.id === p.preview?.replacementFor?.id)}
                 busy={busy}
                 compact
                 onApprove={prop => void handleProposalAction('approve', prop)}
@@ -746,21 +778,7 @@ export function XiaomanDesktopPet() {
               />
             ))}
 
-            {pending.length >= 2 && (
-              <div className="rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-warning-ink font-medium">
-                  {batchApprovalNote(pending)}
-                </span>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleBatchApprove()}
-                  className="px-2.5 py-1 rounded bg-primary hover:opacity-95 text-primary-foreground font-medium disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  {batchApprovalLabel(pending)}
-                </button>
-              </div>
-            )}
+            {pending.length >= 2 && <BatchApproval cards={pending} busy={busy} submit={() => void handleBatchApprove()} />}
 
             {busy && (
               <div className="flex items-start justify-start gap-1.5">
@@ -783,6 +801,23 @@ export function XiaomanDesktopPet() {
             <div ref={bottomRef} />
           </div>
 
+          {inspection && <div className="px-3 pt-2 pb-1 text-xs text-muted-foreground space-y-1 border-t border-border max-h-40 overflow-auto shrink-0">
+            <div role="status" className="flex flex-wrap gap-1">
+              <span>{orderType === 'sale' ? '销售单' : '采购单'} · {inspection.warehouseId ? '仓库 #' + inspection.warehouseId : '未指定仓库'} · </span>
+              {inspection.status === 'failed' ? <button type="button" className="text-warning-ink underline" onClick={inspection.retry}>巡检未完成，重试</button>
+                : inspection.status === 'limited' ? '仅部分检查 · 无法读取往来档案' : inspection.status === 'checking' ? '正在巡检…' : alerts.length ? '已检查 · ' + alerts.length + ' 条提醒' : '已检查 · 暂无提醒'}
+            </div>
+            {!!inspection.lines.length && <details>
+              <summary className="cursor-pointer text-foreground">引用未保存明细 · 已选 {selected.length}/{inspection.lines.length} 行</summary>
+              <p className="my-1">仅引用勾选行的商品、数量、单位和仓库，最多 30 行。编辑后需重选。</p>
+              {inspection.lines.map(row => <label className="flex gap-2 py-1" key={row.line}>
+                <input type="checkbox" disabled={busy || (!selected.includes(row.line) && selected.length >= 30)}
+                  checked={selected.includes(row.line)} onChange={e => setSelection({ lines: inspection, indexes: e.target.checked
+                    ? [...selected, row.line] : selected.filter(id => id !== row.line) })}/>
+                {row.line}. {row.productName || '#' + row.productId} · {row.quantity ?? '—'} {row.unit} {row.warehouseId && '仓库 #' + row.warehouseId}
+              </label>)}
+            </details>}
+          </div>}
           <div className="p-2.5 border-t border-border bg-card flex items-center gap-1.5 shrink-0">
             <input
               ref={inputElRef}

@@ -85,6 +85,8 @@ export interface AppDialogProps {
 
   /** 使用桌面业务表单的固定头尾和滚动正文。 */
   formDialog?: boolean
+  /** 仅录入表单启用，确认、删除和支付等弹窗保留安全焦点。 */
+  focusFirstField?: boolean
 
   /** 少量字段的固定弹窗按内容收紧；可调整尺寸的窗口保留原尺寸与记忆。 */
   sizeToContent?: boolean
@@ -139,13 +141,28 @@ export function AppDialog({
   resizable     = true,
   sizeToContent = false,
   formDialog = false,
+  focusFirstField = false,
   description,
   descriptionInHeader = false,
   onOpenAutoFocus,
   onCloseAutoFocus,
   captureFocusOnOpen = false,
 }: AppDialogProps) {
-  const focusReturn = useDialogFocusReturn({ onOpenAutoFocus, onCloseAutoFocus, captureOpen: captureFocusOnOpen ? open : undefined })
+  const focusReturn = useDialogFocusReturn({
+    onOpenAutoFocus(event) {
+      onOpenAutoFocus?.(event)
+      if (!focusFirstField || event.defaultPrevented || !(event.currentTarget instanceof HTMLElement)) return
+      const fields = event.currentTarget.querySelectorAll<HTMLElement>('.fc-form-dialog-body :is(input:not([type="hidden"]), textarea, [role="combobox"])')
+      const first = Array.from(fields).find(field => !field.matches(':disabled,[readonly],[aria-disabled="true"]')
+        && !field.closest('[inert],[hidden],[aria-hidden="true"],.fc-date-picker') && field.getClientRects().length > 0)
+      if (first) {
+        first.focus()
+        if (document.activeElement === first) event.preventDefault()
+      }
+    },
+    onCloseAutoFocus,
+    captureOpen: captureFocusOnOpen ? open : undefined,
+  })
   const { width: preferredWidth, height: preferredHeight, handleResizeMouseDown } = useResizableDialog({
     dialogId,
     defaultWidth,
@@ -253,7 +270,7 @@ export function AppDialog({
 
           {/* ── Footer（固定，仅在有内容时渲染） ── */}
           {footer && (
-            <div className="fc-app-dialog-footer shrink-0 border-t bg-muted/20 px-5 py-3">
+            <div className="fc-app-dialog-footer shrink-0 border-t bg-muted/20 px-5 py-3 has-[>.fc-button]:flex has-[>.fc-button]:flex-wrap has-[>.fc-button]:items-center has-[>.fc-button]:justify-end has-[>.fc-button]:gap-2">
               {footer}
             </div>
           )}

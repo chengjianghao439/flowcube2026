@@ -1,3 +1,4 @@
+import { PdaTaskCount } from '@/components/pda/PdaTaskCount'
 /**
  * PDA 采购退货专用队列  /pda/purchase-return
  *
@@ -135,9 +136,7 @@ export default function PdaPurchaseReturnPage() {
         </div>
 
         {!isLoading && !initialError && tasks.length > 0 && (
-          <p className="text-xs text-muted-foreground tabular-nums">
-            {hasNextPage ? `已显示 ${tasks.length} / 共 ${totalCount} 个采购退货任务` : `${totalCount} 个采购退货任务`}
-          </p>
+          <PdaTaskCount label="采购退货" total={totalCount} unit="个任务" shown={hasNextPage ? tasks.length : undefined} />
         )}
 
         {isLoading && <PdaListSkeleton />}
@@ -181,7 +180,7 @@ export default function PdaPurchaseReturnPage() {
             : isPicking
               ? (task.status === WT_STATUS.PICKING ? '继续拣货 →' : '开始拣货 →')
               : isShipping
-                ? '逐箱出库 →'
+                ? '查看出库任务 →'
                 : '查看详情 →'
           const progressText = isPicking
             ? `${task.itemCount} 种商品 · 已拣 ${task.totalPicked} / ${unitSummary}`
@@ -206,10 +205,10 @@ export default function PdaPurchaseReturnPage() {
               badges={
                 <>
                   {task.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
-                  <SoftStatusLabel
+                  {!isShipping && <SoftStatusLabel
                     label={task.statusName}
                     tone={WT_STATUS_TONE[String(task.status) as keyof typeof WT_STATUS_TONE] ?? 'draft'}
-                  />
+                  />}
                 </>
               }
               actionLabel={actionLabel}

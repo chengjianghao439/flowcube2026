@@ -42,7 +42,7 @@ export default function ExpenseCategoriesPage() {
       listQuery={() => getExpenseCategoriesApi(false)}
       deleteApi={(id) => deleteExpenseCategoryApi(id)}
       deleteMessage="已被报销单使用的类别不能删除，请改为停用。"
-      createLabel="新建类别"
+      createLabel="新增类别"
       saveSuccessMessage={(editing) => editing ? '类别已保存' : '类别已创建'}
       onOpen={editing => setForm(editing ? { name: editing.name, sortOrder: String(editing.sortOrder), remark: editing.remark ?? '', isActive: editing.isActive } : EMPTY)}
       canSubmit={() => !!form.name.trim()}

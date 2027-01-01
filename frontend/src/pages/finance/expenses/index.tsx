@@ -328,7 +328,7 @@ export default function ExpenseClaimsPage() {
       <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
         onClick={() => setDetailId(claim.id)}>{claim.claimNo}</button>
     ) },
-    { key: 'title', title: '报销事由', width: 180, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'title', title: '报销事由', width: 152, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'applicantName', title: '申请人', width: 110 },
     { key: 'status', title: '状态', width: 100, render: (_, row) => {
       const c = row as ExpenseClaim
@@ -364,7 +364,7 @@ export default function ExpenseClaimsPage() {
         menu.push({ label: '取消', onClick: () => void act(PERMISSIONS.FINANCE_EXPENSE_CREATE, () => cancelExpenseClaimApi(c.id), '已取消') })
       }
       return (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={c.claimNo}
           primaryLabel="明细"
           primaryVariant="outline"
           onPrimaryClick={() => setDetailId(c.id)}

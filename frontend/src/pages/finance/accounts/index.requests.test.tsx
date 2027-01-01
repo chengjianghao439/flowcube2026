@@ -300,7 +300,7 @@ test('另一窗口确认开户不会清除本窗口的账户编辑', async () =>
   await account()
   await click('保存')
   await click('取消')
-  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!.click())
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="更多操作 甲"]')!.click())
   const edit = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent === '编辑')!
   await act(async () => edit.click())
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
@@ -425,7 +425,7 @@ test('未声明支持回执的旧服务只允许浏览与编辑，升级后首�
     await click('取消')
   }
   expect(writes).toHaveLength(0)
-  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!.click())
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="更多操作 甲"]')!.click())
   const edit = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent === '编辑')!
   await act(async () => edit.click())
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })

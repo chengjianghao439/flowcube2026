@@ -1,17 +1,47 @@
 import { useState } from 'react'
 import { AlertTriangle, BookOpen, Download, ExternalLink, Info, Loader2 } from 'lucide-react'
 import client from '@/api/client'
+import { getKnowledgeDocDetailApi, type KnowledgeDocumentDetail } from '@/api/knowledge'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { toast } from '@/lib/toast'
 import { usePermission } from '@/hooks/usePermission'
 import type { PermissionCode } from '@/lib/permission-codes'
+import { ProductChoices, StockDecision } from './DecisionBlocks'
 import type { AgentUiBlock } from './types'
 
 interface AgentBlocksProps {
   blocks?: AgentUiBlock[]
+  onDraft?: (text: string) => void
   onNavigate?: (route: string) => void
 }
 
-export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
+function ReadSource({ id, version }: { id: number; version?: number }) {
+  const [doc, setDoc] = useState<KnowledgeDocumentDetail | null>(null)
+  const [loading, setLoading] = useState(false)
+  const open = async () => {
+    setLoading(true)
+    try {
+      const data = await getKnowledgeDocDetailApi(id)
+      if (data.isActive) setDoc(data)
+      else toast.error('该来源已停用')
+    } catch { toast.error('原文不可用或查看权限已变化') }
+    finally { setLoading(false) }
+  }
+  return <>
+    <button type="button" className="ml-2 text-primary hover:underline" disabled={loading} onClick={() => void open()}>
+      {version && 'v' + version + ' · '}查看原文
+    </button>
+    {doc && <Dialog open onOpenChange={active => { if (!active) setDoc(null) }}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader><DialogTitle>{doc.title} · v{doc.version}</DialogTitle></DialogHeader>
+        {version && version !== doc.version && <p className="text-xs text-warning-ink">原文已更新，回答引用的是 v{version}。</p>}
+        <article className="whitespace-pre-wrap break-words text-sm leading-6 max-h-[60vh] overflow-auto">{doc.rawMarkdown || doc.chunks.map(c => c.content).join('\n')}</article>
+      </DialogContent>
+    </Dialog>}
+  </>
+}
+
+export default function AgentBlocks({ blocks, onNavigate, onDraft }: AgentBlocksProps) {
   const { can } = usePermission()
   const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null)
 
@@ -55,47 +85,55 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
           )
         }
 
+        if (block.type === 'product_choices') {
+          return can('product.view') && can(['purchase.order.view', 'report.view'])
+            ? <ProductChoices key={idx} block={block} onDraft={onDraft}/> : null
+        }
+
         if (block.type === 'data_table' && block.columns.length > 0) {
+          if (block.stock && !can('inventory.view')) return null
           return (
-            <div key={idx} className="rounded-lg border border-border bg-card overflow-hidden">
-              {(block.title || block.total != null) && (
-                <div className="px-3 py-1.5 bg-muted/40 border-b border-border flex items-center justify-between text-xs text-muted-foreground">
-                  <span className="font-medium text-foreground">{block.title || '数据明细'}</span>
-                  {block.total != null && <span className="tabular-nums">共 {block.total} 条</span>}
-                </div>
-              )}
-              <div className="overflow-x-auto">
-                <table className="fc-report-table fc-table-compact min-w-full text-xs border-collapse">
-                  <thead>
-                    <tr>
-                      {block.columns.map(col => (
-                        <th
-                          key={col.key}
-                          scope="col"
-                          className={`px-2.5 py-1.5 font-medium whitespace-nowrap ${col.align === 'right' ? 'text-right' : 'text-left'}`}
-                        >
-                          {col.label}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/60">
-                    {block.rows.slice(0, 20).map((row, rIdx) => (
-                      <tr key={rIdx}>
+            <StockDecision key={idx} block={block} onDraft={onDraft}>
+              <div className="rounded-lg border border-border bg-card overflow-hidden">
+                {(block.title || block.total != null) && (
+                  <div className="px-3 py-1.5 bg-muted/40 border-b border-border flex items-center justify-between text-xs text-muted-foreground">
+                    <span className="font-medium text-foreground">{block.title || '数据明细'}</span>
+                    {block.total != null && <span className="tabular-nums">{(block.truncated || block.rows.length > 20) && '显示部分 · '}共 {block.total} 条</span>}
+                  </div>
+                )}
+                <div className="overflow-x-auto">
+                  <table className="fc-report-table fc-table-compact min-w-full text-xs border-collapse">
+                    <thead>
+                      <tr>
                         {block.columns.map(col => (
-                          <td
+                          <th
                             key={col.key}
-                            className={`px-2.5 py-1.5 text-foreground/90 ${col.align === 'right' ? 'text-right tabular-nums' : 'text-left'}`}
+                            scope="col"
+                            className={`px-2.5 py-1.5 font-medium whitespace-nowrap ${col.align === 'right' ? 'text-right' : 'text-left'}`}
                           >
-                            {row[col.key] == null ? '—' : String(row[col.key])}
-                          </td>
+                            {col.label}
+                          </th>
                         ))}
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-border/60">
+                      {block.rows.slice(0, 20).map((row, rIdx) => (
+                        <tr key={rIdx}>
+                          {block.columns.map(col => (
+                            <td
+                              key={col.key}
+                              className={`px-2.5 py-1.5 text-foreground/90 ${col.align === 'right' ? 'text-right tabular-nums' : 'text-left'}`}
+                            >
+                              {row[col.key] == null ? '—' : String(row[col.key])}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
+            </StockDecision>
           )
         }
 
@@ -150,7 +188,7 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
               {block.items.map((c, cIdx) => (
                 <div key={cIdx} className="rounded-md bg-card/70 px-2.5 py-1.5 text-xs text-muted-foreground border border-border/60">
                   <div className="font-medium text-foreground">
-                    《{c.title}》{c.categoryPath ? <span className="text-muted-foreground font-normal ml-1">[{c.categoryPath}]</span> : null}
+                    《{c.title}》{c.docId && can('knowledge.view') ? <ReadSource id={c.docId} version={c.version} /> : null}{c.categoryPath ? <span className="text-muted-foreground font-normal ml-1">[{c.categoryPath}]</span> : null}
                   </div>
                   {c.snippet && <div className="text-xs text-muted-foreground mt-0.5 break-words">{c.snippet}</div>}
                 </div>

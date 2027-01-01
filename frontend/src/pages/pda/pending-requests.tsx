@@ -302,15 +302,13 @@ export default function PdaPendingRequestsPage() {
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title="待确认操作"
+        subtitle={totalCount > 0 ? `共 ${totalCount} 条待确认` : undefined}
         onBack={() => navigate('/pda')}
         right={<PdaRefreshButton onRefresh={refreshRecords} />}
       />
       <PdaFlash flash={flash} />
 
       <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
-        {totalCount > 0 && (
-          <p className="text-xs text-muted-foreground tabular-nums">共 {totalCount} 条待确认</p>
-        )}
         {readErrors.length > 0 && (
           <div role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive-ink">
             <p>{readErrors.join('、')}记录读取不完整，请勿重复提交。</p>
@@ -365,7 +363,7 @@ export default function PdaPendingRequestsPage() {
           <PdaEmptyCard
             icon={<CircleCheck className="h-12 w-12 text-success-ink" />}
             title="当前没有待确认操作"
-            description="当前账号在本机没有待确认记录。如仍有疑问，请先核对原单。"
+            description="如对本机操作结果有疑问，请先核对原单。"
             actionText="返回工作台"
             onAction={() => navigate('/pda')}
           />

@@ -23,7 +23,7 @@ import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaCard, { PdaDocumentSummary } from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
@@ -280,6 +280,7 @@ export default function PdaTransferInPage() {
   }
 
   const items = order.items ?? []
+  const canReportDifference = canExecuteTransfer && Number(order.discrepancyStatus || 0) === 0 && (order.inTransitContainers?.length ?? 0) > 0
   const totalDeducted = roundQuantity(items.reduce((sum, item) => sum + Number(item.deductedQty ?? 0), 0))
   const totalReceived = roundQuantity(items.reduce((sum, item) => sum + Number(item.receivedQty ?? 0), 0))
 
@@ -297,18 +298,18 @@ export default function PdaTransferInPage() {
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+          <PdaDocumentSummary>
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <span className="font-medium text-muted-foreground">{order.fromWarehouseName}</span>
               <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+              <span className="rounded-label bg-primary/10 px-2 py-0.5 font-semibold text-primary">
                 调入 {order.toWarehouseName}
               </span>
             </div>
             <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
               已入 {formatQty(totalReceived)} / {formatQty(totalDeducted)}
             </span>
-          </div>
+          </PdaDocumentSummary>
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
@@ -330,7 +331,7 @@ export default function PdaTransferInPage() {
                 <button
                   type="button"
                   disabled={submitMut.isPending || scanAction.submitBlocked}
-                  className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   onClick={resetContainer}
                 >重扫</button>
               </div>
@@ -338,9 +339,57 @@ export default function PdaTransferInPage() {
           )}
 
           <div className="flex items-center justify-between gap-2 px-0.5">
-            <p className="text-xs font-semibold text-muted-foreground">待入库商品</p>
-            <span className="text-xs tabular-nums text-muted-foreground">{items.length} 种</span>
+            <p className="text-xs font-semibold text-muted-foreground">待入库商品 · {items.length} 种</p>
+            {canReportDifference && (
+              <button
+                type="button"
+                aria-expanded={discFormOpen}
+                aria-controls={discFormOpen ? discrepancyFormId : undefined}
+                onClick={() => setDiscFormOpen(v => !v)}
+                className="min-h-11 shrink-0 rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground"
+              >
+                {discFormOpen ? '收起' : '登记差异'}
+              </button>
+            )}
           </div>
+          {discFormOpen && canReportDifference && (
+            <div className="rounded-xl border border-border bg-card p-3 text-xs">
+              <p className="mb-2">丢失或无法送达的在途条码可登记差异，提交 ERP 审批。剩余 {order.inTransitContainers?.length} 个。</p>
+              <div id={discrepancyFormId} className="space-y-2 pt-1 border-t border-border">
+                <div className="text-[11px] text-muted-foreground break-all">
+                  未入库在途条码：{order.inTransitContainers?.map(c => `${c.barcode}×${c.qty}`).join('、')}
+                </div>
+                <select
+                  aria-label="责任仓库"
+                  value={discResponsibleWhId ?? ''}
+                  onChange={e => setDiscResponsibleWhId(e.target.value ? Number(e.target.value) : null)}
+                  className="w-full min-h-11 rounded-md border border-input bg-background px-3 text-xs"
+                >
+                  <option value="">责任仓库（可选）</option>
+                  <option value={order.fromWarehouseId}>调出仓：{order.fromWarehouseName}</option>
+                  <option value={order.toWarehouseId}>调入仓：{order.toWarehouseName}</option>
+                </select>
+                <textarea
+                  rows={2}
+                  maxLength={300}
+                  aria-label="差异原因"
+                  required
+                  placeholder="填写差异/损耗原因（必填，提交 ERP 审批）"
+                  value={discReason}
+                  onChange={e => setDiscReason(e.target.value)}
+                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={reportDiscMut.isPending || !discReason.trim()}
+                  onClick={() => reportDiscMut.mutate()}
+                  className="w-full min-h-11 rounded-md bg-primary px-4 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+                >
+                  {reportDiscMut.isPending ? '提交中…' : '提交到货差异待 ERP 审批'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {items.map(item => {
             const deducted = item.deductedQty ?? 0
@@ -348,13 +397,13 @@ export default function PdaTransferInPage() {
             const remainingIn = Math.max(0, roundQuantity(deducted - received))
             const itemDone = deducted > 0 && remainingIn <= 0
             return (
-              <PdaCard key={item.id} done={itemDone}>
+              <PdaCard key={item.id} done={itemDone} padding="sm">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
                     <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
                       <span>计划 {formatQty(item.quantity)}</span>
-                      <span>已出库 {formatQty(deducted)}</span>
+                      {item.quantity !== deducted && <span className="text-warning-ink">已出库 {formatQty(deducted)}</span>}
                       <span className={received > 0 ? 'font-medium text-success-ink' : ''}>
                         已入库 {formatQty(received)}
                       </span>
@@ -398,7 +447,7 @@ export default function PdaTransferInPage() {
                   type="button"
                   disabled={executeDiscMut.isPending}
                   onClick={() => executeDiscMut.mutate()}
-                  className="w-full min-h-11 rounded-xl bg-destructive px-4 text-sm font-semibold text-destructive-foreground disabled:opacity-50"
+                  className="w-full min-h-11 rounded-md bg-destructive px-4 text-sm font-semibold text-destructive-foreground disabled:opacity-50"
                 >
                   {executeDiscMut.isPending ? '正在核销…' : '确认执行运输损耗核销'}
                 </button>
@@ -406,62 +455,6 @@ export default function PdaTransferInPage() {
             </div>
           )}
 
-          {canExecuteTransfer && Number(order.discrepancyStatus || 0) === 0 && (order.inTransitContainers?.length ?? 0) > 0 && (
-            <div className="rounded-2xl border border-border bg-card px-4 py-3 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <p className="text-xs font-semibold text-foreground">在途货物丢失 / 无法送达？</p>
-                  <p className="text-[11px] text-muted-foreground">
-                    剩余未入库在途条码 {order.inTransitContainers?.length} 个，可登记到货差异提交 ERP 审批
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  aria-expanded={discFormOpen}
-                  aria-controls={discFormOpen ? discrepancyFormId : undefined}
-                  onClick={() => setDiscFormOpen(v => !v)}
-                  className="min-h-11 shrink-0 rounded-xl border border-border px-3 py-1.5 text-xs font-medium text-foreground"
-                >
-                  {discFormOpen ? '收起' : '登记差异'}
-                </button>
-              </div>
-              {discFormOpen && (
-                <div id={discrepancyFormId} className="space-y-2 pt-1 border-t border-border">
-                  <div className="text-[11px] text-muted-foreground break-all">
-                    未入库在途条码：{order.inTransitContainers?.map(c => `${c.barcode}×${c.qty}`).join('、')}
-                  </div>
-                  <select
-                    aria-label="责任仓库"
-                    value={discResponsibleWhId ?? ''}
-                    onChange={e => setDiscResponsibleWhId(e.target.value ? Number(e.target.value) : null)}
-                    className="w-full min-h-11 rounded-xl border border-input bg-background px-3 text-xs"
-                  >
-                    <option value="">责任仓库（可选）</option>
-                    <option value={order.fromWarehouseId}>调出仓：{order.fromWarehouseName}</option>
-                    <option value={order.toWarehouseId}>调入仓：{order.toWarehouseName}</option>
-                  </select>
-                  <textarea
-                    rows={2}
-                    maxLength={300}
-                    aria-label="差异原因"
-                    required
-                    placeholder="填写差异/损耗原因（必填，提交 ERP 审批）"
-                    value={discReason}
-                    onChange={e => setDiscReason(e.target.value)}
-                    className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs"
-                  />
-                  <button
-                    type="button"
-                    disabled={reportDiscMut.isPending || !discReason.trim()}
-                    onClick={() => reportDiscMut.mutate()}
-                    className="w-full min-h-11 rounded-xl bg-primary px-4 text-xs font-semibold text-primary-foreground disabled:opacity-50"
-                  >
-                    {reportDiscMut.isPending ? '提交中…' : '提交到货差异待 ERP 审批'}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
         </div>
       </div>
 

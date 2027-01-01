@@ -146,6 +146,16 @@ vi.mock('@/hooks/useCriticalPdaAction', () => ({
         phase: st.finalizeSubmitting ? 'submitting' : 'idle',
       }
     }
+    if (opts.action === 'package.create') {
+      return {
+        ...base,
+        run: async (executor: (key: string) => Promise<unknown>) => {
+          const data = await executor('create')
+          await opts.onConfirmed?.(data, { recovered: false })
+          return { kind: 'success' as const, data }
+        },
+      }
+    }
     if (opts.action === 'package.add') {
       st.onConfirmed = opts.onConfirmed ?? null
       return {
@@ -981,7 +991,10 @@ test('双页签装箱页：无进行中箱且有未装明细时自动新建一�
   // 验证顶部双页签存在且触发了默认新建箱
   const text = container.textContent ?? ''
   expect(text).toContain('装箱')
-  expect(text).toContain('已装箱 (0)')
+  expect(text).toContain('待装 1 项')
+  expect(st.createCalls).toBe(1)
+  // 本例的包裹列表始终返回空数组，发起建箱不等于已读取到箱件。
+  expect(text).toContain('已装箱 0 箱')
   expect(text).toContain('未装明细')
   expect(text).toContain('P000005')
   expect(text).toContain('待装 4 箱')
@@ -1054,7 +1067,7 @@ test('已装箱页可点进完成箱查看明细、扫码补装、删除明细�
   mount()
   await flush()
 
-  // 切换到「已装箱 (1)」
+  // 切换到「已装箱 1 箱」
   const doneTab = Array.from(container.querySelectorAll('button[aria-pressed]'))
     .find(b => (b.textContent ?? '').includes('已装箱')) as HTMLButtonElement
   expect(doneTab).toBeTruthy()

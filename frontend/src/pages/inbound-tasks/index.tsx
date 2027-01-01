@@ -394,7 +394,7 @@ export default function InboundTasksPage() {
         }
         return (
           <div className="flex justify-start whitespace-nowrap">
-            <TableActionsMenu
+            <TableActionsMenu menuHeading={task.taskNo}
               primaryLabel="详情"
               onPrimaryClick={() => openDetail(task)}
               primaryVariant="outline"

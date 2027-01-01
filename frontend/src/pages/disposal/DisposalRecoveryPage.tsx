@@ -1,3 +1,4 @@
+import { InlineHelp } from '@/components/shared/CompactDisclosure'
 import { RecoveryListButton } from '@/components/shared/RecoveryListButton'
 import PageHeader from '@/components/shared/PageHeader'
 import { EmptyState } from '@/components/shared/EmptyState'
@@ -48,13 +49,14 @@ function HandlingRecords() {
   const { records, error } = useOwnHandlingRecords()
   const [known, setKnown] = useState(records)
   useEffect(() => { setKnown(previous => { const added = records.filter(r => !previous.some(old => old.operationUuid === r.operationUuid)); return added.length ? [...previous, ...added] : previous }) }, [records])
+  if (!error && !known.length) return null
   return <section className="space-y-3"><h2 className="text-section-title">处理意图与关联结果</h2>{error ? <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{error}</p> : known.map(record => <HandlingItem key={record.operationUuid} identity={record.draftIdentity} kind={record.kind} />)}</section>
 }
 /** Auth-only，本人查询；不挂业务详情、审批、仓库、建议或执行表单。 */
 export default function DisposalRecoveryPage() {
   const { records, error } = useOwnDisposalRecords()
   return <div className="space-y-4"><PageHeader title="报废结果核对" actions={<RecoveryListButton path="/disposals" />}
-        description="这里只核对本人在原服务器发出的报废请求。查看或执行权限撤回后仍可查询；重试须有当前执行权限和仓库范围。"  />
+        description={<>仅核对本人在原服务器发出的请求。<InlineHelp label="核对规则">这里只核对本人在原服务器发出的报废请求。查看或执行权限撤回后仍可查询；重试须有当前执行权限和仓库范围。</InlineHelp></>}  />
 
     {error ? <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{error}</p> : <Records key={`disposal-${disposalEpoch()}`} records={records} />}
     <HandlingRecords key={`handling-${handlingEpoch()}`} />

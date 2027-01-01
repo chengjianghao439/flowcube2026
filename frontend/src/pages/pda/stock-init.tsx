@@ -807,13 +807,12 @@ export default function PdaStockInitPage() {
         <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
           <div className="rounded-2xl border border-border bg-card p-3.5 text-xs space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-sm font-semibold">{batch.batchNo}</span>
+              <span className="font-semibold">{batch.warehouseName} · 已核 {batch.verifiedItemCount}/{batch.itemCount} 项</span>
               <SoftStatusLabel
                 label={batch.statusName}
                 tone={isApproved ? 'success' : (isAwaitingErp ? 'warning' : (batch.mode === 'opening' ? 'info' : 'warning'))}
               />
             </div>
-            <p className="text-muted-foreground">{batch.warehouseName} · 已核 {batch.verifiedItemCount}/{batch.itemCount} 项</p>
             {batch.warehouseDeleted && (
               <p className="font-medium text-warning-ink">仓库已删除，仅可查看进度。如需取消批次，请联系 ERP 操作员。</p>
             )}
@@ -896,7 +895,7 @@ export default function PdaStockInitPage() {
                 {busy
                   ? '提交中…'
                   : !allVerified
-                    ? `请先逐箱核实全部商品（${batch.verifiedItemCount}/${batch.itemCount}）`
+                    ? '请先逐箱核实全部商品'
                     : unconfirmedCount > 0
                       ? `还有 ${unconfirmedCount} 个新建条码未复扫`
                       : '提交 ERP 差异确认'}

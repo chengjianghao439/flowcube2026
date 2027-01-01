@@ -1,3 +1,4 @@
+import { ReportRefresh } from '@/components/shared/ReportRefresh'
 /**
  * 批次效率报表
  * 路由：/reports/wave-performance
@@ -138,7 +139,10 @@ export default function WavePerformancePage() {
     <div className="space-y-4">
       <PageHeader
         title="批次效率"
-        description="核对批次时长、商品分布与效率。"
+        description="汇总展示最近 30 天，明细按批次创建日期筛选。"
+        actions={<ReportRefresh updatedAt={dataUpdatedAt} busy={isFetching}
+          disabled={!wavePerformanceQ.isActiveTab || (error instanceof ApiClientError && error.status === 403)}
+          onRefresh={() => void refetch()} />}
       />
 
       {error instanceof ApiClientError && error.status === 403 ? (
@@ -167,8 +171,6 @@ export default function WavePerformancePage() {
           setEndDate(preset.endDate)
           setApplied({ startDate: preset.startDate, endDate: preset.endDate })
         }}
-        onRefresh={() => refetch()}
-        updatedAt={dataUpdatedAt ? formatDisplayDateTime(new Date(dataUpdatedAt)) : undefined}
       />
 
       {summaryStart && <AppliedDateRange label="汇总范围" startDate={summaryStart} />}

@@ -90,6 +90,20 @@ test('往来明细：启用前结转与启用后逐笔变化', async t => {
         await c.query('ROLLBACK TO SAVEPOINT name_only_receipts')
       }
     })
+    await t.test('小满 03 改名历史单只归原客户，另一编号即使名称相同也不纳入', async () => {
+      const statements = require('../backend/src/modules/payments/reconciliation-statements.service')
+      const { SETTLEMENT_TYPE } = require('../backend/src/constants/settlementType')
+      await c.query('SAVEPOINT before_candidates')
+      try {
+        await c.query('UPDATE payment_records SET settlement_type=? WHERE id=?', [SETTLEMENT_TYPE.MONTHLY, recordId])
+        const lookup = id => statements.listCandidates({type:2,partyId:id,partyName:'往来回归更名'},c)
+        assert.ok((await lookup(partyId)).some(r=>r.id===recordId && r.partyId===partyId))
+        assert.ok(!(await lookup(other.insertId)).some(r=>r.id===recordId))
+        assert.ok(!(await statements.listCandidates({type:1,partyId}, c)).some(r=>r.id===recordId))
+      } finally {
+        await c.query('ROLLBACK TO SAVEPOINT before_candidates')
+      }
+    })
     await t.test('事务回滚同时撤销明细', async () => {
       await c.query('SAVEPOINT ledger_check')
       await c.query('UPDATE payment_records SET total_amount=900 WHERE id=?', [recordId])

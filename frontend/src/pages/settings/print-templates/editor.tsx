@@ -1,3 +1,4 @@
+import { InlineHelp } from '@/components/shared/CompactDisclosure'
 import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
 /**
  * 打印模板编辑器
@@ -906,7 +907,7 @@ export default function PrintTemplateEditor() {
   )
   const nameInput = <Input
     value={name} onChange={e => setName(e.target.value)} disabled={!canManage || isPending} maxLength={100}
-    placeholder="模板名称" className="h-9 w-44 text-sm" aria-label="模板名称"
+    placeholder="模板名称" className="h-9 w-36 lg:w-44 text-sm" aria-label="模板名称"
   />
   const saveButton = canManage && <Button type="button" onClick={handleSave} disabled={!canSave} className="gap-1.5">
     {isPending && <Loader2 className="size-4 motion-safe:animate-spin" />}
@@ -934,7 +935,9 @@ export default function PrintTemplateEditor() {
       <PageHeader
         title={isNew ? '新建打印模板' : `${canManage ? '编辑' : '查看'}打印模板 #${id}`}
         status={canManage ? <UnsavedBadge show={isDirty} /> : undefined}
-        description={`${preview ? '画布下方显示真实纸张尺寸，保存后打印以预览为准。' : '从字段列表拖拽或点击添加元素，点选后拖动、缩放或修改属性，按 Delete 删除。画布下方显示真实纸张尺寸，打印以预览为准。'}${isZplLabelType(type) ? '打印时按毫米坐标生成 ZPL。' : ''}`}
+        description={<>画布下方显示真实纸张尺寸，打印以预览为准。{isZplLabelType(type) && '打印时按毫米坐标生成 ZPL。'}
+          {!preview && <InlineHelp label="编辑操作">从字段列表拖拽或点击添加元素，选中后拖动、缩放或修改属性，按 Delete 删除。</InlineHelp>}
+        </>}
         actions={<>
           {!preview && (
             <div className="flex items-center gap-1">
@@ -1082,26 +1085,29 @@ export default function PrintTemplateEditor() {
           )}
 
           {!isZplLabelType(type) && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs text-muted-foreground shrink-0">页边距 (mm)</span>
-              {([['上', 'top'], ['下', 'bottom'], ['左', 'left'], ['右', 'right']] as const).map(([zh, k]) => (
-                <div key={k} className="flex items-center gap-0.5">
-                  <span className="text-xs text-muted-foreground">{zh}</span>
-                  <LayoutNumberInput
-                    min={0}
-                    max={40}
-                    step={1}
-                    value={margins[k]}
-                    roundOnBlur
-                    onValueChange={value => { snapshot(`page-margin-${k}`); setMargins(m => ({ ...m, [k]: value })) }}
-                    onComplete={endInputEdit}
-                    className="h-9 w-10 px-2 text-sm"
-                    title={`页面${zh}边距 mm`}
-                    aria-label={`页面${zh}边距 mm`}
-                  />
-                </div>
-              ))}
-            </div>
+            <details className="min-w-0 text-xs">
+              <summary className="cursor-pointer rounded-md border border-input bg-background px-3 py-2 text-sm">页边距<span className="hidden lg:inline"> (mm)</span></summary>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <span className="lg:hidden">毫米</span>
+                {([['上', 'top'], ['下', 'bottom'], ['左', 'left'], ['右', 'right']] as const).map(([zh, k]) => (
+                  <div key={k} className="flex items-center gap-0.5">
+                    <span className="text-xs text-muted-foreground">{zh}</span>
+                    <LayoutNumberInput
+                      min={0}
+                      max={40}
+                      step={1}
+                      value={margins[k]}
+                      roundOnBlur
+                      onValueChange={value => { snapshot(`page-margin-${k}`); setMargins(m => ({ ...m, [k]: value })) }}
+                      onComplete={endInputEdit}
+                      className="h-9 w-10 px-2 text-sm"
+                      title={`页面${zh}边距 mm`}
+                      aria-label={`页面${zh}边距 mm`}
+                    />
+                  </div>
+                ))}
+              </div>
+            </details>
           )}
 
           </fieldset>

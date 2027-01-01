@@ -5,7 +5,7 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
  * 逐箱扫描物流码或箱码 → 核对每一箱所装商品与数量 → 全部箱核对完成后确认本任务出库
  */
 import { useState, useCallback, useEffect } from 'react'
-import { Truck, CircleCheck, Package, Ban } from 'lucide-react'
+import { Truck } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -670,7 +670,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                             setPendingShipTask(routeTaskContext)
                           }}
                         >
-                          {shipMut.isPending ? '出库中…' : '确认出库'}
+                          {shipMut.isPending ? '出库中…' : '去核对实物'}
                         </Button>
                       ) : (
                         <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
@@ -717,7 +717,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
               <div className="p-3.5 space-y-3">
                 {canShipWrite && (
                   <p className="text-xs leading-5 text-muted-foreground">
-                    退货出库没有物流箱码，请核对单据后点击确认出库。
+                    退货按实物条码核对，无需物流箱码。
                   </p>
                 )}
                 <div className="space-y-2.5">
@@ -752,7 +752,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                             setPendingShipTask(t)
                           }}
                         >
-                          {shipMut.isPending ? '出库中…' : '确认出库'}
+                          {shipMut.isPending ? '出库中…' : '去核对实物'}
                         </Button>
                       )}
                     </div>
@@ -797,7 +797,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                   {canShipWrite && (
                     <button
                       type="button"
-                      className="min-h-11 min-w-11 shrink-0 rounded-lg px-2 text-xs font-medium text-info-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="min-h-11 min-w-11 shrink-0 rounded-md px-2 text-xs font-medium text-info-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       disabled={loading || shipMut.isPending || shipAction.submitBlocked}
                       onClick={resetActiveTask}
                     >
@@ -905,23 +905,17 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                                 : 'border-border bg-muted/15'
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              {isVoided ? (
-                                <><Ban className="h-4 w-4 shrink-0 text-muted-foreground" /><SoftStatusLabel label="已作废" tone="draft" /></>
-                              ) : isVerified ? (
-                                <><CircleCheck className="h-4 w-4 shrink-0 text-success-ink" /><SoftStatusLabel label="已核对" tone="success" /></>
-                              ) : pkg.status === 2 ? (
-                                <><Package className="h-4 w-4 shrink-0 text-muted-foreground" /><SoftStatusLabel label="待扫描" tone="draft" /></>
-                              ) : (
-                                <><Package className="h-4 w-4 shrink-0 text-muted-foreground" /><SoftStatusLabel label="打包中" tone="draft" /></>
-                              )}
-                              <p className="font-mono text-sm font-semibold text-foreground break-all">{pkg.barcode}</p>
-                              {isCurrent && <SoftStatusLabel label="当前" tone="active" />}
-                            </div>
-                            {boxUnitSummary ? (
-                              <p className="text-xs font-medium text-muted-foreground shrink-0 tabular-nums">{boxUnitSummary}</p>
-                            ) : null}
+                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                            <SoftStatusLabel
+                              label={isVoided ? '已作废' : isVerified ? '已核对' : pkg.status === 2 ? '待扫描' : '打包中'}
+                              tone={isVerified ? 'success' : 'draft'}
+                              className="whitespace-nowrap"
+                            />
+                            <p className="font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{pkg.barcode}</p>
+                            {isCurrent && <SoftStatusLabel label="当前" tone="active" />}
+                            {boxUnitSummary && (
+                              <p className="ml-auto text-xs font-medium text-muted-foreground tabular-nums [overflow-wrap:anywhere]">{boxUnitSummary}</p>
+                            )}
                           </div>
                           <div className="mt-2 pt-2 border-t border-border/50 space-y-1.5">
                             {pkg.items.length === 0 ? (
@@ -977,7 +971,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                 : currentWaybillBlocked
                   ? '直连面单未就绪，暂不可出库'
                   : !allBoxesVerified
-                    ? `请先逐箱扫码核对（已核对 ${verifiedCount}/${totalBoxes} 箱）`
+                    ? '请先逐箱扫码核对'
                     : !hasShipPhotos
                       ? '请先拍照上传出库留证（至少 1 张）'
                       : totalBoxes > 0
@@ -986,7 +980,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
             </Button>
           ) : null}
           {shipMut.isPending && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">出库中…</span></div>}
-          <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" busy={loading || shipMut.isPending} disabled={loading || shipMut.isPending || shipAction.submitBlocked} />
+          <PdaScanner onScan={handleScan} placeholder={info ? '扫描物流码或箱码' : '销售出库 · 扫描物流码或箱码'} busy={loading || shipMut.isPending} disabled={loading || shipMut.isPending || shipAction.submitBlocked} />
         </PdaBottomBar>
       ) : (
         <div className="mx-auto w-full max-w-md px-4 pb-6">
@@ -1151,7 +1145,7 @@ function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
                       return (
                         <span
                           key={bc}
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-xs ${
+                          className={`inline-flex items-center gap-1 rounded-label border px-2 py-0.5 font-mono text-xs ${
                             done
                               ? 'border-success/40 bg-success/15 text-success-ink font-semibold'
                               : 'border-border bg-background text-muted-foreground'

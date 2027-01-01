@@ -124,13 +124,13 @@ export const ReceiptPanel = forwardRef<ReceiptPanelHandle, Props>(function Recei
       const r = row as PaymentReceipt
       // 与「按单登记」tab 一致：主按钮 + 下拉次操作（有余额→继续核销为主、明细进下拉；已核销完→只有明细）
       return canExecute && r.balance > 0 ? (
-        <TableActionsMenu
+        <TableActionsMenu menuHeading={r.receiptNo}
           primaryVariant="outline" primaryLabel="继续核销"
           onPrimaryClick={() => { setContinueTarget(r); setFormOpen(true) }}
           items={[{ label: '明细', afterMenuClose: true, onClick: () => setDetailId(r.id) }]}
         />
       ) : (
-        <TableActionsMenu primaryLabel="明细" primaryVariant="outline" onPrimaryClick={() => setDetailId(r.id)} items={[]} />
+        <TableActionsMenu menuHeading={r.receiptNo} primaryLabel="明细" primaryVariant="outline" onPrimaryClick={() => setDetailId(r.id)} items={[]} />
       )
     }},
   ]

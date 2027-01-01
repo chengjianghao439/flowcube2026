@@ -48,7 +48,7 @@ export function SaleRowActions({
   if (row.status === 1) {
     // 待占用（草稿）：动作未发生，用描边弱化 + 动态标签，避免实心按钮看起来像已占用
     return (
-      <TableActionsMenu
+      <TableActionsMenu menuHeading={row.orderNo}
         primaryLabel={recoveryPending ? "核对原操作" : canReserve ? "占库" : "详情"}
         primaryVariant="outline"
         primaryDisabled={anyPending}
@@ -64,7 +64,7 @@ export function SaleRowActions({
 
   if (row.status === 2) {
     return (
-      <TableActionsMenu
+      <TableActionsMenu menuHeading={row.orderNo}
         primaryVariant="outline"
         primaryLabel={canShip ? "核对发货" : "详情"}
         primaryDisabled={anyPending}
@@ -83,7 +83,7 @@ export function SaleRowActions({
   if (row.status === 6) {
     // 部分占库：可补占（占满剩余）、发货（只发已占）、改单、取消占库、取消订单
     return (
-      <TableActionsMenu
+      <TableActionsMenu menuHeading={row.orderNo}
         primaryVariant="outline"
         primaryLabel={recoveryPending ? "核对原操作" : canReserve ? "补占" : "详情"}
         primaryDisabled={anyPending}
@@ -106,7 +106,7 @@ export function SaleRowActions({
     const canSupplement = canReserve && !!row.hasUnreservedItems
       && !row.warehouseTaskCancelRequestedAt && !row.warehouseTaskAdjustmentRequestedAt
     return (
-      <TableActionsMenu
+      <TableActionsMenu menuHeading={row.orderNo}
         primaryLabel={canContinueShip ? '继续发货' : canSupplement ? '补占' : '查看'}
         onPrimaryClick={canContinueShip || canSupplement ? onDetail : onViewTask}
         primaryDisabled={anyPending}
@@ -130,7 +130,7 @@ export function SaleRowActions({
 
   if (row.status === 4) {
     return (
-      <TableActionsMenu
+      <TableActionsMenu menuHeading={row.orderNo}
         primaryLabel="详情"
         onPrimaryClick={onDetail}
         primaryVariant="outline"
@@ -140,7 +140,7 @@ export function SaleRowActions({
   }
 
   return (
-    <TableActionsMenu
+    <TableActionsMenu menuHeading={row.orderNo}
       primaryLabel="详情"
       onPrimaryClick={onDetail}
       primaryVariant="outline"

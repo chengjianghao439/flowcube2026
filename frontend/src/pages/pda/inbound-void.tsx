@@ -240,7 +240,9 @@ export default function PdaInboundVoidPage() {
             badges={<SoftStatusLabel label={`已核 ${t.verifiedCount}/${t.totalContainers} 箱`} tone={t.verifiedCount >= t.totalContainers ? 'success' : 'warning'} />}
             actionLabel={canExecuteVoid ? '逐箱核实 →' : '查看进度 →'}
             progress={{
-              summary: `共 ${t.totalContainers} 箱待核实（含已上架 ${t.containers.filter(c => c.isPutaway).length} 箱）`,
+              summary: t.containers.some(c => c.isPutaway)
+                ? `含已上架 ${t.containers.filter(c => c.isPutaway).length} 箱`
+                : '收货区核实',
               pct: t.totalContainers > 0 ? progressPercent(t.verifiedCount, t.totalContainers) : 100,
               barTone: t.verifiedCount >= t.totalContainers ? 'success' : 'primary',
             }}

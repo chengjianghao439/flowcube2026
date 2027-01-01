@@ -1,6 +1,6 @@
 import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
 import { qs } from './core-read.js';
-import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct } from './domain-write-shared.js';
+import { collectWarehouseIds, assertCleanResult, documentVerification, loadOrderProduct, orderReader, inspectionAlerts, unavailableInspection } from './domain-write-shared.js';
 
 // 复核历史包装时用原换算。草稿按基本单位计价，不能把旧箱价除以今天的装箱量。
 function verifiedBasicPrice(history, unit) {
@@ -38,6 +38,7 @@ export function createPurchaseWriteTools() {
   return [
     {
       name: 'purchase.create_draft',
+      effect: { verb: '新建', object: '采购订单草稿' },
       label: '新建采购订单草稿',
       domain: 'purchase',
       tier: 'extended',
@@ -70,7 +71,7 @@ export function createPurchaseWriteTools() {
         },
         required: ['supplierId', 'warehouseId', 'items'],
       },
-      async preflight(client, args, actor) {
+      async preflight(client, args, actor, { verifyQuantity } = {}) {
         if (!Array.isArray(args?.items) || !args.items.length || args.items.length > 30) {
           throw Object.assign(new Error('采购草稿必须包含 1 至 30 行明细'), { status: 400 });
         }
@@ -79,17 +80,19 @@ export function createPurchaseWriteTools() {
         const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
         const whName = warehouses.find(w => Number(w.id) === Number(args.warehouseId))?.name || `仓库#${args.warehouseId}`;
 
+        const reader = orderReader(client);
         const resolvedLines = [];
         const priceAlerts = [];
         let totalCents = 0;
         for (const item of args.items) {
-          const prod = await loadOrderProduct(client, item.productId);
+          const prod = await loadOrderProduct(reader, item.productId);
           assertCleanResult(validateQty(item.qty, { allowDecimal: prod.allowDecimalQty, label: `${prod.name || item.productId} 采购数量` }));
+          verifyQuantity?.(prod, item.qty);
           const prodUnit = prod.detailUnit;
           let unitPrice = item.unitPrice;
           let priceSource = '指定采购价';
           if (unitPrice == null) {
-            const hist = await client.get(`/api/purchase/supplier-price-history?${qs({
+            const hist = await reader.get(`/api/purchase/supplier-price-history?${qs({
               supplierId: args.supplierId, productId: item.productId, limit: 1, quoteEvidence: 1,
             })}`).catch(() => null);
             const records = Array.isArray(hist) ? hist : hist?.list;
@@ -139,7 +142,7 @@ export function createPurchaseWriteTools() {
             productId: l.productId, qty: l.qty, unitPrice: l.unitPrice,
             kind: 'ordinary', unit: l.unit, entryUnit: l.unit, conversionRate: 1,
           })),
-        }).catch(() => ({ alerts: [] }));
+        }).catch(unavailableInspection);
 
         const payload = {
           supplierId: Number(args.supplierId),
@@ -189,7 +192,7 @@ export function createPurchaseWriteTools() {
             },
             alerts: [
               ...priceAlerts,
-              ...(habitRes?.alerts || []).map(a => ({
+              ...inspectionAlerts(habitRes).map(a => ({
                 severity: a.severity === 'warning' ? 'warning' : 'info',
                 title: a.title || a.code || '采购习惯提醒',
                 detail: a.message || a.detail || '',

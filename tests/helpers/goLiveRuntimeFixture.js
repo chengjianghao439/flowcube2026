@@ -65,7 +65,7 @@ function text4(value) {
   return `${amount < 0n ? '-' : ''}${positive / 10000n}.${String(positive % 10000n).padStart(4, '0')}`
 }
 
-function makeGoLiveRuntimeFixture() {
+function makeGoLiveRuntimeFixture({ assistant = false } = {}) {
   const mark = `GL${randomBytes(4).toString('hex')}`
   const owned = { products: [], purchases: [], inbounds: [], sales: [], returns: [], disposals: [], sources: [], refunds: [], backfills: [] }
   const ctx = { mark, owned, ownership: null, pool: null, apiPool: null, server: null, print: null, deviceId: null, users: {} }
@@ -133,7 +133,8 @@ function makeGoLiveRuntimeFixture() {
       } else {
         roleName = `${mark}-${name}`
         roleId = await insert('INSERT INTO sys_roles(code,name,is_system) VALUES (?,?,0)', [roleName, roleName])
-        const granted = name === 'denied' ? [P.INVENTORY_DISPOSAL_VIEW, P.SUPPLIER_REFUND_VIEW] : permissions
+        const granted = name === 'denied' ? [P.INVENTORY_DISPOSAL_VIEW, P.SUPPLIER_REFUND_VIEW]
+          : assistant && name === 'creator' ? [...permissions, P.ASSISTANT_USE, P.INVENTORY_VIEW, P.ROLE_VIEW] : permissions
         if (granted.length) await ctx.pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES ?', [granted.map(permission => [roleId, permission])])
       }
       // Optional runner-provided synthetic password supports a later GUI trial; never emitted.
