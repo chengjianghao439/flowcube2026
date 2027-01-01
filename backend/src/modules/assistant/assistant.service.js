@@ -105,6 +105,16 @@ function createAssistantService({ loadRuntime = loadRuntimeModule, storeFactory 
   }
 
   return {
+    // 只计算授权预览。没有用户凭据、业务客户端或工具执行入口。
+    async previewCapabilities({ permissions, isSuper }) {
+      const { runtime: active } = await runtime()
+      const enabled = isSuper || permissions.includes('assistant.use')
+      const capabilities = active.registry.getCapabilitiesForActor({ permissions, isSuper })
+      if (enabled) return capabilities
+      return { ...capabilities, allowedCount: 0, purchasePrice: false, items: capabilities.items.map(item => ({
+        ...item, allowed: false, actions: [], missingPermissions: ['assistant.use'],
+      })) }
+    },
     async dispatch(req, { method, pathname, emit, signal }) {
       try {
         const actor = currentActor(req)
@@ -119,13 +129,15 @@ function createAssistantService({ loadRuntime = loadRuntimeModule, storeFactory 
           companyId: actor.companyId,
           signal,
         })
+        const refreshActor = () => refreshProposalActor(actor, { tokenVersion, familyId, exp })
         return await active.dispatch({
           method,
           pathname,
           query: req.query || {},
           body: req.body || {},
           actor,
-          refreshActor: () => refreshProposalActor(actor, { tokenVersion, familyId, exp }),
+          refreshActor,
+          refreshReadActor: refreshActor,
           client,
           emit,
           signal,
@@ -136,7 +148,7 @@ function createAssistantService({ loadRuntime = loadRuntimeModule, storeFactory 
         if (error?.status >= 400 && error?.status < 500) {
           throw new AppError(error.message, error.status, error.code || 'ASSISTANT_REQUEST_REJECTED', error.proposal ? { proposal: error.proposal } : undefined)
         }
-        if (['MODEL_NOT_CONFIGURED', 'MODEL_UPSTREAM_ERROR', 'MODEL_INCOMPLETE', 'MODEL_EMPTY_RESPONSE', 'MODEL_INVALID_RESPONSE'].includes(error?.code)) {
+        if (['MODEL_NOT_CONFIGURED', 'MODEL_CATALOG_UNAVAILABLE', 'MODEL_UPSTREAM_ERROR', 'MODEL_INCOMPLETE', 'MODEL_EMPTY_RESPONSE', 'MODEL_INVALID_RESPONSE'].includes(error?.code)) {
           throw new AppError(error.message, 503, error.code)
         }
         throw new AppError('小满暂时连不上，请稍后重试；未重新提交业务操作。', 503, 'ASSISTANT_UNAVAILABLE')

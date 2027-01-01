@@ -213,13 +213,16 @@ test('模拟 MySQL 会话锁内按用户、会话、提案和工具号去重，�
         assert.match(sql, /role\s*=\s*'user'/);
         assert.match(sql, /ORDER BY seq DESC\s+LIMIT 1/);
         assert.deepEqual(params, ['mock', actor.id]);
-        return [[{ id: 2, content: '模拟指令' }]];
+        assert.match(sql, /metadata_json.*modelId/);
+        return [[{ id: 2, content: '模拟指令', model_id:'selected-model' }]];
       },
     });
     const row = await store.appendMessage('mock', actor.id, { role: 'tool', toolCallId: 'tc', metadata: { proposalId: 'prop' } });
     assert.equal(row, null);
     assert.deepEqual(calls, ['begin', 'query', 'query', 'commit', 'release']);
-    assert.equal((await store.getLatestUserMessage('mock', actor.id)).content, '模拟指令');
+    const latest = await store.getLatestUserMessage('mock', actor.id);
+    assert.equal(latest.content, '模拟指令');
+    assert.equal(latest.metadata.modelId, 'selected-model');
   } finally {
     if (original) require.cache[path] = original;
     else delete require.cache[path];
@@ -688,16 +691,17 @@ async function historyView({ name, input, get, marker, legacy, owner = whOwner }
 
 test('仓域汇总及仓库目录在收窄后同样从正文、上下文和摘要消失，明确单仓与普通商品保持可见', async () => {
   const rows = [{ id: 1, name: '甲仓' }, { id: 2, name: '乙仓' }];
-  const marker = '合成答复 73';
-  for (const [name, input, data, retain] of [
-    ['warehouse.ops_query', { action: 'task_stats' }, { picking: 73 }, false],
-    ['warehouse.ops_query', { action: 'task_stats', warehouseId: 1 }, { picking: 3 }, true],
-    ['master.list', { resource: 'warehouses' }, { list: rows, pagination: { total: 2 } }, false],
-    ['master.list', { resource: 'products' }, { list: [{ id: 2, name: '商品乙' }] }, true],
+  // 每项都以其回执中的真实数值标记正文，避免未取到的数字先被回答复核拦下，掩盖历史权限断言。
+  for (const [name, input, data, retain, value] of [
+    ['warehouse.ops_query', { action: 'task_stats' }, { picking: 73 }, false, 73],
+    ['warehouse.ops_query', { action: 'task_stats', warehouseId: 1 }, { picking: 3 }, true, 3],
+    ['master.list', { resource: 'warehouses' }, { list: rows, pagination: { total: 2 } }, false, 2],
+    ['master.list', { resource: 'products' }, { list: [{ id: 2, name: '商品乙' }] }, true, 2],
     ['orders.query', { domain: 'sale', warehouseId: 1 }, {
       list: [{ id: 8, warehouseId: 1, warehouseCount: 2, isMultiWarehouse: true, orderNo: 'M-8' }], pagination: { total: 1 },
-    }, false],
+    }, false, 8],
   ]) {
+    const marker = '合成答复 ' + value;
     const seen = await historyView({ name, input, get: () => data, marker });
     assert.equal(seen.same, true, name);
     assert.equal(seen.noPermission, false, name);

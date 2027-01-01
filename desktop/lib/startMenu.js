@@ -2,7 +2,9 @@
 
 const fs = require('node:fs/promises')
 const path = require('node:path')
+const { isDeepStrictEqual } = require('node:util')
 
+const APP_ID = 'com.flowcube.erp'
 const programs = path.join('Microsoft', 'Windows', 'Start Menu', 'Programs')
 const entries = ['极序 Flow.lnk', path.join('极序 Flow', '.lnk'), path.join('极序 Flow', '极序 Flow.lnk')]
 const same = (a, b) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase()
@@ -28,12 +30,17 @@ async function findLink(base) {
   return found
 }
 
-function ordinaryLink(data, link, exe) {
+function isProgramDirectory(cwd, exe) {
+  const dir = path.dirname(exe)
+  return same(cwd, dir) || same(cwd, dir + path.sep)
+}
+
+function standardLink(data, link, exe) {
   // MS-SHLLINK 2.1。Electron 不返回“以管理员身份运行”、窗口状态及快捷键。
   return data.length >= 76 && data.toString('hex', 0, 20) === '4c0000000114020000000000c000000000000046' &&
     !(data.readUInt32LE(20) & 0x2000) && data.readUInt32LE(60) === 1 && data.readUInt16LE(64) === 0 &&
-    same(link.target, exe) && !link.args && (!link.cwd || same(link.cwd, path.dirname(exe))) &&
-    (!link.icon || same(link.icon, exe)) && !link.iconIndex && !link.toastActivatorClsid
+    same(link.target, exe) && !link.args && (!link.cwd || isProgramDirectory(link.cwd, exe)) &&
+    (!link.icon || same(link.icon, exe)) && !link.iconIndex
 }
 
 async function unchanged(file, expected) {
@@ -42,7 +49,42 @@ async function unchanged(file, expected) {
     same(await fs.realpath(file), file) && (await fs.readFile(file)).equals(expected)
 }
 
-async function reconcileStartMenu({ appData, programData, exe, readShortcutLink }) {
+// Electron 在第一次通知时给当前用户注册的入口。只认根目录、产品原名和有效的通知激活 ID。
+function isLegacyNotification(link, exe) {
+  const clsid = link.toastActivatorClsid
+  return link.appUserModelId === 'electron.app.极序 Flow' && link.description === '极序 Flow' &&
+    isProgramDirectory(link.cwd, exe) && typeof clsid === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clsid.replace(/^\{(.+)\}$/, '$1'))
+}
+
+// 通知需要个人入口。只改副本的应用标识，核对原激活 ID 和其余属性后再替换。
+async function alignNotification({ personal, common, original, copy, move, exe, saved, readShortcutLink, writeShortcutLink }) {
+  const staging = path.join(path.dirname(saved), 'notification.lnk')
+  let replaced = false
+  let backedUp = false
+  await fs.writeFile(staging, copy, { flag: 'wx' })
+  try {
+    if (!writeShortcutLink(staging, 'update', { appUserModelId: APP_ID })) return false
+    const changed = readShortcutLink(staging)
+    const prepared = await fs.readFile(staging)
+    if (!isDeepStrictEqual(changed, { ...move, appUserModelId: APP_ID }) ||
+        !standardLink(prepared, changed, exe)) return false
+    await fs.writeFile(saved, copy, { flag: 'wx' })
+    backedUp = true
+    if (!await unchanged(saved, copy) || !await unchanged(staging, prepared) ||
+        !await unchanged(common.file, original) || !await unchanged(personal.file, copy)) return false
+    await fs.rename(staging, personal.file)
+    replaced = true
+    return true
+  } finally {
+    if (!replaced) {
+      await fs.unlink(staging)
+      if (backedUp && await unchanged(saved, copy)) await fs.unlink(saved)
+    }
+  }
+}
+
+async function reconcileStartMenu({ appData, programData, exe, readShortcutLink, writeShortcutLink }) {
   if (!appData || !programData || !exe || ![appData, programData, exe].every(path.isAbsolute) ||
       same(appData, programData) || !same(path.basename(exe), '极序 Flow.exe')) return false
   const personal = await findLink(appData)
@@ -57,9 +99,12 @@ async function reconcileStartMenu({ appData, programData, exe, readShortcutLink 
   const copy = await fs.readFile(personal.file)
   const keep = readShortcutLink(common.file)
   const move = readShortcutLink(personal.file)
-  if (!ordinaryLink(original, keep, exe) || !ordinaryLink(copy, move, exe) ||
-      keep.appUserModelId !== 'com.flowcube.erp' || (move.appUserModelId && move.appUserModelId !== keep.appUserModelId) ||
-      (move.description && move.description !== keep.description)) return false
+  if (!standardLink(original, keep, exe) || !standardLink(copy, move, exe) ||
+      keep.appUserModelId !== APP_ID || keep.toastActivatorClsid) return false
+  const notification = personal.name === entries[0] && common.name === entries[0] &&
+    isLegacyNotification(move, exe) && typeof writeShortcutLink === 'function'
+  if (!notification && (move.toastActivatorClsid || (move.appUserModelId && move.appUserModelId !== APP_ID) ||
+      (move.description && move.description !== keep.description))) return false
   if (!await unchanged(personal.file, copy) || !await unchanged(common.file, original)) return false
 
   // 独占创建备份目录。还原时保留该目录，后续更新尊重用户的选择。
@@ -67,16 +112,26 @@ async function reconcileStartMenu({ appData, programData, exe, readShortcutLink 
   if (!same(await fs.realpath(parent), parent)) return false
   const saved = path.join(backup, personal.name + '.bak')
   await fs.mkdir(backup)
+  let complete = false
   try {
+    if (!same(await fs.realpath(backup), backup)) return false
+    if (notification) {
+      complete = await alignNotification({
+        personal, common, original, copy, move, exe, saved, readShortcutLink, writeShortcutLink,
+      })
+      return complete
+    }
     if (path.dirname(saved) !== backup) await fs.mkdir(path.dirname(saved))
     await fs.rename(personal.file, saved)
+    complete = true
     return true
-  } catch (error) {
+  } finally {
     // 只尝试收回本次创建且仍空的目录。
-    if (path.dirname(saved) !== backup) await fs.rmdir(path.dirname(saved)).catch(() => {})
-    await fs.rmdir(backup).catch(() => {})
-    throw error
+    if (!complete) {
+      if (path.dirname(saved) !== backup) await fs.rmdir(path.dirname(saved)).catch(() => {})
+      await fs.rmdir(backup).catch(() => {})
+    }
   }
 }
 
-module.exports = { reconcileStartMenu }
+module.exports = { APP_ID, reconcileStartMenu }

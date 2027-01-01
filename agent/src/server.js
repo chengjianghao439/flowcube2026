@@ -2,27 +2,9 @@
 import { createServer } from 'node:http';
 import { config } from './config.js';
 import { FlowClient, createAgentRuntime } from './runtime.js';
+import { resolveStandaloneActor } from './flow.js';
 
 const runtime = createAgentRuntime();
-
-async function resolveActor(client) {
-  const [me, scope] = await Promise.all([
-    client.get('/api/auth/me'),
-    client.get('/api/users/me/warehouse-scope'),
-  ]);
-  const warehouseIds = scope?.unrestricted ? null : (Array.isArray(scope?.warehouseIds) ? scope.warehouseIds.map(Number) : []);
-  return {
-    id: Number(me.id ?? me.userId),
-    username: me.username,
-    realName: me.realName || me.username,
-    roleId: Number(me.roleId),
-    roleName: me.roleName,
-    permissions: Array.isArray(me.permissions) ? me.permissions : [],
-    warehouseIds,
-    unrestrictedWarehouseScope: warehouseIds === null,
-    isSuper: Number(me.roleId) === 1,
-  };
-}
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -55,10 +37,13 @@ const server = createServer(async (req, res) => {
       return res.end(JSON.stringify({ success: false, message: '请先登录极序 Flow' }));
     }
     const client = new FlowClient(config.flowBaseUrl, token, { clientId: req.headers['x-client-id'] });
-    const actor = await resolveActor(client);
+    const actor = await resolveStandaloneActor(client);
     const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJsonBody(req) : {};
     const query = Object.fromEntries(url.searchParams.entries());
-    const data = await runtime.dispatch({ method: req.method, pathname: url.pathname, query, body, actor, client });
+    const refreshActor = () => resolveStandaloneActor(client);
+    const data = await runtime.dispatch({
+      method: req.method, pathname: url.pathname, query, body, actor, client, refreshActor, refreshReadActor: refreshActor,
+    });
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ success: true, data }));
   } catch (err) {

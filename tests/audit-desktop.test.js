@@ -382,6 +382,7 @@ async function windowHarness(t, launch = {}) {
   const app = Object.assign(new EventEmitter(), {
     getVersion: () => '1.0.0', getPath: () => dir, requestSingleInstanceLock: () => true,
     whenReady: () => Promise.resolve(), quit() {}, isPackaged: launch.packaged,
+    setAppUserModelId: id => launch.setId?.(id, loads.length),
   })
   const area = { x: 0, y: 0, width: 1280, height: 720 }
   const screen = Object.assign(new EventEmitter(), {
@@ -423,7 +424,7 @@ async function windowHarness(t, launch = {}) {
     }
   }
   const electron = {
-    app, screen, BrowserWindow, Menu: {}, shell: { readShortcutLink: launch.readLink },
+    app, screen, BrowserWindow, Menu: {}, shell: { readShortcutLink: launch.readLink, writeShortcutLink: launch.writeLink },
     ipcMain: { handle() {}, on: (name, fn) => messages.set(name, fn) },
     dialog: { showMessageBox: (_, options) => new Promise(resolve => {
       boxes.push({ ...options, answer: response => resolve({ response }) })
@@ -435,7 +436,7 @@ async function windowHarness(t, launch = {}) {
   }
   load('desktop/main.js', {
     electron, 'electron-log/main': quiet, './lib/localPrint': {},
-    './lib/startMenu': { reconcileStartMenu: launch.reconcile },
+    './lib/startMenu': { ...require('../desktop/lib/startMenu'), reconcileStartMenu: launch.reconcile },
     './lib/updateCheck': { supportsWindowsUpdate: () => false, getUpdateState: () => ({ stage: 'idle' }) },
   }, {
     process: { env: { ProgramData: 'common' }, platform: launch.platform ?? process.platform, on() {},
@@ -844,4 +845,153 @@ test('Windows 更新遇到路径跳转、快捷方式读错、用户修改或公
   }), false)
   assert.deepEqual(fs.readFileSync(user), bytes)
   assert.equal(fs.existsSync(backup), false)
+})
+
+test('安装版 Windows 在开窗前使用安装器的应用标识，普通启动也能让新通知沿用', async t => {
+  const id = require('../desktop/package.json').build.appId
+  assert.equal(id, 'com.flowcube.erp')
+  for (const [platform, packaged, argv, expected] of [
+    ['win32', true, [], [id]], ['win32', true, ['--updated'], [id]],
+    ['win32', false, ['--updated'], []], ['darwin', true, [], []], ['linux', true, [], []],
+  ]) {
+    const beforeWindow = []
+    const writes = []
+    const h = await windowHarness(t, {
+      platform, packaged, argv,
+      setId: (appId, opened) => { assert.equal(opened, 0); beforeWindow.push(appId) },
+      writeLink: (...args) => { writes.push(args); return true },
+      reconcile: async opts => opts.writeShortcutLink('staged.lnk', 'update', { appUserModelId: id }),
+    })
+    assert.deepEqual(beforeWindow, expected)
+    assert.deepEqual(writes, expected.length && argv.length ? [['staged.lnk', 'update', { appUserModelId: id }]] : [])
+    assert.equal(h.boxes.length, 0)
+  }
+})
+
+function toastFixture(t, relative) {
+  const f = menuFixture(t, relative)
+  const { reconcileStartMenu } = require('../desktop/lib/startMenu')
+  const activator = '{B99CDAA1-2F1C-4FDF-838F-2EC4771C89CF}'
+  const original = Buffer.concat([f.bytes, Buffer.from('legacy')])
+  const changed = Buffer.concat([f.bytes, Buffer.from('current')])
+  fs.writeFileSync(f.user, original)
+  f.common.description = '极序 Flow 桌面客户端（Electron）'
+  Object.assign(f.personal, {
+    appUserModelId: 'electron.app.极序 Flow', description: '极序 Flow', toastActivatorClsid: activator, icon: '',
+  })
+  const staged = { ...f.personal, appUserModelId: f.common.appUserModelId }
+  const saved = path.join(f.backup, '极序 Flow.lnk.bak')
+  const writes = []
+  const run = (afterWrite = () => true) => reconcileStartMenu({
+    appData: f.appData, programData: f.programData, exe: f.exe,
+    readShortcutLink(file) {
+      if (file === f.publicLink) return f.common
+      return file === f.user && !fs.readFileSync(file).equals(changed) ? f.personal : staged
+    },
+    writeShortcutLink(file, mode, changes) {
+      assert.notEqual(file, f.user)
+      assert.notEqual(file, f.publicLink)
+      assert.notEqual(file, saved)
+      assert.deepEqual(fs.readFileSync(file), original)
+      assert.equal(mode, 'update')
+      assert.deepEqual(changes, { appUserModelId: 'com.flowcube.erp' })
+      writes.push(file)
+      fs.writeFileSync(file, changed)
+      return afterWrite(file)
+    },
+  })
+  return { ...f, run, saved, original, changed, staged, writes }
+}
+
+test('更新只统一 Electron 通知入口的标识，保留激活信息、公共文件及可还原的原件', async t => {
+  const f = toastFixture(t)
+  assert.equal(await f.run(), true)
+  assert.deepEqual(fs.readFileSync(f.user), f.changed)
+  assert.deepEqual(fs.readFileSync(f.saved), f.original)
+  assert.deepEqual(fs.readFileSync(f.publicLink), f.bytes)
+  assert.equal(fs.existsSync(f.writes[0]), false)
+  assert.equal(await f.run(), false)
+  fs.copyFileSync(f.saved, f.user)
+  assert.equal(await f.run(), false)
+  assert.equal(f.writes.length, 1)
+  assert.deepEqual(fs.readFileSync(f.user), f.original)
+})
+
+test('通知入口例外不覆盖改名、不同标识、缺失激活信息、自定义及非根目录入口', async t => {
+  const f = toastFixture(t)
+  const personal = { ...f.personal }
+  for (const change of [
+    { appUserModelId: 'electron.app.其他应用' }, { appUserModelId: 'com.flowcube.erp' },
+    { description: '极序 Flow 自定义' }, { toastActivatorClsid: '' }, { toastActivatorClsid: 'invalid' },
+    { args: '--other' }, { target: 'D:\\极序 Flow.exe' }, { icon: 'custom.ico' }, { cwd: 'E:\\' },
+  ]) {
+    Object.assign(f.personal, personal, change)
+    assert.equal(await f.run(), false)
+  }
+  Object.assign(f.personal, personal)
+  f.common.appUserModelId = ''
+  assert.equal(await f.run(), false)
+  assert.equal(f.writes.length, 0)
+  assert.equal(fs.existsSync(f.backup), false)
+  assert.deepEqual(fs.readFileSync(f.user), f.original)
+  const nested = toastFixture(t, '极序 Flow/极序 Flow.lnk')
+  assert.equal(await nested.run(), false)
+  assert.equal(nested.writes.length, 0)
+})
+
+test('通知入口写入失败、回读不符、个人或公共文件并发变化都保留现场，允许下次重新核对', async t => {
+  for (const issue of ['fail', 'throw', 'activator', 'id', 'target', 'args', 'personal', 'public']) {
+    const f = toastFixture(t)
+    const pending = f.run(() => {
+      if (issue === 'throw') throw new Error('write failed')
+      if (issue === 'activator') f.staged.toastActivatorClsid = 'ad930d50-22c3-4919-929d-73ca54c63224'
+      if (issue === 'id') f.staged.appUserModelId = 'wrong'
+      if (issue === 'target') f.staged.target = 'D:\\极序 Flow.exe'
+      if (issue === 'args') f.staged.args = '--changed'
+      if (issue === 'personal') fs.appendFileSync(f.user, 'changed')
+      if (issue === 'public') fs.unlinkSync(f.publicLink)
+      return issue !== 'fail'
+    })
+    if (issue === 'throw') await assert.rejects(pending, /write failed/)
+    else assert.equal(await pending, false)
+    assert.equal(f.writes.length, 1)
+    assert.equal(fs.existsSync(f.writes[0]), false)
+    assert.equal(fs.existsSync(f.backup), false)
+    assert.deepEqual(fs.readFileSync(f.user), issue === 'personal' ? Buffer.concat([f.original, Buffer.from('changed')]) : f.original)
+    if (issue === 'fail') assert.equal(await f.run(), true)
+  }
+})
+
+test('快捷方式起始位置仅多一个末尾分隔符仍是原目录，保护不同工作目录', async t => {
+  const f = menuFixture(t)
+  f.personal.cwd = path.join(path.dirname(f.exe), 'other') + path.sep
+  assert.equal(await f.run(), false)
+  f.personal.cwd = path.dirname(f.exe) + path.sep
+  assert.equal(await f.run(), true)
+})
+
+test('通知入口仍须核对公共身份、两个文件的启动方式和备份目录', async t => {
+  const f = toastFixture(t)
+  for (const change of [{ toastActivatorClsid: f.personal.toastActivatorClsid }, { args: '--other' },
+    { target: f.exe + '.other' }, { appUserModelId: 'other.app' }]) {
+    const original = { ...f.common }
+    Object.assign(f.common, change)
+    assert.equal(await f.run(), false)
+    for (const key of Object.keys(change)) delete f.common[key]
+    Object.assign(f.common, original)
+  }
+  for (const [offset, value] of [[20, 0x2000], [60, 7], [64, 0x241]]) {
+    const modified = Buffer.from(f.original)
+    modified.writeUInt32LE(value, offset)
+    fs.writeFileSync(f.user, modified)
+    assert.equal(await f.run(), false)
+    assert.deepEqual(fs.readFileSync(f.user), modified)
+  }
+  fs.writeFileSync(f.user, f.original)
+  fs.mkdirSync(f.backup, { recursive: true })
+  fs.writeFileSync(f.saved, 'existing')
+  assert.equal(await f.run(), false)
+  assert.equal(f.writes.length, 0)
+  assert.equal(fs.readFileSync(f.saved, 'utf8'), 'existing')
+  assert.deepEqual(fs.readFileSync(f.user), f.original)
 })

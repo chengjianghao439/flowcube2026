@@ -412,6 +412,7 @@ function orderCheckFixture({ failFirst = false } = {}) {
       if (name === '../../utils/cachedRead') return cacheModule.exports;
       if (name === '../../config/db') return { pool: {} };
       if (name === '../reports/reports.profile') return { getCustomerProfile: profile, getSupplierProfile: profile };
+      if (name === './shared-text') return require('../../backend/src/modules/assistant/shared-text');
       if (name === './order-habit-rules') return require('../../backend/src/modules/assistant/order-habit-rules');
       if (name === './order-check-history') return { loadComparableHistory: () => { throw Error('空行不得读取历史'); } };
       throw Error('未声明的依赖 ' + name);

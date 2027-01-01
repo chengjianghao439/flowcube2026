@@ -28,6 +28,10 @@ test.each(['sale', 'purchase'] as const)('%s 数字相同只改单位也重新�
   try {
     await render(item)
     expect(api.mock.calls[0][0].items[0]).toMatchObject(item)
+    // 父表单可用全新的对象重新渲染相同内容。进行中的巡检应保持有效。
+    await render({ ...item })
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api.mock.calls[0][1]?.aborted).toBe(false)
     const box = { ...item, entryUnit: '箱', conversionRate: 12 }
     await render(box)
     expect(api.mock.calls[0][1]?.aborted).toBe(true)
@@ -40,6 +44,15 @@ test.each(['sale', 'purchase'] as const)('%s 数字相同只改单位也重新�
       await render({ ...box, kind: 'kit' })
       expect(api.mock.calls[2][0].items[0].kind).toBe('kit')
     }
+    expect(useXiaomanPetStore.getState().inspection?.status).toBe('checked')
+    expect(JSON.stringify(useXiaomanPetStore.getState().inspection?.lines)).not.toContain('unitPrice')
+    api.mockRejectedValueOnce(new Error('模拟超时'))
+    await render({ ...box, quantity: 3 })
+    expect(useXiaomanPetStore.getState().inspection?.status).toBe('failed')
+    await act(async () => useXiaomanPetStore.getState().inspection?.retry())
+    expect(useXiaomanPetStore.getState().inspection?.status).toBe('checking')
+    await act(async () => { await vi.advanceTimersByTimeAsync(460) })
+    expect(useXiaomanPetStore.getState().inspection?.status).toBe('checked')
   } finally {
     await act(async () => root.unmount())
     vi.useRealTimers()

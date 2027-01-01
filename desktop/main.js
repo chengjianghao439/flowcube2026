@@ -892,6 +892,9 @@ const gotTheLock = app.requestSingleInstanceLock()
 if (!gotTheLock) {
   app.quit()
 } else {
+  const windowsInstalled = app.isPackaged && process.platform === 'win32'
+  // 必须早于第一个窗口和通知，否则 Electron 会用另一标识注册个人入口。
+  if (windowsInstalled) app.setAppUserModelId(require('./lib/startMenu').APP_ID)
   app.on('second-instance', () => {
     focusExistingWindow()
   })
@@ -909,12 +912,13 @@ if (!gotTheLock) {
     mainWindow = createWindow()
 
     // 安装器提权结束后，在实际登录用户的上下文中处理旧的重复入口。
-    if (app.isPackaged && process.platform === 'win32' && process.argv.includes('--updated')) {
+    if (windowsInstalled && process.argv.includes('--updated')) {
       require('./lib/startMenu').reconcileStartMenu({
         appData: app.getPath('appData'),
         programData: process.env.ProgramData,
         exe: process.execPath,
         readShortcutLink: file => shell.readShortcutLink(file),
+        writeShortcutLink: (file, mode, changes) => shell.writeShortcutLink(file, mode, changes),
       }).then(moved => {
         if (moved) log.info('已备份重复的个人开始菜单快捷方式')
       }).catch(() => log.warn('开始菜单快捷方式核对未完成，保留原有入口'))

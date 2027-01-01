@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { checkOrderHabitsApi, type OrderHabitCheckItemInput } from '@/api/assistant'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
@@ -18,7 +18,7 @@ export interface OrderXiaomanGuardProps {
 /**
  * 人工做单实时巡检桥接器（无界面占位）：
  * - 监听销售单/采购单当前客户/供应商、仓库、承运商与明细行，450ms 防抖静默调用 POST /api/assistant/order-check；
- * - 将巡检发现同步到全局桌面小满伴侣（XiaomanDesktopPet），由桌宠自动弹出提醒，不插入表单或破坏表格布局；
+ * - 将巡检发现同步到全局桌面小满伴侣（XiaomanDesktopPet），展开时显示状态和只读引用，不插入表单或破坏表格布局；
  * - 切换工作区标签或组件卸载时自动清理本标签的提醒。
  */
 export function OrderXiaomanGuard({
@@ -73,6 +73,7 @@ export function OrderXiaomanGuard({
   }, [enabled, isTabActive, hasAssistantPerm, orderType, numericPartyId, numericWarehouseId, trimmedCarrier, normalizedItems])
 
   const payloadKey = useMemo(() => (requestPayload ? JSON.stringify(requestPayload) : ''), [requestPayload])
+  const [retry, setRetry] = useState(0)
   const lastPartyRef = useRef<number | null>(numericPartyId)
 
   useEffect(() => {
@@ -91,23 +92,35 @@ export function OrderXiaomanGuard({
       setSourceAlerts({ sourceKey, orderType, partyId: numericPartyId, alerts: [] })
       return
     }
+    const source = { sourceKey, orderType, partyId: numericPartyId }
+    const details = {
+      warehouseId: numericWarehouseId,
+      lines: requestPayload.items.map((it, i) => ({
+        line: i + 1, productId: it.productId, productName: it.productName.slice(0, 48),
+        quantity: it.quantity, unit: String(it.entryUnit || it.unit || '').slice(0, 12),
+        warehouseId: it.warehouseId,
+      })),
+      retry: () => setRetry(value => value + 1),
+    }
+    setSourceAlerts({ ...source, alerts: [], inspection: { ...details, status: 'checking' } })
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
       void checkOrderHabitsApi(requestPayload, controller.signal)
         .then(res => {
           if (controller.signal.aborted) return
-          const next = Array.isArray(res?.alerts) ? res.alerts : []
-          setSourceAlerts({ sourceKey, orderType, partyId: numericPartyId, alerts: next })
+          if (!Array.isArray(res?.alerts)) throw new Error('未取得巡检结果')
+          setSourceAlerts({ ...source, alerts: res.alerts, inspection: { ...details, status: res.inspectionStatus ?? 'checked' } })
         })
         .catch(() => {
-          // 辅助巡检异常时静默，不打断做单
+          if (!controller.signal.aborted) setSourceAlerts({ ...source, alerts: [], inspection: { ...details, status: 'failed' } })
         })
     }, 450)
+    // payloadKey 已包含完整请求及仓库。直接依赖 requestPayload 的引用，会在父表单重建同值明细时反复取消巡检并重置防抖。
     return () => {
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [isTabActive, payloadKey, sourceKey, orderType, numericPartyId, setSourceAlerts, clearSourceAlerts]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [retry, isTabActive, payloadKey, sourceKey, orderType, numericPartyId, setSourceAlerts, clearSourceAlerts]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => () => {
     clearSourceAlerts(sourceKey)

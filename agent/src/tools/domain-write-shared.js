@@ -78,3 +78,26 @@ export function documentVerification({ endpoint, route, numberField = 'orderNo',
     },
   };
 }
+
+// 只在一次预检内共用相同参数的读操作。再次确认必须重新取价。
+export function orderReader(client) {
+  const values = new Map();
+  return {
+    async get(path) {
+      if (!values.has(path)) values.set(path, Promise.resolve().then(() => client.get(path)));
+      return values.get(path);
+    },
+  };
+}
+
+export function inspectionAlerts(result) {
+  const alerts = Array.isArray(result?.alerts) ? result.alerts : [];
+  return result?.inspectionStatus === 'limited' ? [
+    ...alerts, { severity: 'info', title: '巡检范围有限', detail: '无法读取往来档案，请人工核实包装与物流要求。' },
+  ] : alerts;
+}
+
+export function unavailableInspection(error) {
+  if (error?.name === 'AbortError' || error?.status === 401) throw error;
+  return { alerts:[{ severity:'warning', title:'巡检未完成', detail:'本次未能核对往来习惯，请自行核实或重新生成预览。' }] };
+}

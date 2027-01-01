@@ -31,7 +31,9 @@ router.use(validateBodyBudget)
 
 // ─── 小满 2.0 自主 Agent 会话、流式推理与通用提案网关 ──────────────────────────
 router.get('/health', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.health)
+router.get('/models', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.models)
 router.get('/me', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.me)
+router.get('/stock-facts', requirePermission(PERMISSIONS.ASSISTANT_USE), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.stockFacts)
 router.get('/capabilities', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.capabilities)
 router.get('/tools', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.tools)
 
@@ -53,6 +55,7 @@ router.post('/proposals/:id/approve-stream', requirePermission(PERMISSIONS.ASSIS
 router.post('/proposals/:id/reject', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.rejectProposal)
 router.post('/proposals/:id/reject-stream', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.rejectProposalStream)
 router.post('/proposals/:id/recover', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.recoverProposal)
+router.get('/proposals/:id/purchase-prices', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.proposalPurchasePrices)
 router.get('/proposals/:id/export', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.exportProposalDraft)
 
 router.get('/audit-logs', requirePermission(PERMISSIONS.KNOWLEDGE_MANAGE), ctrl.auditLogs)

@@ -35,12 +35,14 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { UserAvatar } from '@/components/shared/UserAvatar'
 import MessageText from './MessageText'
 import AgentBlocks from './AgentBlocks'
+import TaskProgress from './TaskProgress'
 import ToolTracePanel from './ToolTracePanel'
 import ApprovalCard from './ApprovalCard'
-import { batchApprovalLabel, batchApprovalNote, canBatchApprove } from './proposalActions'
+import BatchApproval from './BatchApproval'
+import { canBatchApprove } from './proposalActions'
 import MessageFeedbackBar from './MessageFeedbackBar'
 import HabitsDrawer from './HabitsDrawer'
-import AgentComposer from './AgentComposer'
+import AgentComposer, { type AttachedTableInfo } from './AgentComposer'
 import { useAssistantSession } from './useAssistantSession'
 import {
   formatImportedTableBlock,
@@ -52,12 +54,17 @@ import {
 import { DOMAIN_LABELS, RISK_TIER_LABELS } from '@/lib/xiaomanPermissions'
 import type { AgentMessage, AgentProposal, AgentToolTrace } from './types'
 
-const STARTER_GOALS = [
-  { title: '跨模块经营诊断', summary: '从审批、补货和逾期应收中找出三件要事', prompt: '帮我结合今天的待审批、低库存补货建议和超期未收应收账款，梳理出最优先要处理的三件事。' },
-  { title: '查库存并准备草稿', summary: '核对各仓畅销商品的现存、预占和缺口', prompt: '先查一下核心畅销商品在各仓库的现存和预占情况，告诉我哪些存在缺口。' },
-  { title: '客户交易与往来核查', summary: '按近 30 天销售额查前五名客户及未收余额', prompt: '帮我查一下最近 30 天销售额最高的前 5 个客户，以及他们当前的未结应收余额。' },
-  { title: '结合知识库做选型', summary: '查缓冲铰链选型、安装参数和库存', prompt: '检索一下产品知识库里关于缓冲铰链选型和安装参数的说明，并顺便看看相关商品库存。' },
-]
+import { coverage, permissionHint, starterGoals } from './capabilities'
+
+function ReferencedLines({ context }: { context: unknown }) {
+  if (!context || typeof context !== 'object' || !('unsavedLines' in context) || !Array.isArray(context.unsavedLines)) return null
+  const rows = context.unsavedLines.slice(0, 30).filter(row => Number.isSafeInteger(row?.productId))
+  if (!rows.length) return null
+  return <details className="max-w-full text-xs text-muted-foreground">
+    <summary className="cursor-pointer">提问时引用了 {rows.length} 行未保存明细</summary>
+    {rows.map((row, i) => <div key={i}>商品 #{String(row.productId)} · {String(row.quantity ?? '—')} {String(row.unit || '')}</div>)}
+  </details>
+}
 
 function groupVisibleMessages(rawMessages: AgentMessage[]): {
   message: AgentMessage
@@ -141,7 +148,7 @@ function WorkspaceInner() {
     draft,
     error,
     setError,
-    openSession,
+    openSession, loadEarlier, hasEarlier, loadingEarlier,
     startNewSession,
     sendMessage,
     stopGeneration,
@@ -153,14 +160,11 @@ function WorkspaceInner() {
     deleteSession,
   } = useAssistantSession()
 
+  const [editing, setEditing] = useState<Pick<AgentProposal, 'id' | 'revision' | 'sessionId'> | null>(null)
+  const target = editing && editing.sessionId === activeSessionId ? editing : null
   const [input, setInput] = useState('')
-  const [attachedTable, setAttachedTable] = useState<{
-    name: string
-    blockText: string
-    rowCount: number
-    colCount: number
-    truncated: boolean
-  } | null>(null)
+  const [attachedTable, setAttachedTable] = useState<AttachedTableInfo | null>(null)
+  const importId = useRef(0)
   const [importingTable, setImportingTable] = useState(false)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -223,6 +227,14 @@ function WorkspaceInner() {
     navigate(clean)
   }, [navigate, openWorkspaceTab])
 
+  useEffect(() => {
+    if (editing && (editing.sessionId !== activeSessionId || !proposals.some(p =>
+      p.id === editing.id && p.revision === editing.revision && p.status === 'pending_confirm' && !p.redacted))) {
+      setEditing(null)
+      setInput('')
+    }
+  }, [editing, activeSessionId, proposals])
+
   const handleSubmit = async (customText?: string) => {
     const baseText = (customText ?? input).trim()
     const payloadText = customText !== undefined
@@ -230,34 +242,40 @@ function WorkspaceInner() {
       : (attachedTable
         ? `${baseText || `请核对下方导入的表格「${attachedTable.name}」并按业务需求处理：`}\n\n${attachedTable.blockText}`
         : baseText)
-    if (!payloadText || streaming) return
+    if (!payloadText || streaming || (customText === undefined && (importingTable || attachedTable?.issues.length))) return
     const prevTable = attachedTable
     if (customText === undefined) {
       setInput('')
       setAttachedTable(null)
     }
-    const ok = await sendMessage(payloadText)
+    const ok = await sendMessage(payloadText, undefined, customText === undefined && target
+      ? { id: target.id, revision: target.revision } : undefined)
+    if (ok && customText === undefined) setEditing(null)
     if (!ok && customText === undefined) {
       setInput(baseText)
       setAttachedTable(prevTable)
     }
   }
 
-  const importSpreadsheetFile = useCallback(async (file: File) => {
+  const importSpreadsheetFile = useCallback(async function loadSheet(file: File, sheetIndex = 0) {
+    const token = ++importId.current
     setImportingTable(true)
+    setAttachedTable(null)
     try {
-      const rows = await parseSpreadsheetFile(file)
-      const formatted = formatImportedTableBlock(file.name, rows)
-      setAttachedTable({ name: file.name, ...formatted })
+      const sheets: string[] = []
+      const rows = await parseSpreadsheetFile(file, sheetIndex, sheets)
+      if (token !== importId.current) return
+      const formatted = formatImportedTableBlock(file.name, rows.length || sheets.length < 2 ? rows : [['空工作表']])
+      if (!rows.length) formatted.issues = ['工作表没有数据，请选择其他工作表']
+      setAttachedTable({ name: file.name, ...formatted, sheets, sheetIndex, chooseSheet: index => void loadSheet(file, index) })
       setError(null)
-      toast.success(`已导入「${file.name}」（${formatted.rowCount} 行 × ${formatted.colCount} 列）`)
-      inputRef.current?.focus()
+      if (!formatted.issues.length) toast.success('表格已读取，请核对明细与单位')
     } catch (err) {
       const msg = err instanceof Error ? err.message : '表格解析失败，请检查文件格式'
       setError(msg)
       toast.error(msg)
     } finally {
-      setImportingTable(false)
+      if (token === importId.current) setImportingTable(false)
     }
   }, [setError])
 
@@ -295,7 +313,8 @@ function WorkspaceInner() {
 
   const handleReviseProposal = useCallback((proposal: AgentProposal) => {
     const title = proposal.preview?.title || proposal.toolName
-    setInput(`请把上面待确认的「${title}」按以下要求重新调整：`)
+    setEditing({ id: proposal.id, revision: proposal.revision, sessionId: proposal.sessionId })
+    setInput(`请调整「${title}」的预览，修改要求如下\n`)
     inputRef.current?.focus()
   }, [])
 
@@ -614,18 +633,25 @@ function WorkspaceInner() {
           className="flex-1 overflow-y-auto px-4 sm:px-8 py-6"
         >
           <div className="max-w-3xl mx-auto space-y-5">
+            {hasEarlier && <button type="button" className="mx-auto block rounded-lg border px-3 py-1.5 text-xs text-muted-foreground"
+              disabled={loadingEarlier || streaming} onClick={() => void loadEarlier()}>{loadingEarlier ? '加载中…' : '加载更早的消息'}</button>}
             {visibleMessages.length === 0 && !streaming ? (
               <div className="pt-4 pb-3 space-y-4">
                 <div className="text-center space-y-2">
                   <img src={xiaomanLogo} alt="" aria-hidden="true" className="w-12 h-12 mx-auto rounded-full shadow-sm" />
-                  <h2 className="text-lg font-semibold text-foreground">直接告诉我你想达成的业务目标</h2>
+                  <h2 className="text-lg font-semibold text-foreground">今天先处理什么？</h2>
                   <p className="text-xs text-muted-foreground max-w-lg mx-auto leading-relaxed">
                     小满按当前账号权限和仓库范围查询，写入前由你确认。
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {STARTER_GOALS.map((g, idx) => (
+                  {sessions.slice().sort((a, b) => (b.pendingProposals ?? 0) - (a.pendingProposals ?? 0)).slice(0, 1).map(s =>
+                    <button type="button" key={s.id} onClick={() => void openSession(s.id)}
+                      className="sm:col-span-2 rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 min-w-0 text-left text-xs text-primary whitespace-normal [overflow-wrap:anywhere]">
+                      {s.pendingProposals ? '待核对 ' + s.pendingProposals + ' 项' : '继续上次工作'} · {s.title}
+                    </button>)}
+                  {starterGoals(capabilities).slice(0, 4).map((g, idx) => (
                     <button
                       key={idx}
                       type="button"
@@ -652,7 +678,7 @@ function WorkspaceInner() {
                   const isLastAssistant = message.role === 'assistant' && msgIdx === visibleMessages.length - 1
                   const hasWideContent =
                     message.role === 'assistant' &&
-                    (Boolean(message.uiBlocks?.some(b => b.type === 'data_table' || b.type === 'kpi_cards')) ||
+                    (Boolean(message.uiBlocks?.some(b => b.type === 'data_table' || b.type === 'kpi_cards' || b.type === 'product_choices')) ||
                       /\n\|[\s:-]+\|/.test(message.content || ''))
                   return (
                     <div
@@ -672,6 +698,7 @@ function WorkspaceInner() {
                             <div className="rounded-2xl rounded-tr-sm bg-primary px-4 py-2.5 text-[13.5px] leading-relaxed text-primary-foreground whitespace-pre-wrap break-words shadow-sm">
                               {message.content}
                             </div>
+                            <ReferencedLines context={message.metadata?.activeContext} />
                             <button
                               type="button"
                               onClick={() => void handleCopyMessage(message.id, message.content)}
@@ -699,9 +726,18 @@ function WorkspaceInner() {
                               <span>小满</span>
                             </div>
                             <div className="rounded-2xl rounded-tl-sm bg-card border border-border px-4 py-3 shadow-xs">
-                              <ToolTracePanel traces={traces} reasoning={message.reasoningContent} />
+                              <TaskProgress state={message.metadata?.taskState} proposals={proposals} traces={traces} />
                               <MessageText text={message.content} onNavigate={openRoute} />
-                              <AgentBlocks blocks={message.uiBlocks} onNavigate={openRoute} />
+                              <AgentBlocks blocks={message.uiBlocks} onNavigate={openRoute}
+                                onDraft={streaming || proposalBusyId || target || attachedTable || importingTable || input ? undefined : text => {
+                                  setInput(text)
+                                  inputRef.current?.focus()
+                                }} />
+                              {Array.isArray(message.metadata?.habitReferences) && <details className="mt-2 text-xs text-muted-foreground">
+                                <summary className="cursor-pointer">本轮参考了 {message.metadata.habitReferences.length} 条个人习惯</summary>
+                                <ul className="list-disc pl-4">{message.metadata.habitReferences.map((v, i) => <li key={i}>{String(v)}</li>)}</ul>
+                                <button type="button" className="mt-1 text-primary" onClick={() => setHabitsOpen(true)}>管理或停用习惯</button>
+                              </details>}
                               <div className="mt-2 pt-2 border-t border-border/70 flex flex-wrap items-center justify-between gap-2">
                                 <MessageFeedbackBar
                                   conversationId={activeSessionId}
@@ -747,7 +783,7 @@ function WorkspaceInner() {
                               busy={proposalBusyId === p.id || proposalBusyId === 'batch' || streaming}
                               onApprove={prop => void approveProposal(prop)}
                               onReject={prop => void rejectProposal(prop)}
-                              onRevise={handleReviseProposal}
+                              original={proposals.find(o => o.id === p.preview?.replacementFor?.id)} onRevise={handleReviseProposal}
                               onRecover={prop => void recoverProposal(prop)}
                               onNavigate={openRoute}
                             />
@@ -768,7 +804,7 @@ function WorkspaceInner() {
                         busy={proposalBusyId === p.id || proposalBusyId === 'batch' || streaming}
                         onApprove={prop => void approveProposal(prop)}
                         onReject={prop => void rejectProposal(prop)}
-                        onRevise={handleReviseProposal}
+                        original={proposals.find(o => o.id === p.preview?.replacementFor?.id)} onRevise={handleReviseProposal}
                         onRecover={prop => void recoverProposal(prop)}
                         onNavigate={openRoute}
                       />
@@ -776,21 +812,8 @@ function WorkspaceInner() {
                   </div>
                 )}
 
-                {pendingBatch.length >= 2 && (
-                  <div className="sm:ml-10 rounded-xl border border-warning/35 bg-warning/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-medium text-warning-ink">
-                      {batchApprovalNote(pendingBatch)}
-                    </span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={Boolean(proposalBusyId) || streaming}
-                      onClick={() => void batchApproveProposals(pendingBatch)}
-                    >
-                      {batchApprovalLabel(pendingBatch)}
-                    </Button>
-                  </div>
-                )}
+                {pendingBatch.length >= 2 && <BatchApproval cards={pendingBatch}
+                  busy={Boolean(proposalBusyId) || streaming} submit={() => void batchApproveProposals(pendingBatch)} />}
 
                 {streaming && (
                   <div className="flex items-start justify-start gap-2.5">
@@ -838,7 +861,7 @@ function WorkspaceInner() {
         </div>
 
         {showScrollToBottom && visibleMessages.length > 0 && (
-          <div className="pointer-events-none absolute bottom-3 inset-x-0 flex justify-center z-10">
+          <div className="pointer-events-none flex justify-center pb-1 sm:absolute sm:inset-x-0 sm:bottom-3 sm:z-10 sm:pb-0">
             <button
               type="button"
               // 长列表沿途测量会调整滚动位置，可能打断浏览器的平滑滚动。
@@ -853,6 +876,12 @@ function WorkspaceInner() {
         </div>
 
         {/* 底部输入框 */}
+        {!target && proposals.some(p => p.status === 'pending_confirm' && !p.redacted) &&
+          <p className="mx-auto mb-1 px-4 text-xs text-muted-foreground">可以继续追问，待确认卡会保留。需要改单请点“修改这张”。</p>}
+        {target && <div className="mx-4 flex justify-between gap-2 text-xs text-muted-foreground" role="status">
+          正在修改原卡 v{target.revision}，生成新版后可比对，原卡暂时保留。
+          <button type="button" className="text-primary" onClick={() => { setEditing(null); setInput('') }}>退出修改</button>
+        </div>}
         <AgentComposer
           input={input}
           onInputChange={setInput}
@@ -892,10 +921,13 @@ function WorkspaceInner() {
               <>
                 <div className="space-y-2">
                   <div className="text-xs font-semibold text-foreground">已授权与受限业务工具</div>
+                  <p className="text-xs text-muted-foreground">{capabilities.purchasePrice
+                    ? '可查看进价 · 仅在明确询问具体商品或主动查看采购确认卡时展示。' : '当前无进价查看权。'}</p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {capabilities.items.map(item => (
                       <div
                         key={item.name}
+                        title={permissionHint(item)}
                         className={`rounded-lg border p-2.5 text-xs ${
                           item.allowed ? 'border-border bg-card' : 'border-border/60 bg-muted/40 opacity-75'
                         }`}
@@ -913,10 +945,10 @@ function WorkspaceInner() {
                           <span>{DOMAIN_LABELS[item.domain] || item.domain}</span>
                           {item.allowed ? (
                             <span className="inline-flex items-center gap-0.5 text-success-ink shrink-0">
-                              <CheckCircle2 className="w-3 h-3" aria-hidden="true" /> 已开通
+                              <CheckCircle2 className="w-3 h-3" aria-hidden="true" /> {coverage(item)}
                             </span>
                           ) : (
-                            <span className="text-muted-foreground">缺 {item.missingPermissions.join(', ')}</span>
+                            <span className="text-muted-foreground">{permissionHint(item)}</span>
                           )}
                         </div>
                       </div>
@@ -960,7 +992,7 @@ function WorkspaceInner() {
 }
 
 export default function AgentWorkspace() {
-  const generation = useAuthStore(s => s.sessionGeneration)
+  const generation = useAuthStore(s => JSON.stringify([s.sessionGeneration, s.user?.id, s.user?.roleId, s.user?.permissions]))
   const server = getApiClientBaseURL()
   return <WorkspaceInner key={`${generation}:${server}`} />
 }

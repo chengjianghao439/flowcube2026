@@ -469,7 +469,7 @@ export default function InventoryPage() {
 
                 {/* 库存表格 */}
                 <div className="desktop-table desktop-inventory-table card-base overflow-hidden">
-                  <TableScrollArea showColumnControls className="overflow-x-auto" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
+                  <TableScrollArea className="overflow-x-auto" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
                     <ResizableTable columns={inventoryColumns} columnStorageKey="inventory-overview-v2" aria-rowcount={list.length + 1}>
                       {!overviewLoading && list.length >= VIRTUAL_TABLE_THRESHOLD ? <VirtualTableBody data={list} columns={inventoryColumns.length} getRowKey={inventoryRowKey} renderRow={renderInventoryRow} /> : <tbody>
                         {overviewLoading ? (

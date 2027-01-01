@@ -1,4 +1,6 @@
 // 单一声明式工具注册表：Schema、权限、风险级别、预检/执行/回查与前端能力清单全部唯一事实源。
+import { evaluateToolActionAuthorization } from './action-permissions.js';
+import { canViewPurchasePrice } from '../purchase-price.js';
 import { checkToolAuthorization } from '../perms.js';
 
 export const R3_FORBIDDEN_CAPABILITIES = [
@@ -44,13 +46,33 @@ export function createToolRegistry() {
     return [...tools.values()];
   }
 
-  function toOpenAiSpec(tool) {
+  function capability(actor, tool) {
+    const auth = checkToolAuthorization(actor, tool);
+    const props = tool.parameters?.properties;
+    const selector = ['action','resource','domain','docType','orderType','exportType','type'].find(k=>props?.[k]?.enum);
+    if (!selector || tool.internalOnly) return auth;
+    const all = props[selector].enum;
+    const denied = new Set(auth.missing);
+    const actions = all.filter(value=>{
+      const verdict = evaluateToolActionAuthorization(actor, tool.name, {[selector]:value});
+      for (const key of verdict.missing || []) denied.add(key);
+      return auth.allowed && verdict.allowed;
+    });
+    return {allowed:actions.length>0,missing:[...denied],selector,actions,actionCount:all.length};
+  }
+
+  function toOpenAiSpec(tool, cap, compact = false) {
+    const brief = compact && tool.brief && tool.riskTier === 'R0';
+    const parameters = cap?.selector ? { ...tool.parameters, properties: { ...tool.parameters.properties,
+      [cap.selector]: { ...tool.parameters.properties[cap.selector], enum: cap.actions } } } : tool.parameters;
+    // 只压缩展示文案，参数结构、必填项、权限枚举和写入约束全程保留。
+    const summary = brief ? JSON.parse(JSON.stringify(parameters, (key, value) => key === 'description' && typeof value === 'string' ? undefined : value)) : parameters;
     return {
       type: 'function',
       function: {
         name: safeFnName(tool.name),
-        description: `[${tool.riskTier}${tool.riskTier === 'R2' ? '·需用户确认' : ''}] ${tool.description}`,
-        parameters: tool.parameters,
+        description: `[${tool.riskTier}${tool.riskTier === 'R2' ? '·需用户确认' : ''}] ${brief ? tool.brief : tool.description}`,
+        parameters: summary,
       },
     };
   }
@@ -63,13 +85,19 @@ export function createToolRegistry() {
     const unlockedSet = new Set(Array.isArray(unlockedNames) ? unlockedNames : []);
     const specs = [];
     const names = [];
+    const catalog = [];
     for (const tool of tools.values()) {
       if (tool.tier !== 'core' && !tool.preloadByPerm && !unlockedSet.has(tool.name)) continue;
-      if (!checkToolAuthorization(actor, tool).allowed) continue;
+      const cap = capability(actor,tool);
+      if (!cap.allowed) continue;
+      if (tool.onDemand && !unlockedSet.has(tool.name)) {
+        catalog.push(tool.name + ' ' + tool.label.split('（')[0]);
+        continue;
+      }
       names.push(tool.name);
-      specs.push(toOpenAiSpec(tool));
+      specs.push(toOpenAiSpec(tool, cap, !unlockedSet.has(tool.name)));
     }
-    return { specs, names };
+    return { specs, names, catalog };
   }
 
   /**
@@ -82,8 +110,9 @@ export function createToolRegistry() {
     const domainPool = [];
     const matched = [];
     for (const tool of tools.values()) {
-      if (!includeCore && tool.tier === 'core') continue;
-      if (!checkToolAuthorization(actor, tool).allowed) continue;
+      if (!includeCore && tool.tier === 'core' && !tool.onDemand) continue;
+      const cap = capability(actor,tool);
+      if (!cap.allowed) continue;
       if (d && tool.domain.toLowerCase() !== d) continue;
       const summary = {
         name: tool.name,
@@ -108,7 +137,7 @@ export function createToolRegistry() {
     const items = listAll()
       .filter(t => !t.internalOnly)
       .map(t => {
-        const auth = checkToolAuthorization(actor, t);
+        const auth = capability(actor,t);
         return {
           name: t.name,
           label: t.label,
@@ -116,10 +145,12 @@ export function createToolRegistry() {
           riskTier: t.riskTier,
           description: t.description,
           allowed: auth.allowed,
+          actions: auth.actions, actionCount: auth.actionCount,
           missingPermissions: auth.missing,
         };
       });
     return {
+      purchasePrice: canViewPurchasePrice(actor),
       allowedCount: items.filter(i => i.allowed).length,
       totalCount: items.length,
       items,
@@ -133,6 +164,7 @@ export function createToolRegistry() {
     get,
     listAll,
     toOpenAiSpec,
+    capability,
     getActiveToolSpecs,
     discover,
     getCapabilitiesForActor,
